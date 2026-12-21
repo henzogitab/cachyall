@@ -30,14 +30,21 @@ A fast, lightweight, native Wayland download & media manager written in **Rust**
 - **On-demand lifecycle**: zero autostart at boot; launches manually or automatically when the browser sends a download.
 - **Dark / Light theme** selector and **full CLI** (`cachyall add`, `status`, `pause-all`, `resume-all`, `quit`).
 
-## Build & Install (CachyOS / Arch Linux)
+## Install (CachyOS / Arch Linux)
 
 Optional media dependencies:
 ```bash
 sudo pacman -S yt-dlp ffmpeg
 ```
 
-Build and install locally:
+### Option A — Install as an Arch/CachyOS package (`makepkg -si`)
+```bash
+git clone https://github.com/henzogitab/cachyall.git
+cd cachyall/packaging
+makepkg -si
+```
+
+### Option B — Build & install locally to `~/.local/bin`
 ```bash
 cargo build --release --workspace
 ./target/release/cachyall install-desktop
