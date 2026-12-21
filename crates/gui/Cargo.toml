@@ -1,0 +1,23 @@
+[package]
+name = "cachyall"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cachyall-core = { path = "../core" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+directories.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+
+iced = { version = "0.13", features = ["tokio", "advanced"] }
+ksni = "0.2"
+notify-rust = "4"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }

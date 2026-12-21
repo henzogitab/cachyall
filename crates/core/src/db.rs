@@ -1,0 +1,348 @@
+use crate::config::AppPaths;
+use crate::models::{
+    ChunkState, DownloadHeaders, DownloadKind, DownloadRecord, DownloadStatus, MediaOptions,
+    Settings,
+};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use uuid::Uuid;
+
+pub struct Database {
+    conn: Mutex<Connection>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path).context("Failed to open SQLite state database")?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS downloads (
+                id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                dest_dir TEXT NOT NULL,
+                part_path TEXT NOT NULL,
+                headers_json TEXT NOT NULL,
+                total_size INTEGER,
+                downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                etag TEXT,
+                last_modified TEXT,
+                supports_ranges INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                error_message TEXT,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chunks (
+                download_id TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                start_byte INTEGER NOT NULL,
+                current_byte INTEGER NOT NULL,
+                end_byte INTEGER NOT NULL,
+                done INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (download_id, chunk_index),
+                FOREIGN KEY (download_id) REFERENCES downloads(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )?;
+
+        // Safe schema migration for existing databases
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN kind TEXT NOT NULL DEFAULT 'http'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN media_options_json TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN expected_checksum TEXT",
+            [],
+        );
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn load_settings(&self, paths: &AppPaths) -> Result<Settings> {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'app_settings'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(raw) = json {
+            if let Ok(mut settings) = serde_json::from_str::<Settings>(&raw) {
+                if settings.categories.is_empty() {
+                    settings.categories = paths.default_categories();
+                }
+                return Ok(settings);
+            }
+        }
+
+        Ok(Settings {
+            partials_dir: paths.default_partials_dir.clone(),
+            default_download_dir: paths.default_download_dir.clone(),
+            max_concurrent: 3,
+            connections_per_download: 6,
+            speed_limit_bps: None,
+            categories: paths.default_categories(),
+            proxy_url: None,
+            theme: crate::models::ThemeMode::Dark,
+            language: crate::models::Language::Auto,
+            conflict_policy: crate::models::ConflictPolicy::Rename,
+            ytdlp_cookies_browser: None,
+            schedule: crate::models::ScheduleConfig::default(),
+        })
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let raw = serde_json::to_string(settings)?;
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![raw],
+        )?;
+        Ok(())
+    }
+
+    /// On startup, any download that was mid-flight when the process exited or crashed
+    /// is transitioned to `paused` so its partial chunks can be resumed cleanly.
+    pub fn recover_interrupted(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE downloads SET status = 'paused' WHERE status IN ('downloading', 'probing', 'finalizing')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_download(&self, rec: &DownloadRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let headers_json = serde_json::to_string(&rec.headers)?;
+        let media_options_json = rec
+            .media_options
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        conn.execute(
+            "INSERT INTO downloads (
+                id, url, filename, dest_dir, part_path, headers_json,
+                total_size, downloaded_bytes, etag, last_modified,
+                supports_ranges, status, error_message, created_at,
+                kind, media_options_json, priority, expected_checksum
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            ON CONFLICT(id) DO UPDATE SET
+                url = excluded.url,
+                filename = excluded.filename,
+                dest_dir = excluded.dest_dir,
+                part_path = excluded.part_path,
+                headers_json = excluded.headers_json,
+                total_size = excluded.total_size,
+                downloaded_bytes = excluded.downloaded_bytes,
+                etag = excluded.etag,
+                last_modified = excluded.last_modified,
+                supports_ranges = excluded.supports_ranges,
+                status = excluded.status,
+                error_message = excluded.error_message,
+                kind = excluded.kind,
+                media_options_json = excluded.media_options_json,
+                priority = excluded.priority,
+                expected_checksum = excluded.expected_checksum",
+            params![
+                rec.id.to_string(),
+                rec.url,
+                rec.filename,
+                rec.dest_dir.to_string_lossy().as_ref(),
+                rec.part_path.to_string_lossy().as_ref(),
+                headers_json,
+                rec.total_size.map(|v| v as i64),
+                rec.downloaded_bytes as i64,
+                rec.etag,
+                rec.last_modified,
+                if rec.supports_ranges { 1i64 } else { 0i64 },
+                rec.status.as_str(),
+                rec.error_message,
+                rec.created_at,
+                rec.kind.as_str(),
+                media_options_json,
+                rec.priority as i64,
+                rec.expected_checksum,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_download_progress(
+        &self,
+        id: Uuid,
+        downloaded_bytes: u64,
+        status: DownloadStatus,
+        error_message: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE downloads SET downloaded_bytes = ?1, status = ?2, error_message = ?3 WHERE id = ?4",
+            params![
+                downloaded_bytes as i64,
+                status.as_str(),
+                error_message,
+                id.to_string(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Zero-history policy: permanently deletes a completed or cancelled download
+    /// (and all its chunk records via ON DELETE CASCADE).
+    pub fn delete_download(&self, id: Uuid) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM downloads WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_downloads(&self) -> Result<Vec<DownloadRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, url, filename, dest_dir, part_path, headers_json,
+                    total_size, downloaded_bytes, etag, last_modified,
+                    supports_ranges, status, error_message, created_at,
+                    kind, media_options_json, priority, expected_checksum
+             FROM downloads
+             ORDER BY priority DESC, created_at ASC",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            let id_str: String = row.get(0)?;
+            let headers_json: String = row.get(5)?;
+            let total_size: Option<i64> = row.get(6)?;
+            let downloaded_bytes: i64 = row.get(7)?;
+            let supports_ranges: i64 = row.get(10)?;
+            let status_str: String = row.get(11)?;
+            let kind_str: String = row.get(14)?;
+            let media_opts_json: Option<String> = row.get(15)?;
+            let priority: i64 = row.get(16)?;
+            let expected_checksum: Option<String> = row.get(17)?;
+
+            Ok(DownloadRecord {
+                id: Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::new_v4()),
+                kind: DownloadKind::from_str(&kind_str),
+                media_options: media_opts_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<MediaOptions>(s).ok()),
+                url: row.get(1)?,
+                filename: row.get(2)?,
+                dest_dir: PathBuf::from(row.get::<_, String>(3)?),
+                part_path: PathBuf::from(row.get::<_, String>(4)?),
+                headers: serde_json::from_str::<DownloadHeaders>(&headers_json).unwrap_or_default(),
+                total_size: total_size.map(|v| v.max(0) as u64),
+                downloaded_bytes: downloaded_bytes.max(0) as u64,
+                etag: row.get(8)?,
+                last_modified: row.get(9)?,
+                supports_ranges: supports_ranges != 0,
+                status: DownloadStatus::from_str(&status_str),
+                error_message: row.get(12)?,
+                created_at: row.get(13)?,
+                priority: priority as i32,
+                expected_checksum,
+            })
+        })?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    pub fn save_chunks(&self, download_id: Uuid, chunks: &[ChunkState]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let id_str = download_id.to_string();
+        tx.execute("DELETE FROM chunks WHERE download_id = ?1", params![&id_str])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO chunks (download_id, chunk_index, start_byte, current_byte, end_byte, done)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for c in chunks {
+                stmt.execute(params![
+                    &id_str,
+                    c.chunk_index as i64,
+                    c.start_byte as i64,
+                    c.current_byte as i64,
+                    c.end_byte as i64,
+                    if c.done { 1i64 } else { 0i64 },
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_chunk(&self, download_id: Uuid, chunk: &ChunkState) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE chunks SET current_byte = ?1, done = ?2 WHERE download_id = ?3 AND chunk_index = ?4",
+            params![
+                chunk.current_byte as i64,
+                if chunk.done { 1i64 } else { 0i64 },
+                download_id.to_string(),
+                chunk.chunk_index as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_chunks(&self, download_id: Uuid) -> Result<Vec<ChunkState>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT chunk_index, start_byte, current_byte, end_byte, done
+             FROM chunks
+             WHERE download_id = ?1
+             ORDER BY chunk_index ASC",
+        )?;
+
+        let rows = stmt.query_map(params![download_id.to_string()], |row| {
+            Ok(ChunkState {
+                chunk_index: row.get::<_, i64>(0)? as u32,
+                start_byte: row.get::<_, i64>(1)? as u64,
+                current_byte: row.get::<_, i64>(2)? as u64,
+                end_byte: row.get::<_, i64>(3)? as u64,
+                done: row.get::<_, i64>(4)? != 0,
+            })
+        })?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+}

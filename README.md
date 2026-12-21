@@ -1,0 +1,97 @@
+# CachyAll
+
+A fast, lightweight, native Wayland download & media manager written in **Rust** for **CachyOS / Arch Linux (KDE Plasma)** — built as a modern, zero-JVM alternative to JDownloader 2 + Video DownloadHelper.
+
+## Key Features
+
+### Download Engine & Queue
+- **Multi-connection HTTP/HTTPS** with dynamic **work-stealing** across chunks and crash-safe **resume** (`Accept-Ranges`, `ETag`/`If-Range`, SQLite WAL).
+- **Auto-retry with exponential backoff** (`1s → 3s → 6s`) on transient network/5xx errors, plus expired-link URL refresh without losing downloaded bytes.
+- **Separate partials directory**: `.part` files live in `~/.local/share/cachyall/partials/` and are moved atomically (or copied cross-device) to your destination folder only at 100% completion.
+- **Lex specialis folder routing**: set a generic **Catch-All** folder (`~/Downloads`) plus optional per-type overrides (**Video**, **Audio**, **ISO**, **Archivi**, **Documenti**) — leave any category empty to use Catch-All.
+- **Zero history on disk**: completed and cancelled downloads are immediately deleted from SQLite; only partial and queued downloads persist across reboots.
+- **Checksum verification (SHA256 / MD5)**: optional hash check before finalizing downloads.
+- **Queue priority (`↑` / `↓`)**, **dynamic speed limiter**, **HTTP Proxy**, and **post-queue system actions** (*Suspend* / *Shutdown* via `systemd`).
+
+### Video, Audio & Subtitles (`yt-dlp` + `ffmpeg`)
+- **Video + Audio** with dynamically probed resolutions (`4K`, `1440p`, `1080p`, `720p`, …) and container choice (`mp4`, `mkv`, `webm`).
+- **Audio Only** extraction (`mp3`, `opus`, `m4a`, `flac`).
+- **Subtitles**: download separate `.srt` files next to the video **or** burn subtitles permanently into the video via `ffmpeg`, with language selector (`IT + EN`, `Italiano`, `Inglese`, `Tutte`).
+- **Embedded metadata, cover art & chapters** (`--embed-metadata --embed-thumbnail --embed-chapters`).
+- **SponsorBlock** toggle and **Clip time range** (`01:30-03:45`).
+- **LinkGrabber tab**: analyze multiple URLs or full playlists at once, with optional **Clipboard Watcher** (`Appunti: ON/OFF`).
+
+### Browser Integration & Native Wayland Desktop
+- **Manifest V3 extension** for **Brave, Chrome, Chromium, Vivaldi** and **Firefox / Zen**:
+  - Intercepts downloads with cookies, referrer & User-Agent via Native Messaging (`cachyall-host`).
+  - **Per-site exclusion** (1-click bypass for panels with one-time download tokens).
+  - **Video DownloadHelper-style media sniffer** (read-only `webRequest`): detects HLS (`.m3u8`, auto-inspecting `#EXT-X-STREAM-INF` masters, resolution & duration), DASH (`.mpd`), and direct `.mp4`/`.webm` streams.
+- **Runs independently of the browser**: close Brave and CachyAll keeps downloading in the **KDE Plasma system tray** (`iced::daemon` + `ksni`, true close-to-tray on Wayland).
+- **On-demand lifecycle**: zero autostart at boot; launches manually or automatically when the browser sends a download.
+- **Dark / Light theme** selector and **full CLI** (`cachyall add`, `status`, `pause-all`, `resume-all`, `quit`).
+
+## Build & Install (CachyOS / Arch Linux)
+
+Optional media dependencies:
+```bash
+sudo pacman -S yt-dlp ffmpeg
+```
+
+Build and install locally:
+```bash
+cargo build --release --workspace
+./target/release/cachyall install-desktop
+```
+
+### Connect Browser Extension
+
+**Brave / Chrome / Chromium / Vivaldi:**
+1. Open `brave://extensions` (or `chrome://extensions`), enable **Developer mode**, click **Load unpacked**, and select `browser-ext/`.
+2. Copy the Extension ID and run:
+   ```bash
+   cachyall setup-brave --ext-id <EXTENSION_ID>
+   # or: setup-chrome / setup-chromium / setup-vivaldi
+   ```
+
+**Firefox / Zen Browser:**
+1. Run:
+   ```bash
+   cachyall setup-firefox
+   ```
+2. Load `browser-ext/manifest.firefox.json` as a temporary or signed add-on in `about:debugging`.
+
+## CLI & Native MCP Server (AI Integration)
+
+```bash
+cachyall                                          # Launch Wayland GUI + KDE tray
+cachyall add <URL> [--dir PATH] [--paused] [--checksum HASH]
+cachyall status                                   # List active/partial downloads
+cachyall pause-all
+cachyall resume-all
+cachyall quit                                     # Cleanly stop cachyalld daemon
+cachyall mcp                                      # Run stdio MCP server (JSON-RPC 2.0)
+```
+
+Connect CachyAll to any MCP-compatible AI client (Antigravity, Claude Desktop, Cursor, Gemini CLI, Claude Code) with zero background overhead:
+
+```json
+{
+  "mcpServers": {
+    "cachyall": {
+      "command": "cachyall",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Exposed MCP tools: `list_downloads`, `add_download` (HTTP + video/audio/subtitles/clip/SponsorBlock), `grab_links`, `pause_download`, `resume_download`, `cancel_download`, `pause_all`, `resume_all`, `set_speed_limit`.
+
+## Packaging (AUR & GitHub Releases)
+
+- Arch/CachyOS AUR `PKGBUILD`: [`packaging/PKGBUILD`](packaging/PKGBUILD)
+- Package browser extensions for GitHub Releases: `./packaging/package-extensions.sh`
+
+## License
+
+Licensed under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`).

@@ -1,0 +1,8 @@
+/target
+/dist
+**/*.rs.bk
+*.db
+*.db-wal
+*.db-shm
+*.part
+.DS_Store

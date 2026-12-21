@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8">
+  <title>CachyAll</title>
+  <style>
+    body {
+      width: 330px;
+      margin: 0;
+      padding: 14px;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #1b1d22;
+      color: #e6eaf0;
+      font-size: 13px;
+    }
+    h1 {
+      margin: 0 0 10px 0;
+      font-size: 15px;
+      color: #3be0b0;
+    }
+    h2 {
+      margin: 10px 0 6px 0;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      color: #8f9bb0;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+    }
+    input[type="number"] {
+      width: 68px;
+      padding: 4px 6px;
+      border-radius: 5px;
+      border: 1px solid #3c424f;
+      background: #121418;
+      color: #e6eaf0;
+    }
+    button {
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: 6px;
+      border: 1px solid #2b8a78;
+      background: #185e54;
+      color: #ffffff;
+      cursor: pointer;
+      font-size: 13px;
+      margin-bottom: 7px;
+    }
+    button:hover { background: #1f786b; }
+    button.secondary {
+      border-color: #464e5e;
+      background: #282c36;
+    }
+    button.secondary:hover { background: #333947; }
+    button.excluded {
+      border-color: #9e4b4b;
+      background: #592626;
+    }
+    button.media-btn {
+      border-color: #2c78b8;
+      background: #1b4e7a;
+    }
+    button.media-btn:hover { background: #22639b; }
+    .media-list {
+      max-height: 170px;
+      overflow-y: auto;
+      margin-bottom: 8px;
+    }
+    .media-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 8px;
+      margin-bottom: 5px;
+      border-radius: 6px;
+      background: #121418;
+      border: 1px solid #2a2f3a;
+    }
+    .media-info {
+      overflow: hidden;
+      flex: 1;
+    }
+    .media-tag {
+      display: inline-block;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: #145c4c;
+      color: #6df0c2;
+      margin-right: 4px;
+    }
+    .media-label {
+      font-size: 12px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .media-dl-btn {
+      width: auto;
+      margin: 0;
+      padding: 4px 9px;
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+    .status {
+      margin-top: 6px;
+      padding: 8px;
+      border-radius: 6px;
+      background: #121418;
+      font-size: 12px;
+      color: #9aa3b2;
+      word-break: break-word;
+    }
+    .ok { color: #5ce0a8; }
+    .err { color: #ff857a; }
+    .hint {
+      margin-top: 8px;
+      font-size: 11px;
+      color: #7d8696;
+    }
+  </style>
+</head>
+<body>
+  <h1>CachyAll</h1>
+
+  <button id="downloadPageMediaBtn" class="media-btn" style="display:none;">
+    Scarica Video / Audio di questa pagina
+  </button>
+
+  <div id="mediaSection" style="display:none;">
+    <h2>Media rilevati nella scheda</h2>
+    <div id="mediaList" class="media-list"></div>
+  </div>
+
+  <h2>Impostazioni intercettazione</h2>
+  <div class="row">
+    <label for="enabled">Intercetta download</label>
+    <input type="checkbox" id="enabled">
+  </div>
+
+  <div class="row">
+    <label for="minSizeMb">Dimensione min (MB)</label>
+    <input type="number" id="minSizeMb" min="0" step="1" value="0">
+  </div>
+
+  <button id="pause5Btn" class="secondary">Pausa intercettazione 5 min</button>
+  <button id="toggleSiteBtn" class="secondary" style="display:none;"></button>
+  <button id="testBtn" class="secondary">Verifica connessione Host</button>
+
+  <div id="status" class="status">Pronto</div>
+  <div id="extIdHint" class="hint"></div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

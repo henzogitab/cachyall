@@ -1,0 +1,162 @@
+use anyhow::{Context, Result, anyhow};
+use cachyall_core::{AppPaths, BrowserInterceptPayload, IpcRequest, IpcResponse};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Deserialize)]
+struct NativeIncoming {
+    action: String,
+    payload: Option<BrowserInterceptPayload>,
+}
+
+#[derive(Debug, Serialize)]
+struct NativeOutgoing {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+fn main() {
+    let res = run();
+    let out = match res {
+        Ok(msg) => NativeOutgoing {
+            ok: true,
+            message: msg,
+        },
+        Err(e) => NativeOutgoing {
+            ok: false,
+            message: Some(e.to_string()),
+        },
+    };
+    let _ = write_native_message(&out);
+}
+
+fn run() -> Result<Option<String>> {
+    let msg: NativeIncoming = read_native_message()?;
+    let paths = AppPaths::discover();
+
+    match msg.action.as_str() {
+        "ping" => Ok(Some("cachyall-host ready".into())),
+        "intercept" => {
+            let payload = msg
+                .payload
+                .ok_or_else(|| anyhow!("Missing payload for intercept action"))?;
+
+            // Connect to cachyalld; if not running, launch cachyall (GUI + daemon) detached from Brave!
+            let stream = match UnixStream::connect(&paths.socket_path) {
+                Ok(s) => s,
+                Err(_) => {
+                    spawn_cachyall_detached()?;
+                    wait_for_socket(&paths.socket_path, Duration::from_secs(6))?
+                }
+            };
+
+            let req = IpcRequest::InterceptFromBrowser { payload };
+            let resp = send_ipc_request(stream, &req)?;
+            match resp {
+                IpcResponse::Ok { message } => Ok(message),
+                IpcResponse::Error { message } => Err(anyhow!(message)),
+                _ => Ok(Some("sent".into())),
+            }
+        }
+        other => Err(anyhow!("Unknown action: {other}")),
+    }
+}
+
+fn read_native_message<T: for<'de> Deserialize<'de>>() -> Result<T> {
+    let mut stdin = std::io::stdin().lock();
+    let mut len_buf = [0u8; 4];
+    stdin
+        .read_exact(&mut len_buf)
+        .context("Failed to read native message length")?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > 10 * 1024 * 1024 {
+        return Err(anyhow!("Invalid native message length: {len}"));
+    }
+    let mut buf = vec![0u8; len];
+    stdin
+        .read_exact(&mut buf)
+        .context("Failed to read native message body")?;
+    let val = serde_json::from_slice(&buf).context("Failed to parse native message JSON")?;
+    Ok(val)
+}
+
+fn write_native_message<T: Serialize>(val: &T) -> Result<()> {
+    let bytes = serde_json::to_vec(val)?;
+    let len = (bytes.len() as u32).to_le_bytes();
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(&len)?;
+    stdout.write_all(&bytes)?;
+    stdout.flush()?;
+    Ok(())
+}
+
+fn send_ipc_request(mut stream: UnixStream, req: &IpcRequest) -> Result<IpcResponse> {
+    stream.set_read_timeout(Some(Duration::from_secs(12)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+    let mut json = serde_json::to_string(req)?;
+    json.push('\n');
+    stream.write_all(json.as_bytes())?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let resp: IpcResponse =
+        serde_json::from_str(line.trim()).context("Invalid response from cachyalld")?;
+    Ok(resp)
+}
+
+fn find_sibling_binary(name: &str) -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(name);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
+/// Spawns `cachyall` in a brand-new OS session (`setsid`) with stdio closed,
+/// so Brave can be closed completely while CachyAll keeps running in the KDE tray.
+fn spawn_cachyall_detached() -> Result<()> {
+    let gui_bin = find_sibling_binary("cachyall");
+    let mut cmd = Command::new(&gui_bin);
+    cmd.arg("--from-browser")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+
+    cmd.spawn()
+        .with_context(|| format!("Failed to launch {}", gui_bin.display()))?;
+    Ok(())
+}
+
+fn wait_for_socket(path: &PathBuf, timeout: Duration) -> Result<UnixStream> {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if let Ok(stream) = UnixStream::connect(path) {
+            return Ok(stream);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    Err(anyhow!(
+        "Timed out waiting for cachyalld socket at {}",
+        path.display()
+    ))
+}

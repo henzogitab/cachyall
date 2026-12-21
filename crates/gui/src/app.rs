@@ -1,0 +1,3441 @@
+use crate::i18n::ResolvedLang;
+use crate::ipc_client::{run_event_stream, send_request};
+use crate::tray::{CachyAllTray, TrayCommand, spawn_kde_tray};
+use cachyall_core::{
+    AddDownloadParams, AppPaths, ConflictPolicy, DaemonEvent, DownloadHeaders, DownloadKind,
+    DownloadSnapshot, DownloadStatus, GrabbedLink, IpcRequest, IpcResponse, Language, MediaMode,
+    MediaOptions, MediaProbeResult, PendingConfirmation, PostQueueAction, ProbeResult,
+    ScheduleConfig, Settings, ThemeMode,
+};
+use iced::widget::{
+    Space, button, checkbox, column, container, horizontal_rule, pick_list, progress_bar, row,
+    scrollable, text, text_input,
+};
+use iced::{
+    Alignment, Background, Border, Color, Element, Length, Size, Subscription, Task, Theme,
+    clipboard, time, window,
+};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc::UnboundedReceiver;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTab {
+    Downloads,
+    LinkGrabber,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Folders,
+    Network,
+    Appearance,
+    Mcp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpeedPreset {
+    pub label: &'static str,
+    pub bps: Option<u64>,
+}
+
+impl std::fmt::Display for SpeedPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.label)
+    }
+}
+
+const SPEED_PRESETS: &[SpeedPreset] = &[
+    SpeedPreset { label: "Illimitato", bps: None },
+    SpeedPreset { label: "1 MB/s", bps: Some(1_000_000) },
+    SpeedPreset { label: "2 MB/s", bps: Some(2_000_000) },
+    SpeedPreset { label: "5 MB/s", bps: Some(5_000_000) },
+    SpeedPreset { label: "10 MB/s", bps: Some(10_000_000) },
+    SpeedPreset { label: "25 MB/s", bps: Some(25_000_000) },
+    SpeedPreset { label: "50 MB/s", bps: Some(50_000_000) },
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualityPreset {
+    pub label: String,
+    pub max_height: Option<u32>,
+}
+
+impl std::fmt::Display for QualityPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.label)
+    }
+}
+
+fn best_quality_preset() -> QualityPreset {
+    QualityPreset {
+        label: "Migliore disponibile".into(),
+        max_height: None,
+    }
+}
+
+fn default_quality_presets() -> Vec<QualityPreset> {
+    vec![
+        best_quality_preset(),
+        QualityPreset { label: "2160p (4K)".into(), max_height: Some(2160) },
+        QualityPreset { label: "1440p (2K)".into(), max_height: Some(1440) },
+        QualityPreset { label: "1080p (Full HD)".into(), max_height: Some(1080) },
+        QualityPreset { label: "720p (HD)".into(), max_height: Some(720) },
+        QualityPreset { label: "480p".into(), max_height: Some(480) },
+        QualityPreset { label: "360p".into(), max_height: Some(360) },
+    ]
+}
+
+fn quality_presets_from_probe(probe: Option<&MediaProbeResult>) -> Vec<QualityPreset> {
+    let Some(heights) = probe.map(|p| &p.available_heights).filter(|h| !h.is_empty()) else {
+        return default_quality_presets();
+    };
+    let mut list = vec![best_quality_preset()];
+    for &h in heights {
+        let label = match h {
+            2160 => "2160p (4K)".into(),
+            1440 => "1440p (2K)".into(),
+            1080 => "1080p (Full HD)".into(),
+            720 => "720p (HD)".into(),
+            _ => format!("{h}p"),
+        };
+        list.push(QualityPreset {
+            label,
+            max_height: Some(h),
+        });
+    }
+    list
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaModeChoice {
+    VideoAudio,
+    VideoSubtitlesSeparate,
+    VideoSubtitlesBurned,
+    AudioOnly,
+    SubtitlesOnly,
+}
+
+impl MediaModeChoice {
+    fn has_subtitles(&self) -> bool {
+        matches!(
+            self,
+            Self::VideoSubtitlesSeparate
+                | Self::VideoSubtitlesBurned
+                | Self::SubtitlesOnly
+        )
+    }
+
+    fn is_video(&self) -> bool {
+        matches!(
+            self,
+            Self::VideoAudio | Self::VideoSubtitlesSeparate | Self::VideoSubtitlesBurned
+        )
+    }
+
+    fn needs_format(&self) -> bool {
+        !matches!(self, Self::SubtitlesOnly)
+    }
+
+    fn to_core(self) -> MediaMode {
+        match self {
+            Self::VideoAudio => MediaMode::VideoAudio,
+            Self::VideoSubtitlesSeparate => MediaMode::VideoSubtitlesSeparate,
+            Self::VideoSubtitlesBurned => MediaMode::VideoSubtitlesBurned,
+            Self::AudioOnly => MediaMode::AudioOnly,
+            Self::SubtitlesOnly => MediaMode::SubtitlesOnly,
+        }
+    }
+}
+
+impl std::fmt::Display for MediaModeChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::VideoAudio => write!(f, "Video + Audio"),
+            Self::VideoSubtitlesSeparate => write!(f, "Video + Sottotitoli (file .srt)"),
+            Self::VideoSubtitlesBurned => write!(f, "Video + Sottotitoli (stampati)"),
+            Self::AudioOnly => write!(f, "Solo Audio"),
+            Self::SubtitlesOnly => write!(f, "Solo Sottotitoli (.srt)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubLangPreset {
+    pub label: &'static str,
+    pub value: &'static str,
+}
+
+impl std::fmt::Display for SubLangPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.label)
+    }
+}
+
+const SUB_LANG_PRESETS: &[SubLangPreset] = &[
+    SubLangPreset { label: "Sub: IT + EN", value: "it.*,en.*" },
+    SubLangPreset { label: "Sub: Italiano", value: "it.*" },
+    SubLangPreset { label: "Sub: Inglese", value: "en.*" },
+    SubLangPreset { label: "Sub: Tutte", value: "all" },
+];
+
+const MEDIA_MODES: &[MediaModeChoice] = &[
+    MediaModeChoice::VideoAudio,
+    MediaModeChoice::VideoSubtitlesSeparate,
+    MediaModeChoice::VideoSubtitlesBurned,
+    MediaModeChoice::AudioOnly,
+    MediaModeChoice::SubtitlesOnly,
+];
+const VIDEO_FORMATS: &[&str] = &["mp4", "mkv", "webm"];
+const AUDIO_FORMATS: &[&str] = &["mp3", "opus", "m4a", "flac"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostQueueChoice {
+    None,
+    Suspend,
+    Shutdown,
+}
+
+impl PostQueueChoice {
+    fn from_core(a: PostQueueAction) -> Self {
+        match a {
+            PostQueueAction::None => Self::None,
+            PostQueueAction::Suspend => Self::Suspend,
+            PostQueueAction::Shutdown => Self::Shutdown,
+        }
+    }
+
+    fn to_core(self) -> PostQueueAction {
+        match self {
+            Self::None => PostQueueAction::None,
+            Self::Suspend => PostQueueAction::Suspend,
+            Self::Shutdown => PostQueueAction::Shutdown,
+        }
+    }
+}
+
+impl std::fmt::Display for PostQueueChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => write!(f, "Nulla"),
+            Self::Suspend => write!(f, "Sospendi PC"),
+            Self::Shutdown => write!(f, "Spegni PC"),
+        }
+    }
+}
+
+const POST_QUEUE_CHOICES: &[PostQueueChoice] = &[
+    PostQueueChoice::None,
+    PostQueueChoice::Suspend,
+    PostQueueChoice::Shutdown,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeChoice {
+    Dark,
+    Light,
+}
+
+impl ThemeChoice {
+    fn from_core(t: ThemeMode) -> Self {
+        match t {
+            ThemeMode::Dark => Self::Dark,
+            ThemeMode::Light => Self::Light,
+        }
+    }
+
+    fn to_core(self) -> ThemeMode {
+        match self {
+            Self::Dark => ThemeMode::Dark,
+            Self::Light => ThemeMode::Light,
+        }
+    }
+}
+
+impl std::fmt::Display for ThemeChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dark => write!(f, "Scuro"),
+            Self::Light => write!(f, "Chiaro"),
+        }
+    }
+}
+
+const THEME_CHOICES: &[ThemeChoice] = &[ThemeChoice::Dark, ThemeChoice::Light];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanguageChoice {
+    Auto,
+    En,
+    It,
+}
+
+impl LanguageChoice {
+    fn from_core(l: Language) -> Self {
+        match l {
+            Language::Auto => Self::Auto,
+            Language::En => Self::En,
+            Language::It => Self::It,
+        }
+    }
+
+    fn to_core(self) -> Language {
+        match self {
+            Self::Auto => Language::Auto,
+            Self::En => Language::En,
+            Self::It => Language::It,
+        }
+    }
+}
+
+impl std::fmt::Display for LanguageChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => write!(f, "Auto (Sistema)"),
+            Self::En => write!(f, "English"),
+            Self::It => write!(f, "Italiano"),
+        }
+    }
+}
+
+const LANGUAGE_CHOICES: &[LanguageChoice] = &[
+    LanguageChoice::Auto,
+    LanguageChoice::En,
+    LanguageChoice::It,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictChoice {
+    Rename,
+    Overwrite,
+    Skip,
+}
+
+impl ConflictChoice {
+    fn from_core(c: ConflictPolicy) -> Self {
+        match c {
+            ConflictPolicy::Rename => Self::Rename,
+            ConflictPolicy::Overwrite => Self::Overwrite,
+            ConflictPolicy::Skip => Self::Skip,
+        }
+    }
+
+    fn to_core(self) -> ConflictPolicy {
+        match self {
+            Self::Rename => ConflictPolicy::Rename,
+            Self::Overwrite => ConflictPolicy::Overwrite,
+            Self::Skip => ConflictPolicy::Skip,
+        }
+    }
+}
+
+impl std::fmt::Display for ConflictChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rename => write!(f, "Rename / Rinomina (1)"),
+            Self::Overwrite => write!(f, "Overwrite / Sovrascrivi"),
+            Self::Skip => write!(f, "Skip / Salta"),
+        }
+    }
+}
+
+const CONFLICT_CHOICES: &[ConflictChoice] = &[
+    ConflictChoice::Rename,
+    ConflictChoice::Overwrite,
+    ConflictChoice::Skip,
+];
+
+const COOKIE_BROWSERS: &[&str] = &["None", "brave", "firefox", "chromium", "chrome", "vivaldi"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixChoice {
+    None,
+    UploadDate,
+    PlaylistIndex,
+}
+
+impl std::fmt::Display for PrefixChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => write!(f, "Nome originale"),
+            Self::UploadDate => write!(f, "Data uscita (YYYY-MM-DD)"),
+            Self::PlaylistIndex => write!(f, "Numero ordine (001, 002...)"),
+        }
+    }
+}
+
+const PREFIX_CHOICES: &[PrefixChoice] = &[
+    PrefixChoice::None,
+    PrefixChoice::UploadDate,
+    PrefixChoice::PlaylistIndex,
+];
+
+#[derive(Debug, Clone)]
+struct SessionCompleted {
+    filename: String,
+    dest_path: PathBuf,
+    total_bytes: u64,
+    checksum_verified: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+struct ConfirmDraft {
+    request_id: Option<Uuid>,
+    url: String,
+    filename: String,
+    dest_dir: String,
+    checksum: String,
+    headers: DownloadHeaders,
+    probe: Option<ProbeResult>,
+    is_media: bool,
+    media_probe: Option<MediaProbeResult>,
+    media_mode: MediaModeChoice,
+    quality: QualityPreset,
+    quality_options: Vec<QualityPreset>,
+    format: String,
+    sub_lang: SubLangPreset,
+    embed_metadata: bool,
+    sponsorblock_remove: bool,
+    clip_range: String,
+    prefix_upload_date: bool,
+}
+
+#[derive(Debug, Clone)]
+struct UpdateLinkDraft {
+    download_id: Uuid,
+    filename: String,
+    new_url: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum FolderPickTarget {
+    ConfirmDest,
+    GrabberDest,
+    SettingsDefaultDest,
+    SettingsPartials,
+    SettingsCategory(usize),
+}
+
+#[derive(Debug, Clone)]
+pub enum ManualProbeOutcome {
+    Http(ProbeResult),
+    Media(MediaProbeResult),
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    // Initialization & IPC
+    InitialStateLoaded(
+        Result<
+            (
+                Vec<DownloadSnapshot>,
+                Settings,
+                Vec<PendingConfirmation>,
+                PostQueueAction,
+            ),
+            String,
+        >,
+    ),
+    DaemonEventReceived(DaemonEvent),
+    TrayCommandReceived(TrayCommand),
+    WindowCloseRequested(window::Id),
+    WindowOpened(window::Id),
+    IpcActionDone(Result<(), String>),
+
+    // Navigation & Toolbar
+    SelectTab(ActiveTab),
+    OpenAddUrlModal,
+    CloseAddUrlModal,
+    AddUrlInputChanged(String),
+    ProbeManualUrl,
+    ManualProbeCompleted(Result<ManualProbeOutcome, String>),
+    PauseAll,
+    ResumeAll,
+    RetryErrors,
+    SpeedPresetSelected(SpeedPreset),
+    PostQueueChoiceSelected(PostQueueChoice),
+    ToggleClipboardWatch,
+    ClipboardTick,
+    ClipboardRead(Option<String>),
+    ToggleSettings,
+    QuitApp,
+
+    // Confirmation dialog
+    ConfirmFilenameChanged(String),
+    ConfirmDestChanged(String),
+    ConfirmChecksumChanged(String),
+    ConfirmMediaModeChanged(MediaModeChoice),
+    ConfirmQualityChanged(QualityPreset),
+    ConfirmFormatChanged(String),
+    ConfirmSubLangChanged(SubLangPreset),
+    ConfirmEmbedMetadataToggled(bool),
+    ConfirmSponsorBlockToggled(bool),
+    ConfirmClipRangeChanged(String),
+    ConfirmPrefixDateToggled(bool),
+    ConfirmSendPlaylistToGrabber,
+    BrowseFolder(FolderPickTarget),
+    FolderPicked(FolderPickTarget, Option<PathBuf>),
+    ConfirmSubmit { start_immediately: bool },
+    ConfirmCancel,
+
+    // LinkGrabber tab
+    GrabberInputChanged(String),
+    GrabberImportTxt,
+    GrabberTxtPicked(Option<PathBuf>),
+    GrabberAnalyze,
+    GrabberAnalyzeDone(Result<Vec<GrabbedLink>, String>),
+    GrabberToggleItem(Uuid, bool),
+    GrabberFilterChanged(String),
+    GrabberSelectAll(bool),
+    GrabberPlaylistSubfolderToggled(bool),
+    GrabberDestChanged(String),
+    GrabberMediaModeChanged(MediaModeChoice),
+    GrabberQualityChanged(QualityPreset),
+    GrabberFormatChanged(String),
+    GrabberSubLangChanged(SubLangPreset),
+    GrabberEmbedMetadataToggled(bool),
+    GrabberSponsorBlockToggled(bool),
+    GrabberPrefixSelected(PrefixChoice),
+    GrabberStartSelected { start_immediately: bool },
+    GrabberClear,
+
+    // Per-download actions
+    PauseDownload(Uuid),
+    ResumeDownload(Uuid),
+    CancelDownload(Uuid),
+    CopyDownloadUrl(String),
+    ChangePriority(Uuid, i32),
+    OpenUpdateLinkModal(Uuid, String),
+    UpdateLinkInputChanged(String),
+    SubmitUpdateLink,
+    CloseUpdateLinkModal,
+
+    // Session-only completed list (RAM only)
+    OpenFolder(PathBuf),
+    ClearSessionCompleted,
+
+    // Settings
+    SelectSettingsTab(SettingsTab),
+    CloseSettings,
+    SettingsMaxConcurrentChanged(String),
+    SettingsConnsChanged(String),
+    SettingsPartialsChanged(String),
+    SettingsDefaultDestChanged(String),
+    SettingsCategoryDestChanged(usize, String),
+    SettingsCategoryClear(usize),
+    SettingsProxyChanged(String),
+    SettingsThemeSelected(ThemeChoice),
+    SettingsLanguageSelected(LanguageChoice),
+    SettingsConflictSelected(ConflictChoice),
+    SettingsCookiesBrowserSelected(String),
+    SettingsScheduleEnabledToggled(bool),
+    SettingsScheduleStartChanged(String),
+    SettingsScheduleEndChanged(String),
+    SettingsSchedulePauseOutsideToggled(bool),
+    CopyMcpConfig,
+    SaveSettings,
+}
+
+pub struct CachyAllApp {
+    paths: AppPaths,
+    active_tab: ActiveTab,
+    downloads: Vec<DownloadSnapshot>,
+    session_completed: Vec<SessionCompleted>,
+    total_speed_bps: u64,
+    settings: Settings,
+    post_queue_action: PostQueueAction,
+    status_banner: Option<String>,
+    window_id: Option<window::Id>,
+
+    // Modals / views
+    show_settings: bool,
+    settings_tab: SettingsTab,
+    settings_max_concurrent_input: String,
+    settings_conns_input: String,
+    settings_partials_input: String,
+    settings_default_dest_input: String,
+    settings_category_inputs: Vec<(String, String, String)>, // (name, exts_label, dest_dir)
+    settings_proxy_input: String,
+    settings_theme: ThemeChoice,
+    settings_language: LanguageChoice,
+    settings_conflict: ConflictChoice,
+    settings_cookies_browser: String,
+    settings_sched_enabled: bool,
+    settings_sched_start: String,
+    settings_sched_end: String,
+    settings_sched_pause_outside: bool,
+    has_ytdlp: bool,
+    has_ffmpeg: bool,
+    ytdlp_version_label: String,
+    ffmpeg_version_label: String,
+
+    clipboard_watch: bool,
+    last_clipboard_url: Option<String>,
+    last_kde_progress_pct: Option<i32>,
+
+    show_add_url: bool,
+    add_url_input: String,
+    probing_manual: bool,
+
+    confirm_queue: VecDeque<PendingConfirmation>,
+    active_confirm: Option<ConfirmDraft>,
+    update_link_draft: Option<UpdateLinkDraft>,
+
+    // LinkGrabber state
+    grabber_input: String,
+    grabber_busy: bool,
+    grabber_items: Vec<GrabbedLink>,
+    grabber_filter: String,
+    grabber_playlist_subfolder: bool,
+    grabber_dest_dir: String,
+    grabber_media_mode: MediaModeChoice,
+    grabber_quality: QualityPreset,
+    grabber_format: String,
+    grabber_sub_lang: SubLangPreset,
+    grabber_embed_metadata: bool,
+    grabber_sponsorblock: bool,
+    grabber_prefix: PrefixChoice,
+
+    // Channels & tray handle
+    daemon_rx: Arc<tokio::sync::Mutex<Option<UnboundedReceiver<DaemonEvent>>>>,
+    tray_rx: Arc<tokio::sync::Mutex<Option<UnboundedReceiver<TrayCommand>>>>,
+    tray_handle: ksni::Handle<CachyAllTray>,
+    last_tray_tooltip: String,
+}
+
+impl CachyAllApp {
+    pub fn new(paths: AppPaths) -> (Self, Task<Message>) {
+        let (daemon_tx, daemon_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let initial_lang = ResolvedLang::from_setting(Language::Auto);
+        let tray_handle = spawn_kde_tray(tray_tx, initial_lang);
+
+        let sock_for_stream = paths.socket_path.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("event stream tokio runtime");
+            rt.block_on(run_event_stream(sock_for_stream, daemon_tx));
+        });
+
+        let default_settings = Settings {
+            partials_dir: paths.default_partials_dir.clone(),
+            default_download_dir: paths.default_download_dir.clone(),
+            max_concurrent: 3,
+            connections_per_download: 6,
+            speed_limit_bps: None,
+            categories: paths.default_categories(),
+            proxy_url: None,
+            theme: ThemeMode::Dark,
+            language: Language::Auto,
+            conflict_policy: ConflictPolicy::Rename,
+            ytdlp_cookies_browser: None,
+            schedule: ScheduleConfig::default(),
+        };
+
+        let sock_for_init = paths.socket_path.clone();
+        let init_task = Task::perform(
+            async move {
+                match send_request(&sock_for_init, &IpcRequest::GetState).await {
+                    Ok(IpcResponse::State {
+                        downloads,
+                        settings,
+                        pending_confirmations,
+                        post_queue_action,
+                    }) => Ok((downloads, settings, pending_confirmations, post_queue_action)),
+                    Ok(IpcResponse::Error { message }) => Err(message),
+                    Ok(_) => Err("Unexpected response from cachyalld".into()),
+                    Err(e) => Err(e.to_string()),
+                }
+            },
+            Message::InitialStateLoaded,
+        );
+
+        let default_dest_str = default_settings
+            .default_download_dir
+            .to_string_lossy()
+            .into_owned();
+
+        let (open_id, open_task) = window::open(main_window_settings());
+        let open_task = open_task.map(Message::WindowOpened);
+
+        let ytdlp_ver = cachyall_core::ytdlp::ytdlp_version();
+        let ffmpeg_ver = cachyall_core::ytdlp::ffmpeg_version();
+
+        let app = Self {
+            paths,
+            active_tab: ActiveTab::Downloads,
+            downloads: Vec::new(),
+            session_completed: Vec::new(),
+            total_speed_bps: 0,
+            settings_max_concurrent_input: default_settings.max_concurrent.to_string(),
+            settings_conns_input: default_settings.connections_per_download.to_string(),
+            settings_partials_input: default_settings.partials_dir.to_string_lossy().into_owned(),
+            settings_default_dest_input: default_dest_str.clone(),
+            settings_category_inputs: default_settings
+                .categories
+                .iter()
+                .map(|c| {
+                    (
+                        c.name.clone(),
+                        c.extensions.join(", "),
+                        c.dest_dir
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect(),
+            settings_proxy_input: String::new(),
+            settings_theme: ThemeChoice::Dark,
+            settings_language: LanguageChoice::Auto,
+            settings_conflict: ConflictChoice::Rename,
+            settings_cookies_browser: "None".into(),
+            settings_sched_enabled: false,
+            settings_sched_start: "1".into(),
+            settings_sched_end: "7".into(),
+            settings_sched_pause_outside: false,
+            has_ytdlp: ytdlp_ver.is_some(),
+            has_ffmpeg: ffmpeg_ver.is_some(),
+            ytdlp_version_label: ytdlp_ver.unwrap_or_else(|| "Non installato".into()),
+            ffmpeg_version_label: ffmpeg_ver.unwrap_or_else(|| "Non installato".into()),
+            clipboard_watch: false,
+            last_clipboard_url: None,
+            last_kde_progress_pct: None,
+            settings: default_settings,
+            post_queue_action: PostQueueAction::None,
+            status_banner: None,
+            window_id: Some(open_id),
+            show_settings: false,
+            settings_tab: SettingsTab::Folders,
+            show_add_url: false,
+            add_url_input: String::new(),
+            probing_manual: false,
+            confirm_queue: VecDeque::new(),
+            active_confirm: None,
+            update_link_draft: None,
+            grabber_input: String::new(),
+            grabber_busy: false,
+            grabber_items: Vec::new(),
+            grabber_filter: String::new(),
+            grabber_playlist_subfolder: true,
+            grabber_dest_dir: default_dest_str,
+            grabber_media_mode: MediaModeChoice::VideoAudio,
+            grabber_quality: best_quality_preset(),
+            grabber_format: "mp4".into(),
+            grabber_sub_lang: SUB_LANG_PRESETS[0],
+            grabber_embed_metadata: true,
+            grabber_sponsorblock: false,
+            grabber_prefix: PrefixChoice::None,
+            daemon_rx: Arc::new(tokio::sync::Mutex::new(Some(daemon_rx))),
+            tray_rx: Arc::new(tokio::sync::Mutex::new(Some(tray_rx))),
+            tray_handle,
+            last_tray_tooltip: String::new(),
+        };
+
+        (app, Task::batch([init_task, open_task]))
+    }
+
+    pub fn title(&self, _id: window::Id) -> String {
+        if self.total_speed_bps > 0 {
+            format!("CachyAll — {}/s", format_bytes(self.total_speed_bps))
+        } else {
+            "CachyAll".into()
+        }
+    }
+
+    pub fn theme(&self, _id: window::Id) -> Theme {
+        match self.settings.theme {
+            ThemeMode::Dark => Theme::Dark,
+            ThemeMode::Light => Theme::Light,
+        }
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let daemon_rx = Arc::clone(&self.daemon_rx);
+        let daemon_sub = Subscription::run_with_id("daemon-events", {
+            iced::futures::stream::unfold(daemon_rx, |rx_holder| async move {
+                let mut guard = rx_holder.lock().await;
+                let rx = guard.as_mut()?;
+                let ev = rx.recv().await?;
+                drop(guard);
+                Some((Message::DaemonEventReceived(ev), rx_holder))
+            })
+        });
+
+        let tray_rx = Arc::clone(&self.tray_rx);
+        let tray_sub = Subscription::run_with_id("kde-tray", {
+            iced::futures::stream::unfold(tray_rx, |rx_holder| async move {
+                let mut guard = rx_holder.lock().await;
+                let rx = guard.as_mut()?;
+                let cmd = rx.recv().await?;
+                drop(guard);
+                Some((Message::TrayCommandReceived(cmd), rx_holder))
+            })
+        });
+
+        let close_sub = window::close_requests().map(Message::WindowCloseRequested);
+
+        if self.clipboard_watch {
+            let clip_sub = time::every(Duration::from_millis(1200)).map(|_| Message::ClipboardTick);
+            Subscription::batch([daemon_sub, tray_sub, close_sub, clip_sub])
+        } else {
+            Subscription::batch([daemon_sub, tray_sub, close_sub])
+        }
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::InitialStateLoaded(Ok((downloads, settings, pending, post_action))) => {
+                self.downloads = downloads;
+                self.apply_settings_to_inputs(&settings);
+                self.grabber_dest_dir = settings.default_download_dir.to_string_lossy().into_owned();
+                self.settings = settings;
+                self.post_queue_action = post_action;
+                self.sync_tray_state();
+                for conf in pending {
+                    self.enqueue_confirmation(conf);
+                }
+                Task::none()
+            }
+            Message::InitialStateLoaded(Err(e)) => {
+                self.status_banner = Some(format!("Errore connessione daemon: {e}"));
+                Task::none()
+            }
+            Message::DaemonEventReceived(ev) => match ev {
+                DaemonEvent::Snapshot {
+                    downloads,
+                    total_speed_bps,
+                } => {
+                    self.downloads = downloads;
+                    self.total_speed_bps = total_speed_bps;
+                    self.sync_tray_tooltip();
+                    self.sync_kde_taskbar_progress();
+                    Task::none()
+                }
+                DaemonEvent::ConfirmRequested { confirmation } => {
+                    self.enqueue_confirmation(confirmation);
+                    self.ensure_window_open()
+                }
+                DaemonEvent::DownloadCompleted {
+                    id: _,
+                    filename,
+                    dest_path,
+                    total_bytes,
+                    checksum_verified,
+                } => {
+                    self.session_completed.insert(
+                        0,
+                        SessionCompleted {
+                            filename: filename.clone(),
+                            dest_path: dest_path.clone(),
+                            total_bytes,
+                            checksum_verified,
+                        },
+                    );
+                    let check_note = if checksum_verified == Some(true) {
+                        " [Checksum OK]"
+                    } else {
+                        ""
+                    };
+                    let _ = notify_rust::Notification::new()
+                        .summary("CachyAll — Download completato")
+                        .body(&format!(
+                            "{} ({}){}\nSalvato in {}",
+                            filename,
+                            format_bytes(total_bytes),
+                            check_note,
+                            dest_path
+                                .parent()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default()
+                        ))
+                        .icon("org.cachyall.CachyAll")
+                        .show();
+                    Task::none()
+                }
+                DaemonEvent::SettingsUpdated { settings } => {
+                    self.apply_settings_to_inputs(&settings);
+                    self.settings = settings;
+                    Task::none()
+                }
+                DaemonEvent::PostQueueActionUpdated { action } => {
+                    self.post_queue_action = action;
+                    Task::none()
+                }
+                DaemonEvent::ShuttingDown => iced::exit(),
+            },
+            Message::TrayCommandReceived(cmd) => match cmd {
+                TrayCommand::ToggleWindow => {
+                    if let Some(id) = self.window_id.take() {
+                        self.sync_tray_state();
+                        window::close(id)
+                    } else {
+                        self.open_new_window()
+                    }
+                }
+                TrayCommand::ToggleClipboard => {
+                    self.clipboard_watch = !self.clipboard_watch;
+                    self.last_clipboard_url = None;
+                    let enabled = self.clipboard_watch;
+                    self.tray_handle.update(move |tray| {
+                        tray.clipboard_watch = enabled;
+                    });
+                    Task::none()
+                }
+                TrayCommand::PauseAll => self.send_ipc(IpcRequest::PauseAll),
+                TrayCommand::ResumeAll => self.send_ipc(IpcRequest::ResumeAll),
+                TrayCommand::Quit => self.quit_app(),
+            },
+            Message::WindowCloseRequested(id) => {
+                if self.window_id == Some(id) {
+                    self.window_id = None;
+                }
+                self.sync_tray_state();
+                window::close(id)
+            }
+            Message::WindowOpened(id) => {
+                self.window_id = Some(id);
+                self.sync_tray_state();
+                window::gain_focus(id)
+            }
+            Message::IpcActionDone(Ok(())) => {
+                self.status_banner = None;
+                Task::none()
+            }
+            Message::IpcActionDone(Err(e)) => {
+                self.status_banner = Some(e);
+                Task::none()
+            }
+
+            // Navigation & Toolbar
+            Message::SelectTab(tab) => {
+                self.active_tab = tab;
+                self.show_settings = false;
+                Task::none()
+            }
+            Message::OpenAddUrlModal => {
+                self.show_add_url = true;
+                self.add_url_input.clear();
+                self.status_banner = None;
+                Task::none()
+            }
+            Message::CloseAddUrlModal => {
+                self.show_add_url = false;
+                self.probing_manual = false;
+                Task::none()
+            }
+            Message::AddUrlInputChanged(s) => {
+                self.add_url_input = s;
+                Task::none()
+            }
+            Message::ProbeManualUrl => {
+                let url = self.add_url_input.trim().to_string();
+                if url.is_empty() {
+                    return Task::none();
+                }
+                self.probing_manual = true;
+                let sock = self.paths.socket_path.clone();
+                Task::perform(
+                    async move {
+                        match send_request(
+                            &sock,
+                            &IpcRequest::ProbeUrl {
+                                url,
+                                headers: DownloadHeaders::default(),
+                            },
+                        )
+                        .await
+                        {
+                            Ok(IpcResponse::Probe { result }) => Ok(ManualProbeOutcome::Http(result)),
+                            Ok(IpcResponse::MediaProbe { result }) => {
+                                Ok(ManualProbeOutcome::Media(result))
+                            }
+                            Ok(IpcResponse::Error { message }) => Err(message),
+                            Ok(_) => Err("Risposta inattesa dal daemon".into()),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    },
+                    Message::ManualProbeCompleted,
+                )
+            }
+            Message::ManualProbeCompleted(res) => {
+                self.probing_manual = false;
+                self.show_add_url = false;
+                let raw_url = self.add_url_input.trim().to_string();
+
+                match res {
+                    Ok(ManualProbeOutcome::Http(p)) => {
+                        let dest_dir = cachyall_core::config::suggest_dest_dir(
+                            &p.filename,
+                            false,
+                            None,
+                            &self.settings,
+                        )
+                        .to_string_lossy()
+                        .into_owned();
+                        self.active_confirm = Some(ConfirmDraft {
+                            request_id: None,
+                            url: p.final_url.clone(),
+                            filename: p.filename.clone(),
+                            dest_dir,
+                            checksum: String::new(),
+                            headers: DownloadHeaders::default(),
+                            probe: Some(p),
+                            is_media: false,
+                            media_probe: None,
+                            media_mode: MediaModeChoice::VideoAudio,
+                            quality: best_quality_preset(),
+                            quality_options: default_quality_presets(),
+                            format: "mp4".into(),
+                            sub_lang: SUB_LANG_PRESETS[0],
+                            embed_metadata: true,
+                            sponsorblock_remove: false,
+                            clip_range: String::new(),
+                            prefix_upload_date: false,
+                        });
+                    }
+                    Ok(ManualProbeOutcome::Media(m)) => {
+                        let name = cachyall_core::engine::sanitize_filename(&m.title);
+                        let dest_dir = cachyall_core::config::suggest_dest_dir(
+                            &name,
+                            true,
+                            Some(MediaMode::VideoAudio),
+                            &self.settings,
+                        )
+                        .to_string_lossy()
+                        .into_owned();
+                        let q_opts = quality_presets_from_probe(Some(&m));
+                        self.active_confirm = Some(ConfirmDraft {
+                            request_id: None,
+                            url: m.url.clone(),
+                            filename: name,
+                            dest_dir,
+                            checksum: String::new(),
+                            headers: DownloadHeaders::default(),
+                            probe: None,
+                            is_media: true,
+                            media_probe: Some(m),
+                            media_mode: MediaModeChoice::VideoAudio,
+                            quality: best_quality_preset(),
+                            quality_options: q_opts,
+                            format: "mp4".into(),
+                            sub_lang: SUB_LANG_PRESETS[0],
+                            embed_metadata: true,
+                            sponsorblock_remove: false,
+                            clip_range: String::new(),
+                            prefix_upload_date: false,
+                        });
+                    }
+                    Err(e) => {
+                        self.status_banner = Some(format!("Analisi: {e}"));
+                        let is_media = cachyall_core::ytdlp::is_media_url(&raw_url);
+                        let name = cachyall_core::engine::filename_from_url(&raw_url);
+                        let dest_dir = cachyall_core::config::suggest_dest_dir(
+                            &name,
+                            is_media,
+                            if is_media {
+                                Some(MediaMode::VideoAudio)
+                            } else {
+                                None
+                            },
+                            &self.settings,
+                        )
+                        .to_string_lossy()
+                        .into_owned();
+                        self.active_confirm = Some(ConfirmDraft {
+                            request_id: None,
+                            url: raw_url,
+                            filename: name,
+                            dest_dir,
+                            checksum: String::new(),
+                            headers: DownloadHeaders::default(),
+                            probe: None,
+                            is_media,
+                            media_probe: None,
+                            media_mode: MediaModeChoice::VideoAudio,
+                            quality: best_quality_preset(),
+                            quality_options: default_quality_presets(),
+                            format: "mp4".into(),
+                            sub_lang: SUB_LANG_PRESETS[0],
+                            embed_metadata: true,
+                            sponsorblock_remove: false,
+                            clip_range: String::new(),
+                            prefix_upload_date: false,
+                        });
+                    }
+                }
+                Task::none()
+            }
+            Message::PauseAll => self.send_ipc(IpcRequest::PauseAll),
+            Message::ResumeAll => self.send_ipc(IpcRequest::ResumeAll),
+            Message::RetryErrors => self.send_ipc(IpcRequest::RetryErrors),
+            Message::SpeedPresetSelected(preset) => {
+                let mut next = self.settings.clone();
+                next.speed_limit_bps = preset.bps;
+                self.settings = next.clone();
+                self.send_ipc(IpcRequest::UpdateSettings { settings: next })
+            }
+            Message::PostQueueChoiceSelected(choice) => {
+                let action = choice.to_core();
+                self.post_queue_action = action;
+                self.send_ipc(IpcRequest::SetPostQueueAction { action })
+            }
+            Message::ToggleClipboardWatch => {
+                self.clipboard_watch = !self.clipboard_watch;
+                self.last_clipboard_url = None;
+                let enabled = self.clipboard_watch;
+                self.tray_handle.update(move |tray| {
+                    tray.clipboard_watch = enabled;
+                });
+                self.status_banner = if self.clipboard_watch {
+                    Some(
+                        self.lang()
+                            .t(
+                                "Monitoraggio appunti ATTIVO: i link copiati verranno analizzati nel LinkGrabber.",
+                                "Clipboard monitor ON: copied URLs will be sent to LinkGrabber.",
+                            )
+                            .into(),
+                    )
+                } else {
+                    None
+                };
+                Task::none()
+            }
+            Message::ClipboardTick => clipboard::read().map(Message::ClipboardRead),
+            Message::ClipboardRead(Some(raw)) => {
+                let trimmed = raw.trim().to_string();
+                if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                    && !trimmed.contains(char::is_whitespace)
+                    && self.last_clipboard_url.as_deref() != Some(trimmed.as_str())
+                {
+                    self.last_clipboard_url = Some(trimmed.clone());
+                    self.status_banner = Some(format!("Link catturato dagli appunti → LinkGrabber: {trimmed}"));
+                    let sock = self.paths.socket_path.clone();
+                    return Task::perform(
+                        async move {
+                            match send_request(
+                                &sock,
+                                &IpcRequest::GrabLinks {
+                                    urls: vec![trimmed],
+                                    headers: DownloadHeaders::default(),
+                                },
+                            )
+                            .await
+                            {
+                                Ok(IpcResponse::Grabbed { items }) => Ok(items),
+                                Ok(IpcResponse::Error { message }) => Err(message),
+                                Ok(_) => Err("Risposta inattesa dal daemon".into()),
+                                Err(e) => Err(e.to_string()),
+                            }
+                        },
+                        Message::GrabberAnalyzeDone,
+                    );
+                }
+                Task::none()
+            }
+            Message::ClipboardRead(None) => Task::none(),
+            Message::ToggleSettings => {
+                self.show_settings = !self.show_settings;
+                if self.show_settings {
+                    self.apply_settings_to_inputs(&self.settings.clone());
+                }
+                Task::none()
+            }
+            Message::QuitApp => self.quit_app(),
+
+            // Confirmation dialog
+            Message::ConfirmFilenameChanged(s) => {
+                if let Some(d) = &mut self.active_confirm {
+                    d.filename = s;
+                }
+                Task::none()
+            }
+            Message::ConfirmDestChanged(s) => {
+                if let Some(d) = &mut self.active_confirm {
+                    d.dest_dir = s;
+                }
+                Task::none()
+            }
+            Message::ConfirmChecksumChanged(s) => {
+                if let Some(d) = &mut self.active_confirm {
+                    d.checksum = s;
+                }
+                Task::none()
+            }
+            Message::ConfirmMediaModeChanged(mode) => {
+                if let Some(d) = &mut self.active_confirm {
+                    d.media_mode = mode;
+                    d.format = if mode.is_video() {
+                        "mp4".into()
+                    } else {
+                        "mp3".into()
+                    };
+                    d.dest_dir = cachyall_core::config::suggest_dest_dir(
+                        &d.filename,
+                        true,
+                        Some(mode.to_core()),
+                        &self.settings,
+                    )
+                    .to_string_lossy()
+                    .into_owned();
+                }
+                Task::none()
+            }
+            Message::ConfirmQualityChanged(q) => {
+                if let Some(d) = &mut self.active_confirm {
+                    d.quality = q;
+                }
+                Task::none()
+            }
+            Message::ConfirmFormatChanged(fmt) => {
+                if let Some(d) = &mut self.active_confirm {
+                    d.format = fmt;
+                }
+                Task::none()
+            }
+            Message::ConfirmSubLangChanged(lang) => {
+                if let Some(d) = &mut self.active_confirm {
+                    d.sub_lang = lang;
+                }
+                Task::none()
+            }
+            Message::ConfirmEmbedMetadataToggled(v) => {
+                if let Some(d) = &mut self.active_confirm {
+                    d.embed_metadata = v;
+                }
+                Task::none()
+            }
+            Message::ConfirmSponsorBlockToggled(v) => {
+                if let Some(d) = &mut self.active_confirm {
+                    d.sponsorblock_remove = v;
+                }
+                Task::none()
+            }
+            Message::ConfirmClipRangeChanged(s) => {
+                if let Some(d) = &mut self.active_confirm {
+                    d.clip_range = s;
+                }
+                Task::none()
+            }
+            Message::ConfirmPrefixDateToggled(v) => {
+                if let Some(d) = &mut self.active_confirm {
+                    d.prefix_upload_date = v;
+                }
+                Task::none()
+            }
+            Message::ConfirmSendPlaylistToGrabber => {
+                if let Some(draft) = self.active_confirm.take() {
+                    if let Some(mp) = draft.media_probe {
+                        let pl_name = cachyall_core::engine::sanitize_filename(&mp.title);
+                        for entry in mp.entries {
+                            self.grabber_items.push(GrabbedLink {
+                                id: Uuid::new_v4(),
+                                url: entry.url,
+                                filename: cachyall_core::engine::sanitize_filename(&entry.title),
+                                is_media: true,
+                                total_size: None,
+                                duration_secs: entry.duration_secs,
+                                available_heights: mp.available_heights.clone(),
+                                headers: draft.headers.clone(),
+                                probe: None,
+                                selected: true,
+                                playlist_title: Some(pl_name.clone()),
+                            });
+                        }
+                    }
+                    self.active_tab = ActiveTab::LinkGrabber;
+                    self.pop_next_confirmation();
+                    if let Some(req_id) = draft.request_id {
+                        return self.send_ipc(IpcRequest::DismissConfirmation {
+                            request_id: req_id,
+                        });
+                    }
+                }
+                Task::none()
+            }
+            Message::BrowseFolder(target) => {
+                let initial_dir = match &target {
+                    FolderPickTarget::ConfirmDest => self
+                        .active_confirm
+                        .as_ref()
+                        .map(|d| PathBuf::from(&d.dest_dir))
+                        .unwrap_or_else(|| self.settings.default_download_dir.clone()),
+                    FolderPickTarget::GrabberDest => PathBuf::from(&self.grabber_dest_dir),
+                    FolderPickTarget::SettingsDefaultDest => {
+                        PathBuf::from(&self.settings_default_dest_input)
+                    }
+                    FolderPickTarget::SettingsPartials => {
+                        PathBuf::from(&self.settings_partials_input)
+                    }
+                    FolderPickTarget::SettingsCategory(idx) => self
+                        .settings_category_inputs
+                        .get(*idx)
+                        .map(|(_, _, p)| PathBuf::from(p))
+                        .unwrap_or_else(|| self.settings.default_download_dir.clone()),
+                };
+                Task::perform(
+                    async move {
+                        let mut dialog = rfd::AsyncFileDialog::new();
+                        if initial_dir.exists() {
+                            dialog = dialog.set_directory(&initial_dir);
+                        }
+                        dialog.pick_folder().await.map(|h| h.path().to_path_buf())
+                    },
+                    move |picked| Message::FolderPicked(target.clone(), picked),
+                )
+            }
+            Message::FolderPicked(target, Some(path)) => {
+                let s = path.to_string_lossy().into_owned();
+                match target {
+                    FolderPickTarget::ConfirmDest => {
+                        if let Some(d) = &mut self.active_confirm {
+                            d.dest_dir = s;
+                        }
+                    }
+                    FolderPickTarget::GrabberDest => self.grabber_dest_dir = s,
+                    FolderPickTarget::SettingsDefaultDest => self.settings_default_dest_input = s,
+                    FolderPickTarget::SettingsPartials => self.settings_partials_input = s,
+                    FolderPickTarget::SettingsCategory(idx) => {
+                        if let Some(entry) = self.settings_category_inputs.get_mut(idx) {
+                            entry.2 = s;
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::FolderPicked(_, None) => Task::none(),
+            Message::ConfirmSubmit { start_immediately } => {
+                if let Some(draft) = self.active_confirm.take() {
+                    self.pop_next_confirmation();
+                    let (kind, media_options) = if draft.is_media {
+                        (
+                            DownloadKind::Media,
+                            Some(MediaOptions {
+                                mode: draft.media_mode.to_core(),
+                                max_height: draft.quality.max_height,
+                                format: draft.format,
+                                sub_lang: if draft.media_mode.has_subtitles() {
+                                    Some(draft.sub_lang.value.to_string())
+                                } else {
+                                    None
+                                },
+                                embed_metadata: draft.embed_metadata,
+                                sponsorblock_remove: draft.sponsorblock_remove,
+                                clip_range: {
+                                    let r = draft.clip_range.trim().to_string();
+                                    if r.is_empty() { None } else { Some(r) }
+                                },
+                                prefix_upload_date: draft.prefix_upload_date,
+                            }),
+                        )
+                    } else {
+                        (DownloadKind::Http, None)
+                    };
+                    let expected_checksum = if !draft.is_media && !draft.checksum.trim().is_empty() {
+                        Some(draft.checksum.trim().to_string())
+                    } else {
+                        None
+                    };
+                    let params = AddDownloadParams {
+                        url: draft.url,
+                        filename: Some(draft.filename),
+                        dest_dir: Some(PathBuf::from(draft.dest_dir)),
+                        headers: draft.headers,
+                        start_immediately,
+                        probe: draft.probe,
+                        confirmation_id: draft.request_id,
+                        kind,
+                        media_options,
+                        expected_checksum,
+                    };
+                    self.active_tab = ActiveTab::Downloads;
+                    return self.send_ipc(IpcRequest::AddDownload { params });
+                }
+                Task::none()
+            }
+            Message::ConfirmCancel => {
+                if let Some(draft) = self.active_confirm.take() {
+                    self.pop_next_confirmation();
+                    if let Some(req_id) = draft.request_id {
+                        return self.send_ipc(IpcRequest::DismissConfirmation {
+                            request_id: req_id,
+                        });
+                    }
+                }
+                Task::none()
+            }
+
+            // LinkGrabber
+            Message::GrabberInputChanged(s) => {
+                self.grabber_input = s;
+                Task::none()
+            }
+            Message::GrabberImportTxt => Task::perform(
+                async move {
+                    rfd::AsyncFileDialog::new()
+                        .add_filter("Text list", &["txt", "lst"])
+                        .pick_file()
+                        .await
+                        .map(|h| h.path().to_path_buf())
+                },
+                Message::GrabberTxtPicked,
+            ),
+            Message::GrabberTxtPicked(Some(path)) => {
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => {
+                        let urls: Vec<String> = content
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| l.starts_with("http://") || l.starts_with("https://"))
+                            .map(String::from)
+                            .collect();
+                        if urls.is_empty() {
+                            self.status_banner = Some(
+                                self.lang()
+                                    .t(
+                                        "Nessun URL valido trovato nel file .txt",
+                                        "No valid URLs found in the .txt file",
+                                    )
+                                    .into(),
+                            );
+                            return Task::none();
+                        }
+                        self.grabber_busy = true;
+                        let sock = self.paths.socket_path.clone();
+                        Task::perform(
+                            async move {
+                                match send_request(
+                                    &sock,
+                                    &IpcRequest::GrabLinks {
+                                        urls,
+                                        headers: DownloadHeaders::default(),
+                                    },
+                                )
+                                .await
+                                {
+                                    Ok(IpcResponse::Grabbed { items }) => Ok(items),
+                                    Ok(IpcResponse::Error { message }) => Err(message),
+                                    Ok(_) => Err("Unexpected daemon response".into()),
+                                    Err(e) => Err(e.to_string()),
+                                }
+                            },
+                            Message::GrabberAnalyzeDone,
+                        )
+                    }
+                    Err(e) => {
+                        self.status_banner = Some(format!("Errore lettura file: {e}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::GrabberTxtPicked(None) => Task::none(),
+            Message::GrabberAnalyze => {
+                let urls: Vec<String> = self
+                    .grabber_input
+                    .split_whitespace()
+                    .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                    .map(|s| s.to_string())
+                    .collect();
+                if urls.is_empty() {
+                    return Task::none();
+                }
+                self.grabber_busy = true;
+                self.status_banner = None;
+                let sock = self.paths.socket_path.clone();
+                Task::perform(
+                    async move {
+                        match send_request(
+                            &sock,
+                            &IpcRequest::GrabLinks {
+                                urls,
+                                headers: DownloadHeaders::default(),
+                            },
+                        )
+                        .await
+                        {
+                            Ok(IpcResponse::Grabbed { items }) => Ok(items),
+                            Ok(IpcResponse::Error { message }) => Err(message),
+                            Ok(_) => Err("Risposta inattesa dal daemon".into()),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    },
+                    Message::GrabberAnalyzeDone,
+                )
+            }
+            Message::GrabberAnalyzeDone(Ok(items)) => {
+                self.grabber_busy = false;
+                self.grabber_input.clear();
+                self.grabber_items.extend(items);
+                Task::none()
+            }
+            Message::GrabberAnalyzeDone(Err(e)) => {
+                self.grabber_busy = false;
+                self.status_banner = Some(format!("Errore LinkGrabber: {e}"));
+                Task::none()
+            }
+            Message::GrabberToggleItem(id, checked) => {
+                if let Some(item) = self.grabber_items.iter_mut().find(|i| i.id == id) {
+                    item.selected = checked;
+                }
+                Task::none()
+            }
+            Message::GrabberFilterChanged(s) => {
+                self.grabber_filter = s;
+                Task::none()
+            }
+            Message::GrabberSelectAll(select) => {
+                let q = self.grabber_filter.trim().to_ascii_lowercase();
+                for item in &mut self.grabber_items {
+                    if q.is_empty()
+                        || item.filename.to_ascii_lowercase().contains(&q)
+                        || item.url.to_ascii_lowercase().contains(&q)
+                    {
+                        item.selected = select;
+                    }
+                }
+                Task::none()
+            }
+            Message::GrabberPlaylistSubfolderToggled(v) => {
+                self.grabber_playlist_subfolder = v;
+                Task::none()
+            }
+            Message::GrabberDestChanged(s) => {
+                self.grabber_dest_dir = s;
+                Task::none()
+            }
+            Message::GrabberMediaModeChanged(mode) => {
+                self.grabber_media_mode = mode;
+                self.grabber_format = if mode.is_video() {
+                    "mp4".into()
+                } else {
+                    "mp3".into()
+                };
+                Task::none()
+            }
+            Message::GrabberQualityChanged(q) => {
+                self.grabber_quality = q;
+                Task::none()
+            }
+            Message::GrabberFormatChanged(f) => {
+                self.grabber_format = f;
+                Task::none()
+            }
+            Message::GrabberSubLangChanged(lang) => {
+                self.grabber_sub_lang = lang;
+                Task::none()
+            }
+            Message::GrabberEmbedMetadataToggled(v) => {
+                self.grabber_embed_metadata = v;
+                Task::none()
+            }
+            Message::GrabberSponsorBlockToggled(v) => {
+                self.grabber_sponsorblock = v;
+                Task::none()
+            }
+            Message::GrabberPrefixSelected(p) => {
+                self.grabber_prefix = p;
+                Task::none()
+            }
+            Message::GrabberStartSelected { start_immediately } => {
+                let selected: Vec<GrabbedLink> = self
+                    .grabber_items
+                    .iter()
+                    .filter(|i| i.selected)
+                    .cloned()
+                    .collect();
+                if selected.is_empty() {
+                    return Task::none();
+                }
+                self.grabber_items.retain(|i| !i.selected);
+                self.active_tab = ActiveTab::Downloads;
+
+                let dest_dir = PathBuf::from(&self.grabber_dest_dir);
+                let use_pl_subfolder = self.grabber_playlist_subfolder;
+                let prefix_choice = self.grabber_prefix;
+                let media_opts = MediaOptions {
+                    mode: self.grabber_media_mode.to_core(),
+                    max_height: self.grabber_quality.max_height,
+                    format: self.grabber_format.clone(),
+                    sub_lang: if self.grabber_media_mode.has_subtitles() {
+                        Some(self.grabber_sub_lang.value.to_string())
+                    } else {
+                        None
+                    },
+                    embed_metadata: self.grabber_embed_metadata,
+                    sponsorblock_remove: self.grabber_sponsorblock,
+                    clip_range: None,
+                    prefix_upload_date: prefix_choice == PrefixChoice::UploadDate,
+                };
+
+                let total_selected = selected.len();
+                let width = if total_selected >= 1000 { 4 } else { 3 };
+                let sock = self.paths.socket_path.clone();
+                Task::perform(
+                    async move {
+                        for (idx, item) in selected.into_iter().enumerate() {
+                            let final_name = if prefix_choice == PrefixChoice::PlaylistIndex {
+                                format!("{:0width$} - {}", idx + 1, item.filename, width = width)
+                            } else {
+                                item.filename
+                            };
+                            let item_dest = if use_pl_subfolder {
+                                if let Some(pl) = item.playlist_title.filter(|s| !s.trim().is_empty()) {
+                                    dest_dir.join(pl)
+                                } else {
+                                    dest_dir.clone()
+                                }
+                            } else {
+                                dest_dir.clone()
+                            };
+                            let params = AddDownloadParams {
+                                url: item.url,
+                                filename: Some(final_name),
+                                dest_dir: Some(item_dest),
+                                headers: item.headers,
+                                start_immediately,
+                                probe: item.probe,
+                                confirmation_id: None,
+                                kind: if item.is_media {
+                                    DownloadKind::Media
+                                } else {
+                                    DownloadKind::Http
+                                },
+                                media_options: if item.is_media {
+                                    Some(media_opts.clone())
+                                } else {
+                                    None
+                                },
+                                expected_checksum: None,
+                            };
+                            let _ = send_request(&sock, &IpcRequest::AddDownload { params }).await;
+                        }
+                        Ok(())
+                    },
+                    Message::IpcActionDone,
+                )
+            }
+            Message::GrabberClear => {
+                self.grabber_items.clear();
+                Task::none()
+            }
+
+            // Per-download actions
+            Message::PauseDownload(id) => self.send_ipc(IpcRequest::Pause { id }),
+            Message::ResumeDownload(id) => self.send_ipc(IpcRequest::Resume { id }),
+            Message::CancelDownload(id) => self.send_ipc(IpcRequest::Cancel { id }),
+            Message::CopyDownloadUrl(url) => {
+                self.status_banner = Some(
+                    self.lang()
+                        .t("URL copiato negli appunti.", "URL copied to clipboard.")
+                        .into(),
+                );
+                clipboard::write(url)
+            }
+            Message::ChangePriority(id, delta) => {
+                self.send_ipc(IpcRequest::SetPriority { id, delta })
+            }
+            Message::OpenUpdateLinkModal(id, filename) => {
+                self.update_link_draft = Some(UpdateLinkDraft {
+                    download_id: id,
+                    filename,
+                    new_url: String::new(),
+                });
+                Task::none()
+            }
+            Message::UpdateLinkInputChanged(s) => {
+                if let Some(d) = &mut self.update_link_draft {
+                    d.new_url = s;
+                }
+                Task::none()
+            }
+            Message::SubmitUpdateLink => {
+                if let Some(draft) = self.update_link_draft.take() {
+                    let url = draft.new_url.trim().to_string();
+                    if !url.is_empty() {
+                        return self.send_ipc(IpcRequest::UpdateLink {
+                            id: draft.download_id,
+                            new_url: url,
+                            headers: None,
+                        });
+                    }
+                }
+                Task::none()
+            }
+            Message::CloseUpdateLinkModal => {
+                self.update_link_draft = None;
+                Task::none()
+            }
+
+            // Session completed
+            Message::OpenFolder(path) => {
+                let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or(path);
+                let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                Task::none()
+            }
+            Message::ClearSessionCompleted => {
+                self.session_completed.clear();
+                Task::none()
+            }
+
+            // Settings
+            Message::SelectSettingsTab(tab) => {
+                self.settings_tab = tab;
+                Task::none()
+            }
+            Message::CloseSettings => {
+                self.show_settings = false;
+                self.apply_settings_to_inputs(&self.settings.clone());
+                Task::none()
+            }
+            Message::SettingsMaxConcurrentChanged(s) => {
+                self.settings_max_concurrent_input = s;
+                Task::none()
+            }
+            Message::SettingsConnsChanged(s) => {
+                self.settings_conns_input = s;
+                Task::none()
+            }
+            Message::SettingsPartialsChanged(s) => {
+                self.settings_partials_input = s;
+                Task::none()
+            }
+            Message::SettingsDefaultDestChanged(s) => {
+                self.settings_default_dest_input = s;
+                Task::none()
+            }
+            Message::SettingsCategoryDestChanged(idx, s) => {
+                if let Some(entry) = self.settings_category_inputs.get_mut(idx) {
+                    entry.2 = s;
+                }
+                Task::none()
+            }
+            Message::SettingsCategoryClear(idx) => {
+                if let Some(entry) = self.settings_category_inputs.get_mut(idx) {
+                    entry.2.clear();
+                }
+                Task::none()
+            }
+            Message::SettingsProxyChanged(s) => {
+                self.settings_proxy_input = s;
+                Task::none()
+            }
+            Message::SettingsThemeSelected(t) => {
+                self.settings_theme = t;
+                self.settings.theme = t.to_core();
+                Task::none()
+            }
+            Message::SettingsLanguageSelected(l) => {
+                self.settings_language = l;
+                self.settings.language = l.to_core();
+                self.sync_tray_state();
+                Task::none()
+            }
+            Message::SettingsConflictSelected(c) => {
+                self.settings_conflict = c;
+                Task::none()
+            }
+            Message::SettingsCookiesBrowserSelected(b) => {
+                self.settings_cookies_browser = b;
+                Task::none()
+            }
+            Message::SettingsScheduleEnabledToggled(v) => {
+                self.settings_sched_enabled = v;
+                Task::none()
+            }
+            Message::SettingsScheduleStartChanged(s) => {
+                self.settings_sched_start = s;
+                Task::none()
+            }
+            Message::SettingsScheduleEndChanged(s) => {
+                self.settings_sched_end = s;
+                Task::none()
+            }
+            Message::SettingsSchedulePauseOutsideToggled(v) => {
+                self.settings_sched_pause_outside = v;
+                Task::none()
+            }
+            Message::CopyMcpConfig => {
+                let snippet = mcp_config_snippet();
+                self.status_banner = Some(
+                    self.lang()
+                        .t(
+                            "Configurazione JSON MCP copiata negli appunti!",
+                            "MCP JSON configuration copied to clipboard!",
+                        )
+                        .into(),
+                );
+                clipboard::write(snippet)
+            }
+            Message::SaveSettings => {
+                let mut next = self.settings.clone();
+                if let Ok(v) = self.settings_max_concurrent_input.trim().parse::<usize>() {
+                    next.max_concurrent = v.clamp(1, 16);
+                }
+                if let Ok(v) = self.settings_conns_input.trim().parse::<usize>() {
+                    next.connections_per_download = v.clamp(1, 16);
+                }
+                if !self.settings_partials_input.trim().is_empty() {
+                    next.partials_dir = PathBuf::from(self.settings_partials_input.trim());
+                }
+                if !self.settings_default_dest_input.trim().is_empty() {
+                    next.default_download_dir =
+                        PathBuf::from(self.settings_default_dest_input.trim());
+                }
+                for (idx, (_, _, path_str)) in self.settings_category_inputs.iter().enumerate() {
+                    if let Some(cat) = next.categories.get_mut(idx) {
+                        let trimmed = path_str.trim();
+                        cat.dest_dir = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(PathBuf::from(trimmed))
+                        };
+                    }
+                }
+                let proxy = self.settings_proxy_input.trim().to_string();
+                next.proxy_url = if proxy.is_empty() { None } else { Some(proxy) };
+                next.theme = self.settings_theme.to_core();
+                next.language = self.settings_language.to_core();
+                next.conflict_policy = self.settings_conflict.to_core();
+                next.ytdlp_cookies_browser = if self.settings_cookies_browser == "None" {
+                    None
+                } else {
+                    Some(self.settings_cookies_browser.clone())
+                };
+                next.schedule = ScheduleConfig {
+                    enabled: self.settings_sched_enabled,
+                    start_hour: self.settings_sched_start.trim().parse::<u8>().unwrap_or(1).min(23),
+                    end_hour: self.settings_sched_end.trim().parse::<u8>().unwrap_or(7).min(23),
+                    pause_outside_window: self.settings_sched_pause_outside,
+                };
+                self.settings = next.clone();
+                self.show_settings = false;
+                self.send_ipc(IpcRequest::UpdateSettings { settings: next })
+            }
+        }
+    }
+
+    fn lang(&self) -> ResolvedLang {
+        ResolvedLang::from_setting(self.settings.language)
+    }
+
+    pub fn view(&self, _id: window::Id) -> Element<'_, Message> {
+        let l = self.lang();
+        let current_preset = SPEED_PRESETS
+            .iter()
+            .copied()
+            .find(|p| p.bps == self.settings.speed_limit_bps)
+            .unwrap_or(SPEED_PRESETS[0]);
+
+        let dl_tab_label = format!("{} ({})", l.t("Download", "Downloads"), self.downloads.len());
+        let grab_tab_label = if self.grabber_items.is_empty() {
+            "LinkGrabber".to_string()
+        } else {
+            format!("LinkGrabber ({})", self.grabber_items.len())
+        };
+
+        let toolbar = row![
+            button(text(dl_tab_label).size(14))
+                .on_press(Message::SelectTab(ActiveTab::Downloads))
+                .padding([7, 14]),
+            button(text(grab_tab_label).size(14))
+                .on_press(Message::SelectTab(ActiveTab::LinkGrabber))
+                .padding([7, 14]),
+            button(text("+ URL").size(14))
+                .on_press(Message::OpenAddUrlModal)
+                .padding([7, 12]),
+            button(text(l.t("Riprendi", "Resume")).size(13))
+                .on_press(Message::ResumeAll)
+                .padding([7, 10]),
+            button(text(l.t("Pausa", "Pause")).size(13))
+                .on_press(Message::PauseAll)
+                .padding([7, 10]),
+            Space::with_width(Length::Fill),
+            text(l.t("Limite:", "Limit:")).size(13),
+            pick_list(SPEED_PRESETS, Some(current_preset), Message::SpeedPresetSelected)
+                .padding([5, 10]),
+            button(text(l.t("Impostazioni", "Settings")).size(13))
+                .on_press(Message::ToggleSettings)
+                .padding([7, 10]),
+            button(text(l.t("Esci", "Quit")).size(13))
+                .on_press(Message::QuitApp)
+                .padding([7, 10]),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center);
+
+        let mut body = column![toolbar, horizontal_rule(1)].spacing(10);
+
+        if let Some(err) = &self.status_banner {
+            body = body.push(
+                container(text(err).size(13).color(Color::from_rgb(1.0, 0.65, 0.55)))
+                    .padding(8)
+                    .width(Length::Fill)
+                    .style(card_style),
+            );
+        }
+
+        // Main central area: Settings takes the full area cleanly with its own internal scroll,
+        // so fields and labels are never vertically squished or clipped!
+        if self.show_settings {
+            body = body.push(self.view_settings_panel());
+        } else {
+            if let Some(draft) = &self.active_confirm {
+                body = body.push(self.view_confirm_dialog(draft));
+            } else if self.show_add_url {
+                body = body.push(self.view_add_url_panel());
+            } else if let Some(draft) = &self.update_link_draft {
+                body = body.push(self.view_update_link_panel(draft));
+            }
+
+            // Active Tab content
+            match self.active_tab {
+                ActiveTab::Downloads => {
+                    body = body.push(self.view_downloads_tab());
+                }
+                ActiveTab::LinkGrabber => {
+                    body = body.push(self.view_linkgrabber_tab());
+                }
+            }
+        }
+
+        // Bottom status bar with live free disk space
+        let post_choice = PostQueueChoice::from_core(self.post_queue_action);
+        let free_label = cachyall_core::config::free_space_bytes(&self.settings.default_download_dir)
+            .map(|b| format!("{}: {}", l.t("Liberi", "Free"), format_bytes(b)))
+            .unwrap_or_default();
+        let status_bar = row![
+            text(format!(
+                "{}: {}/s",
+                l.t("Velocità", "Speed"),
+                format_bytes(self.total_speed_bps)
+            ))
+            .size(13),
+            text("•").size(13),
+            text(format!(
+                "{}: {}",
+                l.t("Attivi", "Active"),
+                self.downloads.len()
+            ))
+            .size(13),
+            text("•").size(13),
+            text(free_label)
+                .size(12)
+                .color(Color::from_rgb(0.6, 0.72, 0.76)),
+            Space::with_width(Length::Fill),
+            text(l.t("A fine coda:", "After queue:"))
+                .size(12)
+                .color(Color::from_rgb(0.7, 0.75, 0.82)),
+            pick_list(
+                POST_QUEUE_CHOICES,
+                Some(post_choice),
+                Message::PostQueueChoiceSelected
+            )
+            .padding([3, 8]),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        body = body.push(horizontal_rule(1)).push(status_bar);
+
+        container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(14)
+            .into()
+    }
+
+    fn view_downloads_tab(&self) -> Element<'_, Message> {
+        let mut list_col = column![].spacing(8);
+        let err_count = self
+            .downloads
+            .iter()
+            .filter(|d| d.status == DownloadStatus::Error)
+            .count();
+        if err_count > 0 {
+            list_col = list_col.push(
+                row![
+                    text(format!(
+                        "{} {}",
+                        err_count,
+                        self.lang().t("download in errore", "failed download(s)")
+                    ))
+                    .size(13)
+                    .color(Color::from_rgb(1.0, 0.62, 0.52)),
+                    Space::with_width(Length::Fill),
+                    button(
+                        text(self.lang().t("Riprova tutti gli errori", "Retry all errors"))
+                            .size(12)
+                    )
+                    .on_press(Message::RetryErrors)
+                    .padding([5, 12]),
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+
+        if self.downloads.is_empty() && self.session_completed.is_empty() {
+            list_col = list_col.push(
+                container(
+                    column![
+                        text("Nessun download attivo o parziale").size(18),
+                        text("Clicca '+ URL', usa 'LinkGrabber' per playlist/link multipli, oppure scarica da Brave.")
+                            .size(13)
+                            .color(Color::from_rgb(0.65, 0.68, 0.74)),
+                    ]
+                    .spacing(6)
+                    .align_x(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding(40)
+                .center_x(Length::Fill),
+            );
+        } else {
+            for dl in &self.downloads {
+                list_col = list_col.push(self.view_download_card(dl));
+            }
+
+            if !self.session_completed.is_empty() {
+                list_col = list_col.push(
+                    row![
+                        text("Completati in questa sessione (non salvati su disco)")
+                            .size(13)
+                            .color(Color::from_rgb(0.6, 0.85, 0.7)),
+                        Space::with_width(Length::Fill),
+                        button(text("Pulisci lista").size(12))
+                            .on_press(Message::ClearSessionCompleted)
+                            .padding([4, 10]),
+                    ]
+                    .align_y(Alignment::Center),
+                );
+                for item in &self.session_completed {
+                    let check_badge = if item.checksum_verified == Some(true) {
+                        "  •  ✓ Checksum OK"
+                    } else {
+                        ""
+                    };
+                    list_col = list_col.push(
+                        container(
+                            row![
+                                column![
+                                    text(&item.filename).size(14),
+                                    text(format!(
+                                        "{}{}  •  {}",
+                                        format_bytes(item.total_bytes),
+                                        check_badge,
+                                        item.dest_path.display()
+                                    ))
+                                    .size(12)
+                                    .color(Color::from_rgb(0.65, 0.7, 0.75)),
+                                ]
+                                .spacing(2),
+                                Space::with_width(Length::Fill),
+                                button(text("Apri cartella").size(12))
+                                    .on_press(Message::OpenFolder(item.dest_path.clone()))
+                                    .padding([5, 10]),
+                            ]
+                            .align_y(Alignment::Center)
+                            .spacing(10),
+                        )
+                        .padding(10)
+                        .width(Length::Fill)
+                        .style(card_style),
+                    );
+                }
+            }
+        }
+
+        scrollable(list_col).height(Length::Fill).into()
+    }
+
+    fn view_linkgrabber_tab(&self) -> Element<'_, Message> {
+        let analyze_btn = if self.grabber_busy {
+            button(text("Analisi...").size(14)).padding([7, 14])
+        } else {
+            button(text("Analizza link").size(14))
+                .on_press(Message::GrabberAnalyze)
+                .padding([7, 14])
+        };
+
+        let formats: Vec<String> = if self.grabber_media_mode.is_video() {
+            VIDEO_FORMATS.iter().map(|s| s.to_string()).collect()
+        } else {
+            AUDIO_FORMATS.iter().map(|s| s.to_string()).collect()
+        };
+
+        let mut media_bar = row![
+            text("Media:").size(13),
+            pick_list(
+                MEDIA_MODES,
+                Some(self.grabber_media_mode),
+                Message::GrabberMediaModeChanged
+            )
+            .padding([5, 8]),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if self.grabber_media_mode.is_video() {
+            media_bar = media_bar.push(
+                pick_list(
+                    default_quality_presets(),
+                    Some(self.grabber_quality.clone()),
+                    Message::GrabberQualityChanged,
+                )
+                .padding([5, 8]),
+            );
+        }
+
+        if self.grabber_media_mode.needs_format() {
+            media_bar = media_bar.push(
+                pick_list(
+                    formats,
+                    Some(self.grabber_format.clone()),
+                    Message::GrabberFormatChanged,
+                )
+                .padding([5, 8]),
+            );
+        }
+
+        if self.grabber_media_mode.has_subtitles() {
+            media_bar = media_bar.push(
+                pick_list(
+                    SUB_LANG_PRESETS,
+                    Some(self.grabber_sub_lang),
+                    Message::GrabberSubLangChanged,
+                )
+                .padding([5, 8]),
+            );
+        }
+
+        let mut col = column![
+            row![
+                text_input(
+                    self.lang().t(
+                        "Incolla uno o più URL (separati da spazio) o una playlist YouTube...",
+                        "Paste one or more URLs (space-separated) or a YouTube playlist...",
+                    ),
+                    &self.grabber_input
+                )
+                .on_input(Message::GrabberInputChanged)
+                .on_submit(Message::GrabberAnalyze)
+                .padding(7),
+                analyze_btn,
+                button(text(self.lang().t("Importa .txt", "Import .txt")).size(13))
+                    .on_press(Message::GrabberImportTxt)
+                    .padding([7, 12]),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text("Destinazione:").size(13),
+                text_input("", &self.grabber_dest_dir)
+                    .on_input(Message::GrabberDestChanged)
+                    .padding(6),
+                button(text("Sfoglia...").size(13))
+                    .on_press(Message::BrowseFolder(FolderPickTarget::GrabberDest))
+                    .padding([6, 12]),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            media_bar,
+            row![
+                checkbox("Metadati + Copertina", self.grabber_embed_metadata)
+                    .on_toggle(Message::GrabberEmbedMetadataToggled),
+                checkbox("SponsorBlock", self.grabber_sponsorblock)
+                    .on_toggle(Message::GrabberSponsorBlockToggled),
+                checkbox(
+                    self.lang().t("Sottocartella playlist", "Playlist subfolder"),
+                    self.grabber_playlist_subfolder
+                )
+                .on_toggle(Message::GrabberPlaylistSubfolderToggled),
+                text(self.lang().t("Prefisso:", "Prefix:")).size(12),
+                pick_list(
+                    PREFIX_CHOICES,
+                    Some(self.grabber_prefix),
+                    Message::GrabberPrefixSelected
+                )
+                .padding([4, 8]),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text_input(
+                    self.lang().t("Filtra per titolo o URL...", "Filter by title or URL..."),
+                    &self.grabber_filter
+                )
+                .on_input(Message::GrabberFilterChanged)
+                .width(Length::Fixed(230.0))
+                .padding(5),
+                button(text(self.lang().t("Tutti", "All")).size(12))
+                    .on_press(Message::GrabberSelectAll(true))
+                    .padding([5, 10]),
+                button(text(self.lang().t("Nessuno", "None")).size(12))
+                    .on_press(Message::GrabberSelectAll(false))
+                    .padding([5, 10]),
+                Space::with_width(Length::Fill),
+                button(text(self.lang().t("Scarica selezionati", "Download selected")).size(13))
+                    .on_press(Message::GrabberStartSelected {
+                        start_immediately: true
+                    })
+                    .padding([6, 12]),
+                button(text(self.lang().t("Aggiungi in pausa", "Add paused")).size(13))
+                    .on_press(Message::GrabberStartSelected {
+                        start_immediately: false
+                    })
+                    .padding([6, 10]),
+                button(text(self.lang().t("Pulisci", "Clear")).size(13))
+                    .on_press(Message::GrabberClear)
+                    .padding([6, 10]),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8);
+
+        let filter_q = self.grabber_filter.trim().to_ascii_lowercase();
+        let mut items_col = column![].spacing(6);
+        if self.grabber_items.is_empty() {
+            items_col = items_col.push(
+                container(
+                    text("Incolla qui link diretti o playlist YouTube/video per analizzarli prima di scaricarli.")
+                        .size(13)
+                        .color(Color::from_rgb(0.65, 0.68, 0.74)),
+                )
+                .padding(30)
+                .center_x(Length::Fill),
+            );
+        } else {
+            for item in &self.grabber_items {
+                if !filter_q.is_empty()
+                    && !item.filename.to_ascii_lowercase().contains(&filter_q)
+                    && !item.url.to_ascii_lowercase().contains(&filter_q)
+                {
+                    continue;
+                }
+                let badge = if item.is_media { "[VIDEO/AUDIO]" } else { "[HTTP]" };
+                let meta = if let Some(sz) = item.total_size {
+                    format_bytes(sz)
+                } else if let Some(dur) = item.duration_secs {
+                    format!("Durata {}", format_duration(dur))
+                } else {
+                    "Pronto".into()
+                };
+                let id = item.id;
+                items_col = items_col.push(
+                    container(
+                        row![
+                            checkbox("", item.selected)
+                                .on_toggle(move |v| Message::GrabberToggleItem(id, v)),
+                            text(badge)
+                                .size(11)
+                                .color(if item.is_media {
+                                    Color::from_rgb(0.45, 0.9, 0.7)
+                                } else {
+                                    Color::from_rgb(0.55, 0.78, 1.0)
+                                }),
+                            column![
+                                text(&item.filename).size(14),
+                                text(&item.url)
+                                    .size(11)
+                                    .color(Color::from_rgb(0.55, 0.6, 0.68)),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                            text(meta).size(12).color(Color::from_rgb(0.75, 0.8, 0.85)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(8)
+                    .width(Length::Fill)
+                    .style(card_style),
+                );
+            }
+        }
+
+        col = col.push(scrollable(items_col).height(Length::Fill));
+        col.height(Length::Fill).into()
+    }
+
+    fn view_confirm_dialog<'a>(&'a self, draft: &'a ConfirmDraft) -> Element<'a, Message> {
+        let mut content = column![
+            text(if draft.is_media {
+                "Conferma Download Video / Audio"
+            } else {
+                "Conferma Download"
+            })
+            .size(17),
+            text(&draft.url)
+                .size(12)
+                .color(Color::from_rgb(0.6, 0.75, 0.95)),
+        ]
+        .spacing(10);
+
+        if draft.is_media {
+            if !self.has_ytdlp || !self.has_ffmpeg {
+                let missing = match (self.has_ytdlp, self.has_ffmpeg) {
+                    (false, false) => "yt-dlp & ffmpeg",
+                    (false, true) => "yt-dlp",
+                    (true, false) => "ffmpeg",
+                    (true, true) => "",
+                };
+                content = content.push(
+                    text(format!(
+                        "⚠ {} non trovato. Installalo su CachyOS: sudo pacman -S yt-dlp ffmpeg",
+                        missing
+                    ))
+                    .size(12)
+                    .color(Color::from_rgb(1.0, 0.68, 0.45)),
+                );
+            }
+            let mut info_parts = Vec::new();
+            if let Some(mp) = &draft.media_probe {
+                if let Some(up) = &mp.uploader {
+                    info_parts.push(up.clone());
+                }
+                if let Some(dur) = mp.duration_secs {
+                    info_parts.push(format!("Durata: {}", format_duration(dur)));
+                }
+                if !mp.available_heights.is_empty() {
+                    let max_h = mp.available_heights[0];
+                    info_parts.push(format!("Max rilevata: {max_h}p"));
+                }
+                if mp.is_playlist {
+                    info_parts.push(format!("Playlist ({} elementi)", mp.entries.len()));
+                }
+            } else {
+                info_parts.push("Stream media rilevato (yt-dlp + ffmpeg)".into());
+            }
+
+            content = content.push(
+                text(info_parts.join("  •  "))
+                    .size(13)
+                    .color(Color::from_rgb(0.55, 0.9, 0.75)),
+            );
+
+            let formats: Vec<String> = if draft.media_mode.is_video() {
+                VIDEO_FORMATS.iter().map(|s| s.to_string()).collect()
+            } else {
+                AUDIO_FORMATS.iter().map(|s| s.to_string()).collect()
+            };
+
+            let mut media_row = row![
+                text("Modalità:").size(13).width(Length::Fixed(105.0)),
+                pick_list(
+                    MEDIA_MODES,
+                    Some(draft.media_mode),
+                    Message::ConfirmMediaModeChanged
+                )
+                .padding([5, 10]),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if draft.media_mode.is_video() {
+                media_row = media_row.push(
+                    pick_list(
+                        draft.quality_options.as_slice(),
+                        Some(draft.quality.clone()),
+                        Message::ConfirmQualityChanged,
+                    )
+                    .padding([5, 10]),
+                );
+            }
+
+            if draft.media_mode.needs_format() {
+                media_row = media_row.push(
+                    pick_list(
+                        formats,
+                        Some(draft.format.clone()),
+                        Message::ConfirmFormatChanged,
+                    )
+                    .padding([5, 10]),
+                );
+            }
+
+            if draft.media_mode.has_subtitles() {
+                media_row = media_row.push(
+                    pick_list(
+                        SUB_LANG_PRESETS,
+                        Some(draft.sub_lang),
+                        Message::ConfirmSubLangChanged,
+                    )
+                    .padding([5, 10]),
+                );
+            }
+
+            content = content.push(media_row).push(
+                row![
+                    checkbox("Metadati + Copertina", draft.embed_metadata)
+                        .on_toggle(Message::ConfirmEmbedMetadataToggled),
+                    checkbox("SponsorBlock", draft.sponsorblock_remove)
+                        .on_toggle(Message::ConfirmSponsorBlockToggled),
+                    checkbox(
+                        self.lang().t("Prefisso data (YYYY-MM-DD)", "Date prefix (YYYY-MM-DD)"),
+                        draft.prefix_upload_date
+                    )
+                    .on_toggle(Message::ConfirmPrefixDateToggled),
+                    Space::with_width(Length::Fixed(8.0)),
+                    text("Clip:").size(13),
+                    text_input("01:30-03:45", &draft.clip_range)
+                        .on_input(Message::ConfirmClipRangeChanged)
+                        .width(Length::Fixed(115.0))
+                        .padding(5),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        } else {
+            let size_info = match draft.probe.as_ref().and_then(|p| p.total_size) {
+                Some(sz) => format_bytes(sz),
+                None => "Dimensione sconosciuta".into(),
+            };
+            let resume_badge = match draft.probe.as_ref().map(|p| p.supports_ranges) {
+                Some(true) => "Resume: Supportato (multi-connessione)",
+                Some(false) => "Resume: Non dichiarato dal server",
+                None => "Resume: In verifica all'avvio",
+            };
+            content = content.push(
+                text(format!("{size_info}  •  {resume_badge}"))
+                    .size(13)
+                    .color(Color::from_rgb(0.55, 0.9, 0.75)),
+            );
+        }
+
+        content = content
+            .push(
+                row![
+                    text("Nome file:").size(13).width(Length::Fixed(105.0)),
+                    text_input("nome_file.ext", &draft.filename)
+                        .on_input(Message::ConfirmFilenameChanged)
+                        .padding(6),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .push(
+                row![
+                    text("Destinazione:").size(13).width(Length::Fixed(105.0)),
+                    text_input("/home/user/Downloads", &draft.dest_dir)
+                        .on_input(Message::ConfirmDestChanged)
+                        .padding(6),
+                    button(text("Sfoglia...").size(13))
+                        .on_press(Message::BrowseFolder(FolderPickTarget::ConfirmDest))
+                        .padding([6, 12]),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+
+        if !draft.is_media {
+            content = content.push(
+                row![
+                    text("Checksum:").size(13).width(Length::Fixed(105.0)),
+                    text_input("Opzionale (SHA256 o MD5)", &draft.checksum)
+                        .on_input(Message::ConfirmChecksumChanged)
+                        .padding(6),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        let mut btn_row = row![
+            button(text("Scarica ora").size(14))
+                .on_press(Message::ConfirmSubmit {
+                    start_immediately: true
+                })
+                .padding([7, 16]),
+            button(text("Aggiungi in pausa").size(14))
+                .on_press(Message::ConfirmSubmit {
+                    start_immediately: false
+                })
+                .padding([7, 14]),
+        ]
+        .spacing(8);
+
+        if draft
+            .media_probe
+            .as_ref()
+            .is_some_and(|m| m.is_playlist && !m.entries.is_empty())
+        {
+            btn_row = btn_row.push(
+                button(text("Apri playlist in LinkGrabber").size(13))
+                    .on_press(Message::ConfirmSendPlaylistToGrabber)
+                    .padding([7, 12]),
+            );
+        }
+
+        btn_row = btn_row.push(Space::with_width(Length::Fill)).push(
+            button(text("Annulla").size(14))
+                .on_press(Message::ConfirmCancel)
+                .padding([7, 14]),
+        );
+
+        content = content.push(btn_row);
+
+        container(scrollable(content.padding(4)))
+            .padding(12)
+            .width(Length::Fill)
+            .max_height(360)
+            .style(modal_style)
+            .into()
+    }
+
+    fn view_add_url_panel(&self) -> Element<'_, Message> {
+        let submit_btn = if self.probing_manual {
+            button(text("Analisi in corso...").size(14)).padding([7, 14])
+        } else {
+            button(text("Analizza & Conferma").size(14))
+                .on_press(Message::ProbeManualUrl)
+                .padding([7, 14])
+        };
+
+        container(
+            column![
+                text("Aggiungi nuovo URL (file diretto o video YouTube/HLS)").size(16),
+                row![
+                    text_input("https://...", &self.add_url_input)
+                        .on_input(Message::AddUrlInputChanged)
+                        .on_submit(Message::ProbeManualUrl)
+                        .padding(7),
+                    submit_btn,
+                    button(text("Chiudi").size(14))
+                        .on_press(Message::CloseAddUrlModal)
+                        .padding([7, 12]),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(modal_style)
+        .into()
+    }
+
+    fn view_update_link_panel<'a>(&'a self, draft: &'a UpdateLinkDraft) -> Element<'a, Message> {
+        container(
+            column![
+                text(format!("Aggiorna link scaduto per: {}", draft.filename)).size(15),
+                text("I byte già scaricati nel file .part verranno mantenuti.")
+                    .size(12)
+                    .color(Color::from_rgb(0.65, 0.85, 0.7)),
+                row![
+                    text_input("Incolla il nuovo URL valido...", &draft.new_url)
+                        .on_input(Message::UpdateLinkInputChanged)
+                        .on_submit(Message::SubmitUpdateLink)
+                        .padding(7),
+                    button(text("Aggiorna e Riprendi").size(14))
+                        .on_press(Message::SubmitUpdateLink)
+                        .padding([7, 14]),
+                    button(text("Annulla").size(14))
+                        .on_press(Message::CloseUpdateLinkModal)
+                        .padding([7, 12]),
+                ]
+                .spacing(8),
+            ]
+            .spacing(8),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(modal_style)
+        .into()
+    }
+
+    fn view_settings_panel(&self) -> Element<'_, Message> {
+        let header = row![
+            text("Impostazioni").size(16),
+            Space::with_width(Length::Fixed(16.0)),
+            button(
+                text(if self.settings_tab == SettingsTab::Folders {
+                    "• Cartelle"
+                } else {
+                    "Cartelle"
+                })
+                .size(13),
+            )
+            .on_press(Message::SelectSettingsTab(SettingsTab::Folders))
+            .padding([5, 12]),
+            button(
+                text(if self.settings_tab == SettingsTab::Network {
+                    "• Download & Rete"
+                } else {
+                    "Download & Rete"
+                })
+                .size(13),
+            )
+            .on_press(Message::SelectSettingsTab(SettingsTab::Network))
+            .padding([5, 12]),
+            button(
+                text(if self.settings_tab == SettingsTab::Appearance {
+                    "• Aspetto"
+                } else {
+                    "Aspetto"
+                })
+                .size(13),
+            )
+            .on_press(Message::SelectSettingsTab(SettingsTab::Appearance))
+            .padding([5, 12]),
+            button(
+                text(if self.settings_tab == SettingsTab::Mcp {
+                    "• AI / MCP"
+                } else {
+                    "AI / MCP"
+                })
+                .size(13),
+            )
+            .on_press(Message::SelectSettingsTab(SettingsTab::Mcp))
+            .padding([5, 12]),
+            Space::with_width(Length::Fill),
+            button(text("×").size(14))
+                .on_press(Message::CloseSettings)
+                .padding([4, 10]),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let mut tab_body = column![].spacing(9);
+
+        match self.settings_tab {
+            SettingsTab::Folders => {
+                tab_body = tab_body
+                    .push(
+                        row![
+                            text("Cartella .part:").size(13).width(Length::Fixed(190.0)),
+                            text_input("", &self.settings_partials_input)
+                                .on_input(Message::SettingsPartialsChanged)
+                                .padding(6),
+                            button(text("Sfoglia...").size(13))
+                                .on_press(Message::BrowseFolder(FolderPickTarget::SettingsPartials))
+                                .padding([6, 12]),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .push(
+                        row![
+                            text("Cartella generica (Catch-All):")
+                                .size(13)
+                                .width(Length::Fixed(190.0)),
+                            text_input("", &self.settings_default_dest_input)
+                                .on_input(Message::SettingsDefaultDestChanged)
+                                .padding(6),
+                            button(text("Sfoglia...").size(13))
+                                .on_press(Message::BrowseFolder(
+                                    FolderPickTarget::SettingsDefaultDest
+                                ))
+                                .padding([6, 12]),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .push(
+                        text("Cartelle specifiche per tipologia (lascia vuoto per usare la cartella Catch-All):")
+                            .size(12)
+                            .color(Color::from_rgb(0.65, 0.72, 0.8)),
+                    );
+
+                for (idx, (name, exts, dest)) in self.settings_category_inputs.iter().enumerate() {
+                    tab_body = tab_body.push(
+                        row![
+                            column![
+                                text(name).size(13),
+                                text(exts)
+                                    .size(10)
+                                    .color(Color::from_rgb(0.55, 0.6, 0.68)),
+                            ]
+                            .width(Length::Fixed(190.0)),
+                            text_input("Usa cartella Catch-All", dest)
+                                .on_input(move |s| Message::SettingsCategoryDestChanged(idx, s))
+                                .padding(5),
+                            button(text("Sfoglia...").size(12))
+                                .on_press(Message::BrowseFolder(
+                                    FolderPickTarget::SettingsCategory(idx)
+                                ))
+                                .padding([5, 10]),
+                            button(text("×").size(12))
+                                .on_press(Message::SettingsCategoryClear(idx))
+                                .padding([5, 9]),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    );
+                }
+
+                tab_body = tab_body.push(
+                    row![
+                        text(self.lang().t("Se il file esiste già:", "If file exists:"))
+                            .size(13)
+                            .width(Length::Fixed(190.0)),
+                        pick_list(
+                            CONFLICT_CHOICES,
+                            Some(self.settings_conflict),
+                            Message::SettingsConflictSelected
+                        )
+                        .padding([5, 10]),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+            SettingsTab::Network => {
+                let browsers: Vec<String> = COOKIE_BROWSERS.iter().map(|s| s.to_string()).collect();
+                tab_body = tab_body
+                    .push(
+                        row![
+                            text(self.lang().t("Download simultanei:", "Max concurrent:"))
+                                .size(13)
+                                .width(Length::Fixed(190.0)),
+                            text_input("3", &self.settings_max_concurrent_input)
+                                .on_input(Message::SettingsMaxConcurrentChanged)
+                                .width(Length::Fixed(80.0))
+                                .padding(6),
+                            text("(1–16)")
+                                .size(12)
+                                .color(Color::from_rgb(0.6, 0.65, 0.72)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .push(
+                        row![
+                            text(self.lang().t("Connessioni per file:", "Connections per file:"))
+                                .size(13)
+                                .width(Length::Fixed(190.0)),
+                            text_input("6", &self.settings_conns_input)
+                                .on_input(Message::SettingsConnsChanged)
+                                .width(Length::Fixed(80.0))
+                                .padding(6),
+                            text("(chunk paralleli con work-stealing, 1–16)")
+                                .size(12)
+                                .color(Color::from_rgb(0.6, 0.65, 0.72)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .push(
+                        row![
+                            text("Proxy HTTP / SOCKS5:")
+                                .size(13)
+                                .width(Length::Fixed(190.0)),
+                            text_input(
+                                "es. http://127.0.0.1:8080 (vuoto = connessione diretta)",
+                                &self.settings_proxy_input
+                            )
+                            .on_input(Message::SettingsProxyChanged)
+                            .padding(6),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .push(
+                        row![
+                            text(self.lang().t("Cookie browser (yt-dlp):", "Browser cookies (yt-dlp):"))
+                                .size(13)
+                                .width(Length::Fixed(190.0)),
+                            pick_list(
+                                browsers,
+                                Some(self.settings_cookies_browser.clone()),
+                                Message::SettingsCookiesBrowserSelected
+                            )
+                            .padding([5, 10]),
+                            text(self.lang().t(
+                                "(video privati / limite d'età)",
+                                "(login / age-restricted videos)"
+                            ))
+                            .size(12)
+                            .color(Color::from_rgb(0.6, 0.65, 0.72)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .push(
+                        row![
+                            checkbox(
+                                self.lang().t(
+                                    "Scheduler orario (fascia attiva):",
+                                    "Hourly scheduler (active window):"
+                                ),
+                                self.settings_sched_enabled
+                            )
+                            .on_toggle(Message::SettingsScheduleEnabledToggled),
+                            text(self.lang().t("Dalle", "From")).size(12),
+                            text_input("1", &self.settings_sched_start)
+                                .on_input(Message::SettingsScheduleStartChanged)
+                                .width(Length::Fixed(48.0))
+                                .padding(4),
+                            text(self.lang().t("alle", "to")).size(12),
+                            text_input("7", &self.settings_sched_end)
+                                .on_input(Message::SettingsScheduleEndChanged)
+                                .width(Length::Fixed(48.0))
+                                .padding(4),
+                            text("(0–23)")
+                                .size(11)
+                                .color(Color::from_rgb(0.6, 0.65, 0.72)),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .push(
+                        checkbox(
+                            self.lang().t(
+                                "Metti in pausa fuori dalla fascia (altrimenti rimuove il limite velocità nella fascia)",
+                                "Pause downloads outside window (otherwise lift speed limit inside window)"
+                            ),
+                            self.settings_sched_pause_outside,
+                        )
+                        .on_toggle(Message::SettingsSchedulePauseOutsideToggled),
+                    )
+                    .push(
+                        checkbox(
+                            self.lang().t(
+                                "Monitoraggio appunti (cattura link copiati nel LinkGrabber — commutabile anche dalla systray)",
+                                "Clipboard monitor (send copied URLs to LinkGrabber — also toggleable from systray)"
+                            ),
+                            self.clipboard_watch,
+                        )
+                        .on_toggle(|_| Message::ToggleClipboardWatch),
+                    );
+            }
+            SettingsTab::Appearance => {
+                tab_body = tab_body
+                    .push(
+                        row![
+                            text(self.lang().t("Lingua / Language:", "Language / Lingua:"))
+                                .size(13)
+                                .width(Length::Fixed(190.0)),
+                            pick_list(
+                                LANGUAGE_CHOICES,
+                                Some(self.settings_language),
+                                Message::SettingsLanguageSelected
+                            )
+                            .padding([5, 12]),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .push(
+                        row![
+                            text(self.lang().t("Tema interfaccia:", "Interface theme:"))
+                                .size(13)
+                                .width(Length::Fixed(190.0)),
+                            pick_list(
+                                THEME_CHOICES,
+                                Some(self.settings_theme),
+                                Message::SettingsThemeSelected
+                            )
+                            .padding([5, 12]),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .push(
+                        text(self.lang().t(
+                            "Privacy: CachyAll non salva la cronologia dei download completati o annullati (solo parziali e in coda).",
+                            "Privacy: CachyAll stores zero history for completed or cancelled downloads (partials and queued only)."
+                        ))
+                        .size(12)
+                        .color(Color::from_rgb(0.6, 0.65, 0.72)),
+                    )
+                    .push(
+                        text(self.lang().t(
+                            "Avvio: nessun autostart al boot. Chiudere con X riduce nella tray KDE; 'Esci' arresta anche il daemon.",
+                            "Lifecycle: no boot autostart. Closing with X minimizes to KDE tray; 'Quit' also stops the daemon."
+                        ))
+                        .size(12)
+                        .color(Color::from_rgb(0.6, 0.65, 0.72)),
+                    )
+                    .push(
+                        text(format!(
+                            "Diagnostica: yt-dlp ({})  •  ffmpeg ({})",
+                            self.ytdlp_version_label, self.ffmpeg_version_label
+                        ))
+                        .size(12)
+                        .color(Color::from_rgb(0.55, 0.85, 0.75)),
+                    );
+            }
+            SettingsTab::Mcp => {
+                let snippet = mcp_config_snippet();
+                tab_body = tab_body
+                    .push(
+                        text(self.lang().t(
+                            "Ponte AI nativo via Model Context Protocol (MCP stdio — 0 MB di RAM a riposo).",
+                            "Native AI bridge via Model Context Protocol (MCP stdio — 0 MB RAM when idle)."
+                        ))
+                        .size(13),
+                    )
+                    .push(
+                        text(self.lang().t(
+                            "Incolla questa configurazione nel tuo client AI (Antigravity, Claude Desktop, Cursor, Gemini CLI, Claude Code):",
+                            "Paste this configuration into your AI client (Antigravity, Claude Desktop, Cursor, Gemini CLI, Claude Code):"
+                        ))
+                        .size(12)
+                        .color(Color::from_rgb(0.65, 0.72, 0.8)),
+                    )
+                    .push(
+                        container(text(snippet).size(12))
+                            .padding(10)
+                            .width(Length::Fill)
+                            .style(card_style),
+                    )
+                    .push(
+                        row![
+                            button(
+                                text(self.lang().t(
+                                    "Copia configurazione JSON",
+                                    "Copy JSON configuration"
+                                ))
+                                .size(13)
+                            )
+                            .on_press(Message::CopyMcpConfig)
+                            .padding([6, 14]),
+                            text(self.lang().t(
+                                "Tool esposti: list_downloads, add_download, grab_links, pause/resume/cancel, set_speed_limit",
+                                "Exposed tools: list_downloads, add_download, grab_links, pause/resume/cancel, set_speed_limit"
+                            ))
+                            .size(11)
+                            .color(Color::from_rgb(0.6, 0.65, 0.72)),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    );
+            }
+        }
+
+        let footer = row![
+            Space::with_width(Length::Fill),
+            button(text("Annulla").size(13))
+                .on_press(Message::CloseSettings)
+                .padding([7, 14]),
+            button(text("Salva impostazioni").size(13))
+                .on_press(Message::SaveSettings)
+                .padding([7, 16]),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let panel = column![
+            header,
+            horizontal_rule(1),
+            scrollable(tab_body.padding([4, 10])).height(Length::Fill),
+            horizontal_rule(1),
+            footer
+        ]
+        .spacing(10)
+        .height(Length::Fill);
+
+        container(panel)
+            .padding(14)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(modal_style)
+            .into()
+    }
+
+    fn view_download_card<'a>(&'a self, dl: &'a DownloadSnapshot) -> Element<'a, Message> {
+        let pct = match dl.total_size {
+            Some(total) if total > 0 => (dl.downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0),
+            _ => 0.0,
+        };
+
+        let status_label = match dl.status {
+            DownloadStatus::Queued => "In coda",
+            DownloadStatus::Probing => "Verifica...",
+            DownloadStatus::Downloading => "In scaricamento",
+            DownloadStatus::Paused => "In pausa",
+            DownloadStatus::Finalizing => "Finalizzazione / merge...",
+            DownloadStatus::Completed => "Completato",
+            DownloadStatus::Error => "Errore",
+            DownloadStatus::LinkExpired => "Link scaduto",
+        };
+
+        let size_str = match dl.total_size {
+            Some(total) => format!(
+                "{} / {} ({:.1}%)",
+                format_bytes(dl.downloaded_bytes),
+                format_bytes(total),
+                pct * 100.0
+            ),
+            None => format_bytes(dl.downloaded_bytes),
+        };
+
+        let speed_eta = if dl.status == DownloadStatus::Downloading {
+            let eta = dl
+                .eta_secs
+                .map(format_duration)
+                .unwrap_or_else(|| "--".into());
+            if dl.kind == DownloadKind::Media {
+                format!("{}/s  •  ETA {}  •  yt-dlp", format_bytes(dl.speed_bps), eta)
+            } else {
+                format!(
+                    "{}/s  •  ETA {}  •  {} conn",
+                    format_bytes(dl.speed_bps),
+                    eta,
+                    dl.active_chunks.max(1)
+                )
+            }
+        } else {
+            status_label.to_string()
+        };
+
+        let mut actions = row![].spacing(6);
+        if matches!(dl.status, DownloadStatus::Queued | DownloadStatus::Paused) {
+            actions = actions
+                .push(
+                    button(text("↑").size(12))
+                        .on_press(Message::ChangePriority(dl.id, 1))
+                        .padding([5, 8]),
+                )
+                .push(
+                    button(text("↓").size(12))
+                        .on_press(Message::ChangePriority(dl.id, -1))
+                        .padding([5, 8]),
+                );
+        }
+        match dl.status {
+            DownloadStatus::Downloading | DownloadStatus::Queued | DownloadStatus::Probing => {
+                actions = actions.push(
+                    button(text("Pausa").size(12))
+                        .on_press(Message::PauseDownload(dl.id))
+                        .padding([5, 10]),
+                );
+            }
+            DownloadStatus::Paused | DownloadStatus::Error => {
+                actions = actions.push(
+                    button(text("Riprendi").size(12))
+                        .on_press(Message::ResumeDownload(dl.id))
+                        .padding([5, 10]),
+                );
+            }
+            DownloadStatus::LinkExpired => {
+                actions = actions.push(
+                    button(text("Aggiorna link").size(12))
+                        .on_press(Message::OpenUpdateLinkModal(dl.id, dl.filename.clone()))
+                        .padding([5, 10]),
+                );
+            }
+            _ => {}
+        }
+
+        actions = actions
+            .push(
+                button(text(self.lang().t("Copia URL", "Copy URL")).size(12))
+                    .on_press(Message::CopyDownloadUrl(dl.url.clone()))
+                    .padding([5, 9]),
+            )
+            .push(
+                button(text(self.lang().t("Annulla", "Cancel")).size(12))
+                    .on_press(Message::CancelDownload(dl.id))
+                    .padding([5, 10]),
+            );
+
+        let kind_tag = if dl.kind == DownloadKind::Media {
+            "[MEDIA] "
+        } else {
+            ""
+        };
+        let prio_tag = if dl.priority != 0 {
+            format!(" [P{:+}]", dl.priority)
+        } else {
+            String::new()
+        };
+
+        let mut card_col = column![
+            row![
+                text(format!("{kind_tag}{}{prio_tag}", dl.filename)).size(15),
+                Space::with_width(Length::Fill),
+                actions,
+            ]
+            .align_y(Alignment::Center),
+            progress_bar(0.0..=1.0, pct).height(Length::Fixed(8.0)),
+            row![
+                text(size_str)
+                    .size(12)
+                    .color(Color::from_rgb(0.75, 0.78, 0.84)),
+                Space::with_width(Length::Fill),
+                text(speed_eta)
+                    .size(12)
+                    .color(Color::from_rgb(0.55, 0.85, 0.95)),
+            ],
+            text(format!("Destinazione: {}", dl.dest_dir.display()))
+                .size(11)
+                .color(Color::from_rgb(0.55, 0.58, 0.64)),
+        ]
+        .spacing(6);
+
+        if let Some(err) = &dl.error_message {
+            card_col = card_col.push(
+                text(err)
+                    .size(12)
+                    .color(Color::from_rgb(1.0, 0.55, 0.5)),
+            );
+        }
+
+        container(card_col)
+            .padding(12)
+            .width(Length::Fill)
+            .style(card_style)
+            .into()
+    }
+
+    fn enqueue_confirmation(&mut self, conf: PendingConfirmation) {
+        if self.active_confirm.is_none() {
+            let q_opts = quality_presets_from_probe(conf.media_probe.as_ref());
+            self.active_confirm = Some(ConfirmDraft {
+                request_id: Some(conf.request_id),
+                url: conf.url,
+                filename: conf.suggested_filename,
+                dest_dir: conf.dest_dir.to_string_lossy().into_owned(),
+                checksum: String::new(),
+                headers: conf.headers,
+                probe: conf.probe,
+                is_media: conf.is_media,
+                media_probe: conf.media_probe,
+                media_mode: MediaModeChoice::VideoAudio,
+                quality: best_quality_preset(),
+                quality_options: q_opts,
+                format: "mp4".into(),
+                sub_lang: SUB_LANG_PRESETS[0],
+                embed_metadata: true,
+                sponsorblock_remove: false,
+                clip_range: String::new(),
+                prefix_upload_date: false,
+            });
+        } else {
+            let already = self.active_confirm.as_ref().and_then(|d| d.request_id)
+                == Some(conf.request_id)
+                || self
+                    .confirm_queue
+                    .iter()
+                    .any(|c| c.request_id == conf.request_id);
+            if !already {
+                self.confirm_queue.push_back(conf);
+            }
+        }
+    }
+
+    fn pop_next_confirmation(&mut self) {
+        if let Some(conf) = self.confirm_queue.pop_front() {
+            let q_opts = quality_presets_from_probe(conf.media_probe.as_ref());
+            self.active_confirm = Some(ConfirmDraft {
+                request_id: Some(conf.request_id),
+                url: conf.url,
+                filename: conf.suggested_filename,
+                dest_dir: conf.dest_dir.to_string_lossy().into_owned(),
+                checksum: String::new(),
+                headers: conf.headers,
+                probe: conf.probe,
+                is_media: conf.is_media,
+                media_probe: conf.media_probe,
+                media_mode: MediaModeChoice::VideoAudio,
+                quality: best_quality_preset(),
+                quality_options: q_opts,
+                format: "mp4".into(),
+                sub_lang: SUB_LANG_PRESETS[0],
+                embed_metadata: true,
+                sponsorblock_remove: false,
+                clip_range: String::new(),
+                prefix_upload_date: false,
+            });
+        }
+    }
+
+    fn apply_settings_to_inputs(&mut self, s: &Settings) {
+        self.settings_max_concurrent_input = s.max_concurrent.to_string();
+        self.settings_conns_input = s.connections_per_download.to_string();
+        self.settings_partials_input = s.partials_dir.to_string_lossy().into_owned();
+        self.settings_default_dest_input = s.default_download_dir.to_string_lossy().into_owned();
+        self.settings_category_inputs = s
+            .categories
+            .iter()
+            .map(|c| {
+                (
+                    c.name.clone(),
+                    c.extensions.join(", "),
+                    c.dest_dir
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        self.settings_proxy_input = s.proxy_url.clone().unwrap_or_default();
+        self.settings_theme = ThemeChoice::from_core(s.theme);
+        self.settings_language = LanguageChoice::from_core(s.language);
+        self.settings_conflict = ConflictChoice::from_core(s.conflict_policy);
+        self.settings_cookies_browser = s
+            .ytdlp_cookies_browser
+            .clone()
+            .unwrap_or_else(|| "None".into());
+        self.settings_sched_enabled = s.schedule.enabled;
+        self.settings_sched_start = s.schedule.start_hour.to_string();
+        self.settings_sched_end = s.schedule.end_hour.to_string();
+        self.settings_sched_pause_outside = s.schedule.pause_outside_window;
+    }
+
+    fn send_ipc(&self, req: IpcRequest) -> Task<Message> {
+        let sock = self.paths.socket_path.clone();
+        Task::perform(
+            async move {
+                match send_request(&sock, &req).await {
+                    Ok(IpcResponse::Error { message }) => Err(message),
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(e.to_string()),
+                }
+            },
+            Message::IpcActionDone,
+        )
+    }
+
+    fn open_new_window(&mut self) -> Task<Message> {
+        let (id, task) = window::open(main_window_settings());
+        self.window_id = Some(id);
+        self.sync_tray_state();
+        task.map(Message::WindowOpened)
+    }
+
+    fn sync_tray_state(&mut self) {
+        let lang = self.lang();
+        let window_open = self.window_id.is_some();
+        let clipboard_watch = self.clipboard_watch;
+        let tooltip = self.build_tray_tooltip(lang);
+        self.last_tray_tooltip = tooltip.clone();
+        self.tray_handle.update(move |tray| {
+            tray.lang = lang;
+            tray.window_open = window_open;
+            tray.clipboard_watch = clipboard_watch;
+            tray.tooltip_desc = tooltip;
+        });
+    }
+
+    fn sync_kde_taskbar_progress(&mut self) {
+        let mut total_bytes = 0u64;
+        let mut done_bytes = 0u64;
+        let mut any_active = false;
+        for d in &self.downloads {
+            if matches!(
+                d.status,
+                DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Finalizing
+            ) {
+                any_active = true;
+                if let Some(t) = d.total_size {
+                    total_bytes = total_bytes.saturating_add(t);
+                    done_bytes = done_bytes.saturating_add(d.downloaded_bytes.min(t));
+                }
+            }
+        }
+
+        let next_pct: Option<i32> = if any_active && total_bytes > 0 {
+            Some(((done_bytes as f64 / total_bytes as f64) * 100.0).round() as i32)
+        } else {
+            None
+        };
+
+        if next_pct == self.last_kde_progress_pct {
+            return;
+        }
+        self.last_kde_progress_pct = next_pct;
+
+        let (visible, progress) = match next_pct {
+            Some(p) => ("true", format!("{:.2}", (p as f64 / 100.0).clamp(0.0, 1.0))),
+            None => ("false", "0.0".to_string()),
+        };
+
+        // Native KDE Plasma Task Manager LauncherEntry progress bar via D-Bus
+        let _ = std::process::Command::new("dbus-send")
+            .args([
+                "--session",
+                "--type=signal",
+                "/com/canonical/unity/launcherentry/cachyall",
+                "com.canonical.Unity.LauncherEntry.Update",
+                "string:application://org.cachyall.CachyAll.desktop",
+                &format!("dict:string:variant:progress,double:{progress},progress-visible,boolean:{visible}"),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
+    fn sync_tray_tooltip(&mut self) {
+        let lang = self.lang();
+        let tooltip = self.build_tray_tooltip(lang);
+        if tooltip != self.last_tray_tooltip {
+            self.last_tray_tooltip = tooltip.clone();
+            self.tray_handle.update(move |tray| {
+                tray.tooltip_desc = tooltip;
+            });
+        }
+    }
+
+    fn build_tray_tooltip(&self, l: ResolvedLang) -> String {
+        if self.downloads.is_empty() {
+            return l
+                .t("In attesa — nessun download attivo", "Idle — no active downloads")
+                .to_string();
+        }
+        let active = self
+            .downloads
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.status,
+                    DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Finalizing
+                )
+            })
+            .count();
+        let queued = self
+            .downloads
+            .iter()
+            .filter(|d| d.status == DownloadStatus::Queued)
+            .count();
+        let paused = self
+            .downloads
+            .iter()
+            .filter(|d| d.status == DownloadStatus::Paused)
+            .count();
+
+        let mut parts = Vec::new();
+        if active > 0 {
+            parts.push(format!(
+                "{} {}",
+                active,
+                l.t("in scaricamento", "downloading")
+            ));
+            if self.total_speed_bps > 0 {
+                parts.push(format!("{}/s", format_bytes(self.total_speed_bps)));
+            }
+        }
+        if queued > 0 {
+            parts.push(format!("{} {}", queued, l.t("in coda", "queued")));
+        }
+        if paused > 0 {
+            parts.push(format!("{} {}", paused, l.t("in pausa", "paused")));
+        }
+        if parts.is_empty() {
+            format!(
+                "{} {}",
+                self.downloads.len(),
+                l.t("download in lista", "downloads in list")
+            )
+        } else {
+            parts.join(" • ")
+        }
+    }
+
+    fn ensure_window_open(&mut self) -> Task<Message> {
+        if let Some(id) = self.window_id {
+            window::gain_focus(id)
+        } else {
+            self.open_new_window()
+        }
+    }
+
+    fn quit_app(&self) -> Task<Message> {
+        let sock = self.paths.socket_path.clone();
+        Task::perform(
+            async move {
+                let _ = send_request(&sock, &IpcRequest::Shutdown).await;
+            },
+            |_| Message::DaemonEventReceived(DaemonEvent::ShuttingDown),
+        )
+    }
+}
+
+fn mcp_config_snippet() -> String {
+    let exe_path = std::env::current_exe()
+        .ok()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "cachyall".to_string());
+    format!(
+        "{{\n  \"mcpServers\": {{\n    \"cachyall\": {{\n      \"command\": \"{exe_path}\",\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}"
+    )
+}
+
+fn main_window_settings() -> window::Settings {
+    window::Settings {
+        size: Size::new(940.0, 620.0),
+        min_size: Some(Size::new(680.0, 420.0)),
+        exit_on_close_request: false,
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: "org.cachyall.CachyAll".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn card_style(theme: &Theme) -> container::Style {
+    let is_light = matches!(theme, Theme::Light);
+    container::Style {
+        background: Some(Background::Color(if is_light {
+            Color::from_rgb(0.94, 0.95, 0.97)
+        } else {
+            Color::from_rgb(0.14, 0.15, 0.18)
+        })),
+        border: Border {
+            color: if is_light {
+                Color::from_rgb(0.80, 0.83, 0.88)
+            } else {
+                Color::from_rgb(0.24, 0.26, 0.31)
+            },
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn modal_style(theme: &Theme) -> container::Style {
+    let is_light = matches!(theme, Theme::Light);
+    container::Style {
+        background: Some(Background::Color(if is_light {
+            Color::from_rgb(0.91, 0.94, 0.98)
+        } else {
+            Color::from_rgb(0.11, 0.14, 0.19)
+        })),
+        border: Border {
+            color: Color::from_rgb(0.12, 0.62, 0.72),
+            width: 1.5,
+            radius: 10.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GiB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MiB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KiB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_duration(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}

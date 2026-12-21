@@ -1,0 +1,75 @@
+# Maintainer: henzogitab <henzogitab@users.noreply.github.com>
+pkgname=cachyall
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Fast, lightweight native Wayland download & media manager written in Rust"
+arch=('x86_64' 'aarch64')
+url="https://github.com/henzogitab/cachyall"
+license=('GPL-3.0-or-later')
+depends=('wayland' 'libxkbcommon' 'dbus' 'sqlite')
+optdepends=(
+    'yt-dlp: video, audio, subtitle and playlist downloading'
+    'ffmpeg: video/audio merging, audio extraction and subtitle burn-in'
+)
+makedepends=('cargo' 'git')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "${pkgname}-${pkgver}"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "${pkgname}-${pkgver}"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release --workspace
+}
+
+check() {
+    cd "${pkgname}-${pkgver}"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo test --frozen --workspace
+}
+
+package() {
+    cd "${pkgname}-${pkgver}"
+
+    install -Dm755 target/release/cachyall      "${pkgdir}/usr/bin/cachyall"
+    install -Dm755 target/release/cachyalld     "${pkgdir}/usr/bin/cachyalld"
+    install -Dm755 target/release/cachyall-host "${pkgdir}/usr/bin/cachyall-host"
+
+    # Browser extension files for Brave / Chromium / Firefox
+    install -dm755 "${pkgdir}/usr/share/${pkgname}/browser-ext"
+    cp -r browser-ext/* "${pkgdir}/usr/share/${pkgname}/browser-ext/"
+
+    # Desktop entry (no autostart)
+    install -Dm644 /dev/stdin "${pkgdir}/usr/share/applications/org.cachyall.CachyAll.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=CachyAll
+Comment=Modern Rust Wayland Download Manager
+Exec=/usr/bin/cachyall
+Icon=org.cachyall.CachyAll
+Terminal=false
+Categories=Network;FileTransfer;
+StartupWMClass=org.cachyall.CachyAll
+EOF
+
+    # SVG Icon
+    install -Dm644 /dev/stdin "${pkgdir}/usr/share/icons/hicolor/scalable/apps/org.cachyall.CachyAll.svg" <<'EOF'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#00d2a0"/>
+      <stop offset="100%" stop-color="#0077cc"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#g)"/>
+  <path d="M32 14v24m0 0l-10-10m10 10l10-10M18 48h28" stroke="#ffffff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>
+EOF
+}
