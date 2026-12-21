@@ -509,6 +509,12 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
             state.engine.set_post_queue_action(action).await;
             IpcResponse::Ok { message: None }
         }
+        IpcRequest::TestDebrid { config } => match state.engine.test_debrid(&config).await {
+            Ok(msg) => IpcResponse::Ok { message: Some(msg) },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
         IpcRequest::Shutdown => {
             state.shutdown_notify.notify_waiters();
             IpcResponse::Ok {

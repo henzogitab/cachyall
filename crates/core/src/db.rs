@@ -115,6 +115,7 @@ impl Database {
             conflict_policy: crate::models::ConflictPolicy::Rename,
             ytdlp_cookies_browser: None,
             schedule: crate::models::ScheduleConfig::default(),
+            debrid: crate::models::DebridConfig::default(),
         })
     }
 

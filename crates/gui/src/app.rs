@@ -2,10 +2,10 @@ use crate::i18n::ResolvedLang;
 use crate::ipc_client::{run_event_stream, send_request};
 use crate::tray::{CachyAllTray, TrayCommand, spawn_kde_tray};
 use cachyall_core::{
-    AddDownloadParams, AppPaths, ConflictPolicy, DaemonEvent, DownloadHeaders, DownloadKind,
-    DownloadSnapshot, DownloadStatus, GrabbedLink, IpcRequest, IpcResponse, Language, MediaMode,
-    MediaOptions, MediaProbeResult, PendingConfirmation, PostQueueAction, ProbeResult,
-    ScheduleConfig, Settings, ThemeMode,
+    AddDownloadParams, AppPaths, ConflictPolicy, DaemonEvent, DebridConfig, DebridProvider,
+    DownloadHeaders, DownloadKind, DownloadSnapshot, DownloadStatus, GrabbedLink, IpcRequest,
+    IpcResponse, Language, MediaMode, MediaOptions, MediaProbeResult, PendingConfirmation,
+    PostQueueAction, ProbeResult, ScheduleConfig, Settings, ThemeMode,
 };
 use iced::widget::{
     Space, button, checkbox, column, container, horizontal_rule, pick_list, progress_bar, row,
@@ -32,6 +32,7 @@ pub enum ActiveTab {
 pub enum SettingsTab {
     Folders,
     Network,
+    Debrid,
     Appearance,
     Mcp,
 }
@@ -351,6 +352,94 @@ const CONFLICT_CHOICES: &[ConflictChoice] = &[
 const COOKIE_BROWSERS: &[&str] = &["None", "brave", "firefox", "chromium", "chrome", "vivaldi"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebridChoice {
+    None,
+    RealDebrid,
+    AllDebrid,
+    Premiumize,
+    DebridLink,
+    TorBox,
+    Offcloud,
+    WorldDebrid,
+    LinkSnappy,
+    MegaDebrid,
+    Deepbrid,
+    Custom,
+}
+
+impl DebridChoice {
+    fn from_core(p: DebridProvider) -> Self {
+        match p {
+            DebridProvider::None => Self::None,
+            DebridProvider::RealDebrid => Self::RealDebrid,
+            DebridProvider::AllDebrid => Self::AllDebrid,
+            DebridProvider::Premiumize => Self::Premiumize,
+            DebridProvider::DebridLink => Self::DebridLink,
+            DebridProvider::TorBox => Self::TorBox,
+            DebridProvider::Offcloud => Self::Offcloud,
+            DebridProvider::WorldDebrid => Self::WorldDebrid,
+            DebridProvider::LinkSnappy => Self::LinkSnappy,
+            DebridProvider::MegaDebrid => Self::MegaDebrid,
+            DebridProvider::Deepbrid => Self::Deepbrid,
+            DebridProvider::Custom => Self::Custom,
+        }
+    }
+
+    fn to_core(self) -> DebridProvider {
+        match self {
+            Self::None => DebridProvider::None,
+            Self::RealDebrid => DebridProvider::RealDebrid,
+            Self::AllDebrid => DebridProvider::AllDebrid,
+            Self::Premiumize => DebridProvider::Premiumize,
+            Self::DebridLink => DebridProvider::DebridLink,
+            Self::TorBox => DebridProvider::TorBox,
+            Self::Offcloud => DebridProvider::Offcloud,
+            Self::WorldDebrid => DebridProvider::WorldDebrid,
+            Self::LinkSnappy => DebridProvider::LinkSnappy,
+            Self::MegaDebrid => DebridProvider::MegaDebrid,
+            Self::Deepbrid => DebridProvider::Deepbrid,
+            Self::Custom => DebridProvider::Custom,
+        }
+    }
+}
+
+impl std::fmt::Display for DebridChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => write!(f, "Nessuno / None"),
+            Self::RealDebrid => write!(f, "Real-Debrid"),
+            Self::AllDebrid => write!(f, "AllDebrid"),
+            Self::Premiumize => write!(f, "Premiumize.me"),
+            Self::DebridLink => write!(f, "Debrid-Link"),
+            Self::TorBox => write!(f, "TorBox"),
+            Self::Offcloud => write!(f, "Offcloud"),
+            Self::WorldDebrid => write!(f, "World-Debrid"),
+            Self::LinkSnappy => write!(f, "LinkSnappy"),
+            Self::MegaDebrid => write!(f, "Mega-Debrid"),
+            Self::Deepbrid => write!(f, "Deepbrid"),
+            Self::Custom => write!(f, "Custom (API personalizzata)"),
+        }
+    }
+}
+
+const DEBRID_CHOICES: &[DebridChoice] = &[
+    DebridChoice::None,
+    DebridChoice::RealDebrid,
+    DebridChoice::AllDebrid,
+    DebridChoice::Premiumize,
+    DebridChoice::DebridLink,
+    DebridChoice::TorBox,
+    DebridChoice::Offcloud,
+    DebridChoice::WorldDebrid,
+    DebridChoice::LinkSnappy,
+    DebridChoice::MegaDebrid,
+    DebridChoice::Deepbrid,
+    DebridChoice::Custom,
+];
+
+const HTTP_METHODS: &[&str] = &["POST", "GET"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefixChoice {
     None,
     UploadDate,
@@ -535,6 +624,14 @@ pub enum Message {
     SettingsScheduleStartChanged(String),
     SettingsScheduleEndChanged(String),
     SettingsSchedulePauseOutsideToggled(bool),
+    SettingsDebridProviderSelected(DebridChoice),
+    SettingsDebridApiKeyChanged(String),
+    SettingsDebridEndpointChanged(String),
+    SettingsDebridMethodSelected(String),
+    SettingsDebridAuthHeaderChanged(String),
+    SettingsDebridJsonPathChanged(String),
+    TestDebridConnection,
+    DebridTestCompleted(Result<String, String>),
     CopyMcpConfig,
     SaveSettings,
 }
@@ -567,6 +664,13 @@ pub struct CachyAllApp {
     settings_sched_start: String,
     settings_sched_end: String,
     settings_sched_pause_outside: bool,
+    settings_debrid_provider: DebridChoice,
+    settings_debrid_api_key: String,
+    settings_debrid_endpoint: String,
+    settings_debrid_method: String,
+    settings_debrid_auth_header: String,
+    settings_debrid_json_path: String,
+    debrid_test_status: Option<String>,
     has_ytdlp: bool,
     has_ffmpeg: bool,
     ytdlp_version_label: String,
@@ -636,6 +740,7 @@ impl CachyAllApp {
             conflict_policy: ConflictPolicy::Rename,
             ytdlp_cookies_browser: None,
             schedule: ScheduleConfig::default(),
+            debrid: DebridConfig::default(),
         };
 
         let sock_for_init = paths.socket_path.clone();
@@ -700,6 +805,13 @@ impl CachyAllApp {
             settings_sched_start: "1".into(),
             settings_sched_end: "7".into(),
             settings_sched_pause_outside: false,
+            settings_debrid_provider: DebridChoice::None,
+            settings_debrid_api_key: String::new(),
+            settings_debrid_endpoint: String::new(),
+            settings_debrid_method: "POST".into(),
+            settings_debrid_auth_header: String::new(),
+            settings_debrid_json_path: String::new(),
+            debrid_test_status: None,
             has_ytdlp: ytdlp_ver.is_some(),
             has_ffmpeg: ffmpeg_ver.is_some(),
             ytdlp_version_label: ytdlp_ver.unwrap_or_else(|| "Non installato".into()),
@@ -1760,6 +1872,67 @@ impl CachyAllApp {
                 self.settings_sched_pause_outside = v;
                 Task::none()
             }
+            Message::SettingsDebridProviderSelected(p) => {
+                self.settings_debrid_provider = p;
+                self.debrid_test_status = None;
+                Task::none()
+            }
+            Message::SettingsDebridApiKeyChanged(s) => {
+                self.settings_debrid_api_key = s;
+                Task::none()
+            }
+            Message::SettingsDebridEndpointChanged(s) => {
+                self.settings_debrid_endpoint = s;
+                Task::none()
+            }
+            Message::SettingsDebridMethodSelected(m) => {
+                self.settings_debrid_method = m;
+                Task::none()
+            }
+            Message::SettingsDebridAuthHeaderChanged(s) => {
+                self.settings_debrid_auth_header = s;
+                Task::none()
+            }
+            Message::SettingsDebridJsonPathChanged(s) => {
+                self.settings_debrid_json_path = s;
+                Task::none()
+            }
+            Message::TestDebridConnection => {
+                let config = DebridConfig {
+                    provider: self.settings_debrid_provider.to_core(),
+                    api_key: self.settings_debrid_api_key.trim().to_string(),
+                    custom_endpoint: self.settings_debrid_endpoint.trim().to_string(),
+                    custom_method: self.settings_debrid_method.clone(),
+                    custom_auth_header: self.settings_debrid_auth_header.trim().to_string(),
+                    custom_json_path: self.settings_debrid_json_path.trim().to_string(),
+                };
+                self.debrid_test_status = Some(
+                    self.lang()
+                        .t("Verifica API Key in corso...", "Checking API key...")
+                        .into(),
+                );
+                let sock = self.paths.socket_path.clone();
+                Task::perform(
+                    async move {
+                        match send_request(&sock, &IpcRequest::TestDebrid { config }).await {
+                            Ok(IpcResponse::Ok { message }) => {
+                                Ok(message.unwrap_or_else(|| "OK".into()))
+                            }
+                            Ok(IpcResponse::Error { message }) => Err(message),
+                            Ok(_) => Err("Unexpected response".into()),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    },
+                    Message::DebridTestCompleted,
+                )
+            }
+            Message::DebridTestCompleted(res) => {
+                self.debrid_test_status = Some(match res {
+                    Ok(msg) => format!("✓ {msg}"),
+                    Err(e) => format!("✗ {e}"),
+                });
+                Task::none()
+            }
             Message::CopyMcpConfig => {
                 let snippet = mcp_config_snippet();
                 self.status_banner = Some(
@@ -1812,6 +1985,14 @@ impl CachyAllApp {
                     start_hour: self.settings_sched_start.trim().parse::<u8>().unwrap_or(1).min(23),
                     end_hour: self.settings_sched_end.trim().parse::<u8>().unwrap_or(7).min(23),
                     pause_outside_window: self.settings_sched_pause_outside,
+                };
+                next.debrid = DebridConfig {
+                    provider: self.settings_debrid_provider.to_core(),
+                    api_key: self.settings_debrid_api_key.trim().to_string(),
+                    custom_endpoint: self.settings_debrid_endpoint.trim().to_string(),
+                    custom_method: self.settings_debrid_method.clone(),
+                    custom_auth_header: self.settings_debrid_auth_header.trim().to_string(),
+                    custom_json_path: self.settings_debrid_json_path.trim().to_string(),
                 };
                 self.settings = next.clone();
                 self.show_settings = false;
@@ -2575,6 +2756,16 @@ impl CachyAllApp {
             .on_press(Message::SelectSettingsTab(SettingsTab::Network))
             .padding([5, 12]),
             button(
+                text(if self.settings_tab == SettingsTab::Debrid {
+                    "• Debrid"
+                } else {
+                    "Debrid"
+                })
+                .size(13),
+            )
+            .on_press(Message::SelectSettingsTab(SettingsTab::Debrid))
+            .padding([5, 12]),
+            button(
                 text(if self.settings_tab == SettingsTab::Appearance {
                     "• Aspetto"
                 } else {
@@ -2804,6 +2995,118 @@ impl CachyAllApp {
                         )
                         .on_toggle(|_| Message::ToggleClipboardWatch),
                     );
+            }
+            SettingsTab::Debrid => {
+                tab_body = tab_body
+                    .push(
+                        text(self.lang().t(
+                            "Sblocca automaticamente i link dei filehoster (Rapidgator, 1fichier, Mega, MediaFire, Nitroflare, Turbobit, ecc.) a piena banda e con resume.",
+                            "Automatically unlocks filehoster links (Rapidgator, 1fichier, Mega, MediaFire, Nitroflare, Turbobit, etc.) at full speed with resume."
+                        ))
+                        .size(12)
+                        .color(Color::from_rgb(0.65, 0.72, 0.8)),
+                    )
+                    .push(
+                        row![
+                            text("Provider Debrid:")
+                                .size(13)
+                                .width(Length::Fixed(190.0)),
+                            pick_list(
+                                DEBRID_CHOICES,
+                                Some(self.settings_debrid_provider),
+                                Message::SettingsDebridProviderSelected
+                            )
+                            .padding([5, 10]),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
+
+                if self.settings_debrid_provider != DebridChoice::None {
+                    tab_body = tab_body.push(
+                        row![
+                            text("API Key / Token:")
+                                .size(13)
+                                .width(Length::Fixed(190.0)),
+                            text_input("Incolla API Key...", &self.settings_debrid_api_key)
+                                .on_input(Message::SettingsDebridApiKeyChanged)
+                                .secure(true)
+                                .padding(6),
+                            button(text("Test").size(13))
+                                .on_press(Message::TestDebridConnection)
+                                .padding([6, 12]),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
+                    if self.settings_debrid_provider == DebridChoice::Custom {
+                        let methods: Vec<String> =
+                            HTTP_METHODS.iter().map(|s| s.to_string()).collect();
+                        tab_body = tab_body
+                            .push(
+                                row![
+                                    text("Endpoint URL:")
+                                        .size(13)
+                                        .width(Length::Fixed(190.0)),
+                                    text_input(
+                                        "https://api.esempio.com/unlock?key={key}&link={url}",
+                                        &self.settings_debrid_endpoint
+                                    )
+                                    .on_input(Message::SettingsDebridEndpointChanged)
+                                    .padding(5),
+                                    pick_list(
+                                        methods,
+                                        Some(self.settings_debrid_method.clone()),
+                                        Message::SettingsDebridMethodSelected
+                                    )
+                                    .padding([5, 8]),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                            )
+                            .push(
+                                row![
+                                    text("Header Auth:")
+                                        .size(13)
+                                        .width(Length::Fixed(190.0)),
+                                    text_input(
+                                        "Opzionale, es. Authorization: Bearer {key}",
+                                        &self.settings_debrid_auth_header
+                                    )
+                                    .on_input(Message::SettingsDebridAuthHeaderChanged)
+                                    .padding(5),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                            )
+                            .push(
+                                row![
+                                    text("Campo JSON link:")
+                                        .size(13)
+                                        .width(Length::Fixed(190.0)),
+                                    text_input(
+                                        "Opzionale (auto), es. data.link o download",
+                                        &self.settings_debrid_json_path
+                                    )
+                                    .on_input(Message::SettingsDebridJsonPathChanged)
+                                    .padding(5),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                            );
+                    }
+                    if let Some(status) = &self.debrid_test_status {
+                        tab_body = tab_body.push(
+                            text(status)
+                                .size(12)
+                                .color(if status.starts_with('✓') {
+                                    Color::from_rgb(0.45, 0.9, 0.68)
+                                } else {
+                                    Color::from_rgb(1.0, 0.6, 0.52)
+                                }),
+                        );
+                    }
+                }
             }
             SettingsTab::Appearance => {
                 tab_body = tab_body
@@ -3179,6 +3482,16 @@ impl CachyAllApp {
         self.settings_sched_start = s.schedule.start_hour.to_string();
         self.settings_sched_end = s.schedule.end_hour.to_string();
         self.settings_sched_pause_outside = s.schedule.pause_outside_window;
+        self.settings_debrid_provider = DebridChoice::from_core(s.debrid.provider);
+        self.settings_debrid_api_key = s.debrid.api_key.clone();
+        self.settings_debrid_endpoint = s.debrid.custom_endpoint.clone();
+        self.settings_debrid_method = if s.debrid.custom_method.eq_ignore_ascii_case("GET") {
+            "GET".into()
+        } else {
+            "POST".into()
+        };
+        self.settings_debrid_auth_header = s.debrid.custom_auth_header.clone();
+        self.settings_debrid_json_path = s.debrid.custom_json_path.clone();
     }
 
     fn send_ipc(&self, req: IpcRequest) -> Task<Message> {

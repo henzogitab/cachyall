@@ -1,9 +1,10 @@
 use crate::config::AppPaths;
 use crate::db::Database;
+use crate::debrid;
 use crate::models::{
-    AddDownloadParams, ChunkState, ConflictPolicy, DaemonEvent, DownloadHeaders, DownloadKind,
-    DownloadRecord, DownloadSnapshot, DownloadStatus, GrabbedLink, MediaOptions, PostQueueAction,
-    ProbeResult, ScheduleConfig, Settings,
+    AddDownloadParams, ChunkState, ConflictPolicy, DaemonEvent, DebridConfig, DebridProvider,
+    DownloadHeaders, DownloadKind, DownloadRecord, DownloadSnapshot, DownloadStatus, GrabbedLink,
+    MediaOptions, PostQueueAction, ProbeResult, ScheduleConfig, Settings,
 };
 use crate::throttle::BandwidthLimiter;
 use crate::ytdlp;
@@ -223,9 +224,41 @@ impl DownloadEngine {
             .collect()
     }
 
+    pub async fn test_debrid(&self, config: &DebridConfig) -> Result<String> {
+        let client = self.http_client().await;
+        debrid::test_connection(&client, config).await
+    }
+
     pub async fn probe_url(&self, url: &str, headers: &DownloadHeaders) -> Result<ProbeResult> {
         let client = self.http_client().await;
-        let head_resp = self.apply_headers(client.head(url), headers).send().await;
+
+        // If a Debrid provider is configured and this is a supported filehoster, unlock it first!
+        let mut effective_url = url.to_string();
+        let mut debrid_hint_name: Option<String> = None;
+        let mut debrid_hint_size: Option<u64> = None;
+        let debrid_cfg = self.settings.read().await.debrid.clone();
+        if debrid_cfg.provider != DebridProvider::None
+            && !debrid_cfg.api_key.trim().is_empty()
+            && debrid::is_filehoster_url(url)
+        {
+            match debrid::unrestrict_link(&client, &debrid_cfg, url).await {
+                Ok(Some(unlocked)) => {
+                    info!("Unlocked filehoster via Debrid: {} -> direct link", url);
+                    effective_url = unlocked.download_url;
+                    debrid_hint_name = unlocked.filename;
+                    debrid_hint_size = unlocked.filesize;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("Debrid unrestrict failed for {}: {}", url, e);
+                }
+            }
+        }
+
+        let head_resp = self
+            .apply_headers(client.head(&effective_url), headers)
+            .send()
+            .await;
 
         let need_get_fallback = match &head_resp {
             Ok(r) if r.status().is_success() => {
@@ -245,7 +278,7 @@ impl DownloadEngine {
             // GET with Range: bytes=0-0 retrieves real Content-Disposition, redirects, and total size
             // without downloading the body (only 1 byte if supported).
             match self
-                .apply_headers(client.get(url), headers)
+                .apply_headers(client.get(&effective_url), headers)
                 .header(RANGE, "bytes=0-0")
                 .send()
                 .await
@@ -316,7 +349,11 @@ impl DownloadEngine {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
 
-        let filename = extract_filename(&resp_headers, &final_url);
+        let filename = debrid_hint_name
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| sanitize_filename(&s))
+            .unwrap_or_else(|| extract_filename(&resp_headers, &final_url));
+        let total_size = total_size.or(debrid_hint_size);
 
         Ok(ProbeResult {
             url: url.to_string(),

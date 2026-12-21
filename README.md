@@ -11,15 +11,15 @@ A fast, lightweight, native Wayland download & media manager written in **Rust**
 - **Lex specialis folder routing**: set a generic **Catch-All** folder (`~/Downloads`) plus optional per-type overrides (**Video**, **Audio**, **ISO**, **Archivi**, **Documenti**) — leave any category empty to use Catch-All.
 - **Zero history on disk**: completed and cancelled downloads are immediately deleted from SQLite; only partial and queued downloads persist across reboots.
 - **Checksum verification (SHA256 / MD5)**: optional hash check before finalizing downloads.
-- **Queue priority (`↑` / `↓`)**, **dynamic speed limiter**, **HTTP Proxy**, and **post-queue system actions** (*Suspend* / *Shutdown* via `systemd`).
+- **Queue priority (`↑` / `↓`)**, **dynamic speed limiter**, **HTTP Proxy**, **hourly scheduler**, and **post-queue system actions** (*Suspend* / *Shutdown* via `systemd`) with automatic **sleep inhibition** while downloading.
+- **Debrid support (10 presets + Custom API editor)**: automatic filehoster unlocking for **Real-Debrid**, **AllDebrid**, **Premiumize.me**, **Debrid-Link**, **TorBox**, **Offcloud**, **World-Debrid**, **LinkSnappy**, **Mega-Debrid**, **Deepbrid**, plus a **Custom** API editor for any other Debrid service.
 
 ### Video, Audio & Subtitles (`yt-dlp` + `ffmpeg`)
 - **Video + Audio** with dynamically probed resolutions (`4K`, `1440p`, `1080p`, `720p`, …) and container choice (`mp4`, `mkv`, `webm`).
 - **Audio Only** extraction (`mp3`, `opus`, `m4a`, `flac`).
-- **Subtitles**: download separate `.srt` files next to the video **or** burn subtitles permanently into the video via `ffmpeg`, with language selector (`IT + EN`, `Italiano`, `Inglese`, `Tutte`).
-- **Embedded metadata, cover art & chapters** (`--embed-metadata --embed-thumbnail --embed-chapters`).
-- **SponsorBlock** toggle and **Clip time range** (`01:30-03:45`).
-- **LinkGrabber tab**: analyze multiple URLs or full playlists at once, with optional **Clipboard Watcher** (`Appunti: ON/OFF`).
+- **Subtitles**: download separate `.srt` files next to the video, **burn subtitles** into the video via `ffmpeg`, or download **subtitles only (`.srt`)**, with language selector (`IT + EN`, `Italiano`, `Inglese`, `Tutte`).
+- **Embedded metadata, cover art & chapters** (`--embed-metadata --embed-thumbnail --embed-chapters`), **SponsorBlock**, **Clip time range** (`01:30-03:45`), and **chronological `YYYY-MM-DD` / `001` filename prefixes** for playlists & channels.
+- **LinkGrabber tab**: analyze multiple URLs, `.txt` lists, or full playlists/channels at once with live **search filter**, **All/None** toggle, **automatic playlist subfolder**, and optional **Clipboard Watcher**.
 
 ### Browser Integration & Native Wayland Desktop
 - **Manifest V3 extension** for **Brave, Chrome, Chromium, Vivaldi** and **Firefox / Zen**:

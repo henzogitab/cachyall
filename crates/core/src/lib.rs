@@ -1,5 +1,6 @@
 pub mod config;
 pub mod db;
+pub mod debrid;
 pub mod engine;
 pub mod models;
 pub mod throttle;

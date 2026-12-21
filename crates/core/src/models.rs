@@ -4,6 +4,42 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum DebridProvider {
+    #[default]
+    None,
+    RealDebrid,
+    AllDebrid,
+    Premiumize,
+    DebridLink,
+    TorBox,
+    Offcloud,
+    WorldDebrid,
+    LinkSnappy,
+    MegaDebrid,
+    Deepbrid,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DebridConfig {
+    pub provider: DebridProvider,
+    pub api_key: String,
+    /// Custom provider endpoint URL (supports `{url}` and `{key}` placeholders)
+    #[serde(default)]
+    pub custom_endpoint: String,
+    /// Custom HTTP method: "POST" or "GET"
+    #[serde(default)]
+    pub custom_method: String,
+    /// Optional custom auth header (e.g. "Authorization: Bearer {key}")
+    #[serde(default)]
+    pub custom_auth_header: String,
+    /// Dot-separated JSON field path for direct download URL (e.g. "data.link")
+    #[serde(default)]
+    pub custom_json_path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Language {
     #[default]
     Auto,
@@ -357,6 +393,8 @@ pub struct Settings {
     pub ytdlp_cookies_browser: Option<String>,
     #[serde(default)]
     pub schedule: ScheduleConfig,
+    #[serde(default)]
+    pub debrid: DebridConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -429,6 +467,9 @@ pub enum IpcRequest {
     },
     SetPostQueueAction {
         action: PostQueueAction,
+    },
+    TestDebrid {
+        config: DebridConfig,
     },
     Shutdown,
 }

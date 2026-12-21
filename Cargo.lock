@@ -502,7 +502,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cachyall"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "cachyall-core",
@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "cachyall-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "cachyall-host"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "cachyall-core",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "cachyalld"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "cachyall-core",
