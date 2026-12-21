@@ -1,0 +1,20 @@
+pkgbase = cachyall
+	pkgdesc = Fast, lightweight native Wayland download & media manager written in Rust
+	pkgver = 1.0.0
+	pkgrel = 1
+	url = https://github.com/henzogitab/cachyall
+	arch = x86_64
+	arch = aarch64
+	license = GPL-3.0-or-later
+	makedepends = cargo
+	makedepends = git
+	depends = wayland
+	depends = libxkbcommon
+	depends = dbus
+	depends = sqlite
+	optdepends = yt-dlp: video, audio, subtitle and playlist downloading
+	optdepends = ffmpeg: video/audio merging, audio extraction and subtitle burn-in
+	source = cachyall-1.0.0.tar.gz::https://github.com/henzogitab/cachyall/archive/refs/tags/v1.0.0.tar.gz
+	sha256sums = 02c874fe74de270744e0993746660b7a4fda9f1eb9ac1f1508d754466eaa0328
+
+pkgname = cachyall

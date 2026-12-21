@@ -13,7 +13,7 @@ optdepends=(
 )
 makedepends=('cargo' 'git')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('02c874fe74de270744e0993746660b7a4fda9f1eb9ac1f1508d754466eaa0328')
 
 prepare() {
     cd "${pkgname}-${pkgver}"
