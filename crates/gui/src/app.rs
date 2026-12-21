@@ -1227,7 +1227,10 @@ impl CachyAllApp {
                     && self.last_clipboard_url.as_deref() != Some(trimmed.as_str())
                 {
                     self.last_clipboard_url = Some(trimmed.clone());
-                    self.status_banner = Some(format!("Link catturato dagli appunti → LinkGrabber: {trimmed}"));
+                    self.status_banner = Some(format!(
+                        "Link catturato dagli appunti → LinkGrabber: {}",
+                        truncate_url(&trimmed, 72)
+                    ));
                     let sock = self.paths.socket_path.clone();
                     return Task::perform(
                         async move {
@@ -2422,7 +2425,7 @@ impl CachyAllApp {
                                 }),
                             column![
                                 text(&item.filename).size(14),
-                                text(&item.url)
+                                text(truncate_url(&item.url, 92))
                                     .size(11)
                                     .color(Color::from_rgb(0.55, 0.6, 0.68)),
                             ]
@@ -2452,7 +2455,7 @@ impl CachyAllApp {
                 "Conferma Download"
             })
             .size(17),
-            text(&draft.url)
+            text(truncate_url(&draft.url, 88))
                 .size(12)
                 .color(Color::from_rgb(0.6, 0.75, 0.95)),
         ]
@@ -3722,6 +3725,21 @@ fn modal_style(theme: &Theme) -> container::Style {
         },
         ..Default::default()
     }
+}
+
+fn truncate_url(url: &str, max_chars: usize) -> String {
+    let total = url.chars().count();
+    if total <= max_chars || max_chars < 16 {
+        return url.to_string();
+    }
+    let head_len = (max_chars * 2) / 3;
+    let tail_len = max_chars.saturating_sub(head_len + 1);
+    let head: String = url.chars().take(head_len).collect();
+    let tail: String = url
+        .chars()
+        .skip(total.saturating_sub(tail_len))
+        .collect();
+    format!("{head}…{tail}")
 }
 
 fn format_bytes(bytes: u64) -> String {
