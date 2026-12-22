@@ -161,6 +161,8 @@ impl Database {
             schedule: crate::models::ScheduleConfig::default(),
             debrid: crate::models::DebridConfig::default(),
             privacy: crate::models::PrivacyConfig::default(),
+            vault_auto_lock_minutes: 0,
+            vault_lock_with_screen: false,
         })
     }
 

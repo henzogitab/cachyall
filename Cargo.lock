@@ -506,6 +506,7 @@ version = "1.1.0"
 dependencies = [
  "anyhow",
  "cachyall-core",
+ "dbus",
  "directories",
  "futures-util",
  "iced",

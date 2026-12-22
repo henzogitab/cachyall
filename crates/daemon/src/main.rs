@@ -637,6 +637,10 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
             state.engine.lock_privacy_session().await;
             IpcResponse::Ok { message: None }
         }
+        IpcRequest::ScreenLocked => {
+            state.engine.screen_locked().await;
+            IpcResponse::Ok { message: None }
+        }
         IpcRequest::ListVault => match state.engine.list_vault().await {
             Ok(items) => IpcResponse::VaultList {
                 items,

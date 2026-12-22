@@ -91,6 +91,27 @@ const PRIVACY_CHOICES: &[PrivacyChoice] = &[
     PrivacyChoice::VaultEncrypted,
 ];
 
+/// Minutes without using the Vault before the session locks itself (0 = never).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoLockPreset(u32);
+
+impl std::fmt::Display for AutoLockPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => write!(f, "Mai / Never"),
+            m => write!(f, "{m} min"),
+        }
+    }
+}
+
+const AUTO_LOCK_PRESETS: &[AutoLockPreset] = &[
+    AutoLockPreset(0),
+    AutoLockPreset(5),
+    AutoLockPreset(15),
+    AutoLockPreset(30),
+    AutoLockPreset(60),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpeedPreset {
     pub label: &'static str,
@@ -765,6 +786,8 @@ pub enum Message {
     PrivacyCancelResetMaster,
     PrivacyUnlockSession,
     PrivacyLockSession,
+    VaultAutoLockSelected(AutoLockPreset),
+    VaultLockWithScreenToggled(bool),
     PrivacyToggleReveal,
     VaultItemPasswordChanged(Uuid, String),
     DownloadPasswordSubmit(Uuid),
@@ -832,6 +855,7 @@ pub struct CachyAllApp {
     clipboard_watch: bool,
     last_clipboard_url: Option<String>,
     last_kde_progress_pct: Option<i32>,
+    taskbar_progress: std::sync::mpsc::Sender<Option<i32>>,
 
     show_add_url: bool,
     add_url_input: String,
@@ -871,6 +895,16 @@ impl CachyAllApp {
         let initial_lang = ResolvedLang::from_setting(Language::Auto);
         let tray_handle = spawn_kde_tray(tray_tx, initial_lang);
 
+        let sock_for_lock = paths.socket_path.clone();
+        crate::desktop_bus::spawn_screen_lock_watcher(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                let _ = rt.block_on(send_request(&sock_for_lock, &IpcRequest::ScreenLocked));
+            }
+        });
+
         let sock_for_stream = paths.socket_path.clone();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -895,6 +929,8 @@ impl CachyAllApp {
             schedule: ScheduleConfig::default(),
             debrid: DebridConfig::default(),
             privacy: PrivacyConfig::default(),
+            vault_auto_lock_minutes: 0,
+            vault_lock_with_screen: false,
         };
 
         let sock_for_init = paths.socket_path.clone();
@@ -995,6 +1031,7 @@ impl CachyAllApp {
             clipboard_watch: false,
             last_clipboard_url: None,
             last_kde_progress_pct: None,
+            taskbar_progress: crate::desktop_bus::spawn_taskbar_progress(),
             settings: default_settings,
             post_queue_action: PostQueueAction::None,
             status_banner: None,
@@ -2449,6 +2486,18 @@ impl CachyAllApp {
                 self.privacy_reveal_names = false;
                 self.vault_item_passwords.clear();
                 self.send_privacy_ipc(IpcRequest::LockPrivacySession)
+            }
+            Message::VaultAutoLockSelected(preset) => {
+                self.settings.vault_auto_lock_minutes = preset.0;
+                self.send_ipc(IpcRequest::UpdateSettings {
+                    settings: self.settings.clone(),
+                })
+            }
+            Message::VaultLockWithScreenToggled(enabled) => {
+                self.settings.vault_lock_with_screen = enabled;
+                self.send_ipc(IpcRequest::UpdateSettings {
+                    settings: self.settings.clone(),
+                })
             }
             Message::PrivacyToggleReveal => {
                 if self.privacy_unlocked {
@@ -4067,6 +4116,33 @@ impl CachyAllApp {
                 }
                 tab_body = tab_body.push(action_row);
 
+                if has_master {
+                    tab_body = tab_body.push(
+                        row![
+                            text(self.lang().t("Blocco automatico:", "Automatic lock:"))
+                                .size(13)
+                                .width(Length::Fixed(160.0)),
+                            pick_list(
+                                AUTO_LOCK_PRESETS,
+                                Some(AutoLockPreset(self.settings.vault_auto_lock_minutes)),
+                                Message::VaultAutoLockSelected
+                            )
+                            .padding([5, 10]),
+                            checkbox(
+                                self.lang().t(
+                                    "Anche quando blocchi lo schermo",
+                                    "Also when you lock the screen"
+                                ),
+                                self.settings.vault_lock_with_screen
+                            )
+                            .size(15)
+                            .on_toggle(Message::VaultLockWithScreenToggled),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
+                }
+
                 if has_master && self.privacy_pending_reset {
                     let master_vault_count = self
                         .vault_items
@@ -4733,25 +4809,7 @@ impl CachyAllApp {
         }
         self.last_kde_progress_pct = next_pct;
 
-        let (visible, progress) = match next_pct {
-            Some(p) => ("true", format!("{:.2}", (p as f64 / 100.0).clamp(0.0, 1.0))),
-            None => ("false", "0.0".to_string()),
-        };
-
-        // Native KDE Plasma Task Manager LauncherEntry progress bar via D-Bus
-        let _ = std::process::Command::new("dbus-send")
-            .args([
-                "--session",
-                "--type=signal",
-                "/com/canonical/unity/launcherentry/cachyall",
-                "com.canonical.Unity.LauncherEntry.Update",
-                "string:application://org.cachyall.CachyAll.desktop",
-                &format!("dict:string:variant:progress,double:{progress},progress-visible,boolean:{visible}"),
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        let _ = self.taskbar_progress.send(next_pct);
     }
 
     fn sync_tray_tooltip(&mut self) {

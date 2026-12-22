@@ -23,7 +23,7 @@ use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock, broadcast, watch};
 use tracing::{error, info, warn};
@@ -63,10 +63,25 @@ pub struct DownloadEngine {
     /// Held briefly around every settings read-modify-write, so that no writer can put a stale
     /// Master salt back. Lock order: `vault_op_lock`, then this one.
     settings_write_lock: Mutex<()>,
+    /// `boot_time_secs` of the last Vault use, for the automatic lock.
+    vault_last_used: AtomicI64,
+    /// The screen was locked while downloads were running: lock the Vault when they finish.
+    vault_lock_pending: AtomicBool,
     file_passwords: Mutex<HashMap<Uuid, String>>,
     entries: Mutex<HashMap<Uuid, DownloadEntry>>,
     events_tx: broadcast::Sender<DaemonEvent>,
     schedule_notify: tokio::sync::Notify,
+}
+
+/// Seconds since boot, suspend included: a laptop left asleep counts as unused.
+fn boot_time_secs() -> i64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    ts.tv_sec
 }
 
 const FILE_PASSWORD_MISSING: &str =
@@ -191,6 +206,8 @@ impl DownloadEngine {
             master_key: RwLock::new(None),
             vault_op_lock: Mutex::new(()),
             settings_write_lock: Mutex::new(()),
+            vault_last_used: AtomicI64::new(boot_time_secs()),
+            vault_lock_pending: AtomicBool::new(false),
             file_passwords: Mutex::new(HashMap::new()),
             entries: Mutex::new(map),
             events_tx,
@@ -286,6 +303,7 @@ impl DownloadEngine {
             *self.master_key.write().await = Some(key);
         }
 
+        self.touch_vault();
         settings.privacy.mode = mode;
         self.save_privacy_config(settings.privacy).await?;
 
@@ -427,6 +445,7 @@ impl DownloadEngine {
             // Update in-memory Master key and settings IMMEDIATELY after SQLite commit so
             // subsequent settings saves can never overwrite the DB with the old salt!
             *self.master_key.write().await = Some(new_key);
+            self.touch_vault();
             *self.settings.write().await = settings.clone();
             self.emit_event(DaemonEvent::SettingsUpdated { settings });
         }
@@ -538,9 +557,54 @@ impl DownloadEngine {
                 ));
             }
             *self.master_key.write().await = Some(key);
+            self.touch_vault();
         }
         self.emit_vault_updated().await;
         Ok(())
+    }
+
+    fn touch_vault(&self) {
+        self.vault_last_used
+            .store(boot_time_secs(), Ordering::Relaxed);
+        self.vault_lock_pending.store(false, Ordering::Relaxed);
+    }
+
+    pub async fn screen_locked(&self) {
+        if self.settings.read().await.vault_lock_with_screen && self.is_privacy_unlocked().await {
+            self.vault_lock_pending.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Locks the session when it has been unused for long enough or the screen was locked.
+    /// Waits for running downloads (they need the key to enter the Vault) and Vault operations.
+    async fn auto_lock_vault(&self) {
+        if !self.is_privacy_unlocked().await {
+            return;
+        }
+        let minutes = self.settings.read().await.vault_auto_lock_minutes;
+        let unused_secs = boot_time_secs() - self.vault_last_used.load(Ordering::Relaxed);
+        let expired = minutes > 0 && unused_secs >= i64::from(minutes) * 60;
+        if !expired && !self.vault_lock_pending.load(Ordering::Relaxed) {
+            return;
+        }
+        let downloads_running = self.entries.lock().await.values().any(|e| {
+            matches!(
+                e.record.status,
+                DownloadStatus::Queued
+                    | DownloadStatus::Probing
+                    | DownloadStatus::Downloading
+                    | DownloadStatus::Finalizing
+            )
+        });
+        if downloads_running {
+            return;
+        }
+        let Ok(_vault_guard) = self.vault_op_lock.try_lock() else {
+            return;
+        };
+        self.vault_lock_pending.store(false, Ordering::Relaxed);
+        self.lock_privacy_session().await;
+        info!("Vault session locked automatically");
     }
 
     pub async fn lock_privacy_session(&self) {
@@ -696,6 +760,7 @@ impl DownloadEngine {
             .await?
         };
 
+        self.touch_vault();
         // Zero-history: remove unlocked item from vault_items immediately
         self.db.delete_vault_item(id)?;
         self.emit_vault_updated().await;
@@ -815,6 +880,7 @@ impl DownloadEngine {
                     created_at: Utc::now().timestamp_millis(),
                 };
                 self.db.insert_vault_item(&rec)?;
+                self.touch_vault();
                 self.emit_vault_updated().await;
                 Ok((vault_path, true))
             }
@@ -876,6 +942,7 @@ impl DownloadEngine {
                 }
                 // The plaintext goes away only once the Vault item is safely recorded.
                 let _ = tokio::fs::remove_file(src_path).await;
+                self.touch_vault();
                 self.emit_vault_updated().await;
                 Ok((vault_path, true))
             }
@@ -1426,6 +1493,8 @@ impl DownloadEngine {
                 downloads: snapshots,
                 total_speed_bps: total_speed,
             });
+
+            self.auto_lock_vault().await;
 
             // Enforce hourly scheduler (speed boost window or pause outside window)
             let (schedule, base_limit) = {
@@ -2934,4 +3003,105 @@ fn percent_decode(input: &str) -> Result<String> {
         i += 1;
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn unlocked_engine() -> (PathBuf, Arc<DownloadEngine>) {
+        let base = std::env::temp_dir().join(format!("cachyall-autolock-{}", Uuid::new_v4()));
+        let paths = AppPaths {
+            data_dir: base.clone(),
+            default_partials_dir: base.join("partials"),
+            db_path: base.join("state.db"),
+            socket_path: base.join("t.sock"),
+            default_download_dir: base.join("dl"),
+            default_video_dir: base.join("dl"),
+            default_audio_dir: base.join("dl"),
+            default_document_dir: base.join("dl"),
+        };
+        let engine = DownloadEngine::new(&paths).unwrap();
+        engine
+            .set_privacy_mode(PrivacyMode::VaultEncrypted, "master".into(), false)
+            .await
+            .unwrap();
+        (base, engine)
+    }
+
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+
+    #[tokio::test]
+    async fn vault_locks_itself_when_unused() {
+        let (base, engine) = unlocked_engine().await;
+        let ten_minutes_ago = boot_time_secs() - 600;
+
+        // Off by default
+        engine
+            .vault_last_used
+            .store(ten_minutes_ago, Ordering::Relaxed);
+        settle().await;
+        assert!(engine.is_privacy_unlocked().await);
+
+        let mut s = engine.get_settings().await;
+        s.vault_auto_lock_minutes = 15;
+        engine.update_settings(s.clone()).await.unwrap();
+        settle().await;
+        assert!(engine.is_privacy_unlocked().await, "not due yet");
+
+        s.vault_auto_lock_minutes = 5;
+        engine.update_settings(s).await.unwrap();
+        settle().await;
+        assert!(!engine.is_privacy_unlocked().await, "must be locked");
+
+        // Unlocking restarts the countdown
+        engine
+            .unlock_privacy_session("master".into())
+            .await
+            .unwrap();
+        settle().await;
+        assert!(engine.is_privacy_unlocked().await);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn screen_lock_waits_for_running_downloads() {
+        let (base, engine) = unlocked_engine().await;
+        engine.screen_locked().await;
+        settle().await;
+        assert!(engine.is_privacy_unlocked().await, "disabled by default");
+
+        let mut s = engine.get_settings().await;
+        s.vault_lock_with_screen = true;
+        engine.update_settings(s).await.unwrap();
+
+        // A server that accepts connections and never answers keeps the download running
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let id = engine
+            .add_download(AddDownloadParams {
+                url: format!("http://{}/x.bin", listener.local_addr().unwrap()),
+                filename: Some("x.bin".into()),
+                dest_dir: None,
+                headers: DownloadHeaders::default(),
+                start_immediately: true,
+                probe: None,
+                confirmation_id: None,
+                kind: DownloadKind::Http,
+                media_options: None,
+                expected_checksum: None,
+                file_password: None,
+            })
+            .await
+            .unwrap();
+        engine.screen_locked().await;
+        settle().await;
+        assert!(engine.is_privacy_unlocked().await, "download still running");
+
+        engine.cancel(id).await.unwrap();
+        settle().await;
+        assert!(!engine.is_privacy_unlocked().await, "must be locked now");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

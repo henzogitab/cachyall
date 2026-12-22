@@ -19,5 +19,6 @@ libc.workspace = true
 
 iced = { version = "0.13", features = ["tokio", "advanced"] }
 ksni = "0.2"
+dbus = "0.9"
 notify-rust = "4"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }

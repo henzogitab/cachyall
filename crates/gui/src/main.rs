@@ -1,4 +1,5 @@
 mod app;
+mod desktop_bus;
 mod i18n;
 mod ipc_client;
 mod mcp;

@@ -495,6 +495,12 @@ pub struct Settings {
     pub debrid: DebridConfig,
     #[serde(default)]
     pub privacy: PrivacyConfig,
+    /// Lock the Vault session after this many minutes without using it (0 = never).
+    #[serde(default)]
+    pub vault_auto_lock_minutes: u32,
+    /// Lock the Vault session when the desktop session is locked.
+    #[serde(default)]
+    pub vault_lock_with_screen: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -612,6 +618,8 @@ pub enum IpcRequest {
         passphrase: String,
     },
     LockPrivacySession,
+    /// Sent when the screen locks: honoured only if enabled, and only once downloads are over.
+    ScreenLocked,
     ListVault,
     UnlockVaultItem {
         id: Uuid,
@@ -692,6 +700,7 @@ impl std::fmt::Debug for IpcRequest {
             Self::SetPriority { id, delta } => write!(f, "SetPriority({id}, {delta})"),
             Self::SetPostQueueAction { action } => write!(f, "SetPostQueueAction({action:?})"),
             Self::LockPrivacySession => write!(f, "LockPrivacySession"),
+            Self::ScreenLocked => write!(f, "ScreenLocked"),
             Self::ListVault => write!(f, "ListVault"),
             Self::UnlockAllVault => write!(f, "UnlockAllVault"),
             Self::DeleteVaultItem { id } => write!(f, "DeleteVaultItem({id})"),
