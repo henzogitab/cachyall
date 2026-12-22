@@ -385,6 +385,10 @@ pub struct DownloadRecord {
     pub priority: i32,
     #[serde(default)]
     pub expected_checksum: Option<String>,
+    /// True if the user asked for a dedicated Vault password. Only this flag is persisted:
+    /// the password itself lives in RAM and must be re-entered after a daemon restart.
+    #[serde(default)]
+    pub requires_file_password: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -404,6 +408,9 @@ pub struct DownloadSnapshot {
     pub error_message: Option<String>,
     #[serde(default)]
     pub priority: i32,
+    /// The dedicated Vault password was lost (daemon restart) and must be re-entered.
+    #[serde(default)]
+    pub file_password_missing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -564,6 +571,10 @@ pub enum IpcRequest {
     PauseAll,
     ResumeAll,
     RetryErrors,
+    SetFilePassword {
+        id: Uuid,
+        password: String,
+    },
     UpdateLink {
         id: Uuid,
         new_url: String,
@@ -675,6 +686,7 @@ impl std::fmt::Debug for IpcRequest {
             Self::PauseAll => write!(f, "PauseAll"),
             Self::ResumeAll => write!(f, "ResumeAll"),
             Self::RetryErrors => write!(f, "RetryErrors"),
+            Self::SetFilePassword { id, .. } => write!(f, "SetFilePassword({id}, [REDACTED])"),
             Self::UpdateLink { id, .. } => write!(f, "UpdateLink({id})"),
             Self::UpdateSettings { .. } => write!(f, "UpdateSettings(..)"),
             Self::SetPriority { id, delta } => write!(f, "SetPriority({id}, {delta})"),

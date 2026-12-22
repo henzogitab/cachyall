@@ -767,6 +767,7 @@ pub enum Message {
     PrivacyLockSession,
     PrivacyToggleReveal,
     VaultItemPasswordChanged(Uuid, String),
+    DownloadPasswordSubmit(Uuid),
     VaultUnlockItem(Uuid),
     VaultUnlockAll,
     VaultDeleteItem(Uuid),
@@ -2458,6 +2459,16 @@ impl CachyAllApp {
             Message::VaultItemPasswordChanged(id, pw) => {
                 self.vault_item_passwords.insert(id, pw);
                 Task::none()
+            }
+            Message::DownloadPasswordSubmit(id) => {
+                match self
+                    .vault_item_passwords
+                    .remove(&id)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(password) => self.send_ipc(IpcRequest::SetFilePassword { id, password }),
+                    None => Task::none(),
+                }
             }
             Message::VaultUnlockItem(id) => {
                 let item_pw = self
@@ -4495,6 +4506,38 @@ impl CachyAllApp {
 
         if let Some(err) = &dl.error_message {
             card_col = card_col.push(text(err).size(12).color(Color::from_rgb(1.0, 0.55, 0.5)));
+        }
+
+        if dl.file_password_missing {
+            let id = dl.id;
+            let pw_val = self
+                .vault_item_passwords
+                .get(&id)
+                .map(String::as_str)
+                .unwrap_or("");
+            card_col = card_col.push(
+                row![
+                    text_input(
+                        self.lang().t(
+                            "Password dedicata del file...",
+                            "Dedicated file password..."
+                        ),
+                        pw_val
+                    )
+                    .secure(true)
+                    .on_input(move |s| Message::VaultItemPasswordChanged(id, s))
+                    .on_submit(Message::DownloadPasswordSubmit(id))
+                    .width(Length::Fixed(240.0))
+                    .padding(5),
+                    button(
+                        text(self.lang().t("Conferma e riprendi", "Confirm and resume")).size(12)
+                    )
+                    .on_press(Message::DownloadPasswordSubmit(id))
+                    .padding([5, 10]),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
         }
 
         container(card_col)

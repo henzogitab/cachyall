@@ -531,6 +531,14 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                 message: e.to_string(),
             },
         },
+        IpcRequest::SetFilePassword { id, password } => {
+            match state.engine.set_file_password(id, password).await {
+                Ok(()) => IpcResponse::Ok { message: None },
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
         IpcRequest::UpdateLink {
             id,
             new_url,

@@ -4,8 +4,8 @@ use crate::debrid;
 use crate::models::{
     AddDownloadParams, ChunkState, ConflictPolicy, DaemonEvent, DebridConfig, DebridProvider,
     DownloadHeaders, DownloadKind, DownloadRecord, DownloadSnapshot, DownloadStatus, GrabbedLink,
-    PostQueueAction, PrivacyMode, ProbeResult, ScheduleConfig, Settings, VaultRecord,
-    VaultSnapshot,
+    PostQueueAction, PrivacyConfig, PrivacyMode, ProbeResult, ScheduleConfig, Settings,
+    VaultRecord, VaultSnapshot,
 };
 use crate::throttle::BandwidthLimiter;
 use crate::vault;
@@ -58,12 +58,19 @@ pub struct DownloadEngine {
     settings: RwLock<Settings>,
     post_queue_action: RwLock<PostQueueAction>,
     master_key: RwLock<Option<[u8; 32]>>,
+    /// Serializes long Vault operations (encryption, rotation, unlock).
     vault_op_lock: Mutex<()>,
+    /// Held briefly around every settings read-modify-write, so that no writer can put a stale
+    /// Master salt back. Lock order: `vault_op_lock`, then this one.
+    settings_write_lock: Mutex<()>,
     file_passwords: Mutex<HashMap<Uuid, String>>,
     entries: Mutex<HashMap<Uuid, DownloadEntry>>,
     events_tx: broadcast::Sender<DaemonEvent>,
     schedule_notify: tokio::sync::Notify,
 }
+
+const FILE_PASSWORD_MISSING: &str =
+    "Password dedicata richiesta: dopo un riavvio va inserita di nuovo per proteggere questo file";
 
 fn build_http_client(proxy_url: Option<&str>) -> Result<Client> {
     let mut builder = Client::builder()
@@ -80,6 +87,41 @@ fn build_http_client(proxy_url: Option<&str>) -> Result<Client> {
     builder.build().context("Failed to create HTTP client")
 }
 
+/// Completes the vault renames journaled by a committed Master rotation. Returns the vault files
+/// whose rename is still pending (e.g. disconnected drive); their journal entries are kept.
+fn complete_pending_vault_renames(db: &Database) -> Result<HashSet<PathBuf>> {
+    let mut still_pending = HashSet::new();
+    for (src, dst) in db.list_pending_vault_renames()? {
+        if src.exists() {
+            if let Err(e) = std::fs::rename(&src, &dst) {
+                warn!(
+                    "Failed to finalize committed vault rotation {}: {}",
+                    src.display(),
+                    e
+                );
+                still_pending.insert(dst);
+                continue;
+            }
+            if let Some(parent) = dst.parent()
+                && let Ok(dir) = std::fs::File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
+            info!("Completed committed vault rotation -> {}", dst.display());
+        } else if !dst.exists() {
+            warn!(
+                "Pending vault rotation deferred (drive disconnected?): {} -> {}",
+                src.display(),
+                dst.display()
+            );
+            still_pending.insert(dst);
+            continue;
+        }
+        db.remove_pending_vault_rename(&src)?;
+    }
+    Ok(still_pending)
+}
+
 impl DownloadEngine {
     pub fn new(paths: &AppPaths) -> Result<Arc<Self>> {
         paths.ensure_dirs()?;
@@ -87,48 +129,17 @@ impl DownloadEngine {
         db.recover_interrupted()?;
 
         // Crash recovery for interrupted Master Passphrase rotation:
-        // 1. Complete ONLY renames recorded in `pending_vault_renames` (committed atomically with
-        //    the new Master credentials in SQLite).
-        //    NEVER remove a journal entry if the target drive is disconnected (neither src nor dst exists).
-        let mut protected_reenc_paths: HashSet<PathBuf> = HashSet::new();
-        if let Ok(pending_renames) = db.list_pending_vault_renames() {
-            for (src, dst) in pending_renames {
-                protected_reenc_paths.insert(src.clone());
-                if src.exists() {
-                    if let Err(e) = std::fs::rename(&src, &dst) {
-                        warn!(
-                            "Failed to finalize committed vault rotation {}: {}",
-                            src.display(),
-                            e
-                        );
-                        continue;
-                    }
-                    if let Some(parent) = dst.parent()
-                        && let Ok(dir) = std::fs::File::open(parent)
-                    {
-                        let _ = dir.sync_all();
-                    }
-                    info!("Recovered committed vault rotation -> {}", dst.display());
-                    let _ = db.remove_pending_vault_rename(&src);
-                } else if dst.exists() {
-                    // Rename already succeeded before crash and destination drive is mounted
-                    let _ = db.remove_pending_vault_rename(&src);
-                } else {
-                    warn!(
-                        "Pending vault rotation deferred (drive disconnected?): {} -> {}",
-                        src.display(),
-                        dst.display()
-                    );
-                }
-            }
-        }
-        // 2. Delete any other orphaned `.cachyvault.reenc` files (left by a crash in Phase 1
-        //    BEFORE the SQLite transaction committed), NEVER touching paths in the journal!
-        if let Ok(vault_items) = db.list_vault_items() {
-            for item in vault_items {
-                if item.content_encrypted {
+        // 1. Complete the renames journaled in SQLite together with the new Master credentials.
+        // 2. Delete any other `.cachyvault.reenc` (crash BEFORE the commit). Skipped entirely if
+        //    the journal cannot be read: a journaled `.reenc` is the only valid copy of its item.
+        match complete_pending_vault_renames(&db) {
+            Ok(still_pending) => {
+                for item in db.list_vault_items().unwrap_or_default() {
                     let reenc_path = item.vault_path.with_extension("cachyvault.reenc");
-                    if reenc_path.exists() && !protected_reenc_paths.contains(&reenc_path) {
+                    if item.content_encrypted
+                        && reenc_path.exists()
+                        && !still_pending.contains(&item.vault_path)
+                    {
                         warn!(
                             "Removing uncommitted orphaned vault temp file {}",
                             reenc_path.display()
@@ -137,6 +148,7 @@ impl DownloadEngine {
                     }
                 }
             }
+            Err(e) => warn!("Cannot read pending vault renames, skipping cleanup: {e}"),
         }
 
         let settings = db.load_settings(paths)?;
@@ -178,6 +190,7 @@ impl DownloadEngine {
             post_queue_action: RwLock::new(PostQueueAction::None),
             master_key: RwLock::new(None),
             vault_op_lock: Mutex::new(()),
+            settings_write_lock: Mutex::new(()),
             file_passwords: Mutex::new(HashMap::new()),
             entries: Mutex::new(map),
             events_tx,
@@ -226,6 +239,7 @@ impl DownloadEngine {
     pub async fn update_settings(&self, mut new_settings: Settings) -> Result<()> {
         std::fs::create_dir_all(&new_settings.partials_dir)?;
         let new_client = build_http_client(new_settings.proxy_url.as_deref())?;
+        let _settings_guard = self.settings_write_lock.lock().await;
         // Privacy config can only be mutated via set_privacy_mode (requires Master Passphrase)
         new_settings.privacy = self.settings.read().await.privacy.clone();
         self.db.save_settings(&new_settings)?;
@@ -273,15 +287,24 @@ impl DownloadEngine {
         }
 
         settings.privacy.mode = mode;
-        self.db.save_settings(&settings)?;
-        *self.settings.write().await = settings.clone();
-        self.emit_event(DaemonEvent::SettingsUpdated { settings });
+        self.save_privacy_config(settings.privacy).await?;
 
         if mode == PrivacyMode::Off && unlock_existing_vault {
             let _ = self.unlock_all_vault_locked().await;
         }
 
         self.emit_vault_updated().await;
+        Ok(())
+    }
+
+    /// Persists only the privacy section, on top of the latest settings.
+    async fn save_privacy_config(&self, privacy: PrivacyConfig) -> Result<()> {
+        let _settings_guard = self.settings_write_lock.lock().await;
+        let mut settings = self.settings.read().await.clone();
+        settings.privacy = privacy;
+        self.db.save_settings(&settings)?;
+        *self.settings.write().await = settings.clone();
+        self.emit_event(DaemonEvent::SettingsUpdated { settings });
         Ok(())
     }
 
@@ -295,7 +318,7 @@ impl DownloadEngine {
             return Err(anyhow!("La nuova Master Passphrase non può essere vuota"));
         }
 
-        let mut settings = self.settings.read().await.clone();
+        let settings = self.settings.read().await.clone();
         let (old_salt, old_verifier) = match (
             &settings.privacy.master_salt,
             &settings.privacy.master_verifier,
@@ -322,6 +345,14 @@ impl DownloadEngine {
         // Phase 1: Re-encrypt all Master-protected vault files to temporary files in RAM streaming
         // (zero plaintext on disk) without modifying original files or SQLite yet.
         // If ANY encrypted vault file is missing (e.g. disconnected drive), abort immediately!
+        // Renames left pending by a previous rotation come first: their `.reenc` is the only
+        // valid copy and Phase 1 would overwrite it.
+        if let Some(path) = complete_pending_vault_renames(&self.db)?.iter().next() {
+            return Err(anyhow!(
+                "Un cambio Master precedente è ancora in sospeso per {}: collega il disco e riprova",
+                path.display()
+            ));
+        }
         let items = self.db.list_vault_items()?;
         let mut staged_renames: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut updated_records: Vec<VaultRecord> = Vec::new();
@@ -374,36 +405,38 @@ impl DownloadEngine {
         }
 
         let migrated = updated_records.len();
-        settings.privacy.master_salt = Some(new_salt_hex);
-        settings.privacy.master_verifier = Some(new_verifier_hex);
-        settings.privacy.pbkdf2_iterations = Some(vault::PBKDF2_ITERATIONS_OWASP);
-
-        // Phase 2: Commit new Master credentials + all Vault metadata + rename journal in one SQLite tx
-        if let Err(e) = self
-            .db
-            .commit_master_rotation(&settings, &updated_records, &staged_renames)
         {
-            for (tmp, _) in &staged_renames {
-                let _ = tokio::fs::remove_file(tmp).await;
+            let _settings_guard = self.settings_write_lock.lock().await;
+            // Start from the latest settings: they may have changed during Phase 1.
+            let mut settings = self.settings.read().await.clone();
+            settings.privacy.master_salt = Some(new_salt_hex);
+            settings.privacy.master_verifier = Some(new_verifier_hex);
+            settings.privacy.pbkdf2_iterations = Some(vault::PBKDF2_ITERATIONS_OWASP);
+
+            // Phase 2: Commit new Master credentials + all Vault metadata + rename journal in one SQLite tx
+            if let Err(e) =
+                self.db
+                    .commit_master_rotation(&settings, &updated_records, &staged_renames)
+            {
+                for (tmp, _) in &staged_renames {
+                    let _ = tokio::fs::remove_file(tmp).await;
+                }
+                return Err(e);
             }
-            return Err(e);
+
+            // Update in-memory Master key and settings IMMEDIATELY after SQLite commit so
+            // subsequent settings saves can never overwrite the DB with the old salt!
+            *self.master_key.write().await = Some(new_key);
+            *self.settings.write().await = settings.clone();
+            self.emit_event(DaemonEvent::SettingsUpdated { settings });
         }
 
-        // Update in-memory Master key and settings IMMEDIATELY after SQLite commit so
-        // subsequent settings saves can never overwrite the DB with the old salt!
-        *self.master_key.write().await = Some(new_key);
-        *self.settings.write().await = settings.clone();
-        self.emit_event(DaemonEvent::SettingsUpdated { settings });
-
-        // Phase 3: Atomically replace each .cachyvault file, sync parent dir, and clear journal entry
-        for (tmp, target) in staged_renames {
-            tokio::fs::rename(&tmp, &target).await?;
-            if let Some(parent) = target.parent()
-                && let Ok(dir) = std::fs::File::open(parent)
-            {
-                let _ = dir.sync_all();
-            }
-            let _ = self.db.remove_pending_vault_rename(&tmp);
+        // Phase 3: Atomically replace each .cachyvault file. The new Master is already in force, so
+        // a failure here is not an error: the journal keeps the rename for the next attempt.
+        match complete_pending_vault_renames(&self.db) {
+            Ok(pending) if pending.is_empty() => {}
+            Ok(pending) => warn!("{} vault rename(s) still pending", pending.len()),
+            Err(e) => warn!("Vault renames postponed: {e}"),
         }
 
         self.emit_vault_updated().await;
@@ -480,9 +513,7 @@ impl DownloadEngine {
         settings.privacy.master_salt = None;
         settings.privacy.master_verifier = None;
         settings.privacy.pbkdf2_iterations = None;
-        self.db.save_settings(&settings)?;
-        *self.settings.write().await = settings.clone();
-        self.emit_event(DaemonEvent::SettingsUpdated { settings });
+        self.save_privacy_config(settings.privacy).await?;
         self.emit_vault_updated().await;
         Ok(unlocked)
     }
@@ -498,7 +529,16 @@ impl DownloadEngine {
             .unwrap_or(vault::PBKDF2_ITERATIONS_LEGACY);
         let key = vault::verify_master_passphrase_with_iters(&passphrase, salt, verifier, iters)
             .map_err(|_| anyhow!("Master Passphrase non valida"))?;
-        *self.master_key.write().await = Some(key);
+        {
+            // The Master may have been changed while the key was being derived.
+            let _settings_guard = self.settings_write_lock.lock().await;
+            if self.settings.read().await.privacy.master_verifier != privacy.master_verifier {
+                return Err(anyhow!(
+                    "La Master Passphrase è appena stata cambiata: inserisci quella nuova"
+                ));
+            }
+            *self.master_key.write().await = Some(key);
+        }
         self.emit_vault_updated().await;
         Ok(())
     }
@@ -571,6 +611,15 @@ impl DownloadEngine {
             .db
             .get_vault_item(id)?
             .ok_or_else(|| anyhow!("Elemento Vault non trovato"))?;
+
+        if item.content_encrypted
+            && complete_pending_vault_renames(&self.db)?.contains(&item.vault_path)
+        {
+            return Err(anyhow!(
+                "File Vault non raggiungibile: {} (collega il disco e riprova)",
+                item.vault_path.display()
+            ));
+        }
 
         let (key, meta) = if item.uses_file_password {
             let pw = passphrase
@@ -676,10 +725,36 @@ impl DownloadEngine {
         let _vault_guard = self.vault_op_lock.lock().await;
         if let Some(item) = self.db.get_vault_item(id)? {
             let _ = tokio::fs::remove_file(&item.vault_path).await;
+            if item.content_encrypted {
+                let reenc_path = item.vault_path.with_extension("cachyvault.reenc");
+                let _ = tokio::fs::remove_file(&reenc_path).await;
+                self.db.remove_pending_vault_rename(&reenc_path)?;
+            }
         }
         self.db.delete_vault_item(id)?;
         self.emit_vault_updated().await;
         Ok(())
+    }
+
+    async fn requires_file_password(&self, id: Uuid) -> bool {
+        self.entries
+            .lock()
+            .await
+            .get(&id)
+            .is_some_and(|e| e.record.requires_file_password)
+    }
+
+    /// Re-supplies the dedicated Vault password of a download (it is never written to disk) and
+    /// resumes it.
+    pub async fn set_file_password(self: &Arc<Self>, id: Uuid, password: String) -> Result<()> {
+        if password.is_empty() {
+            return Err(anyhow!("Inserisci la password dedicata di questo file"));
+        }
+        if !self.requires_file_password(id).await {
+            return Err(anyhow!("Questo download non usa una password dedicata"));
+        }
+        self.file_passwords.lock().await.insert(id, password);
+        self.resume(id).await
     }
 
     async fn finalize_with_privacy(
@@ -692,12 +767,14 @@ impl DownloadEngine {
     ) -> Result<(PathBuf, bool)> {
         let _vault_guard = self.vault_op_lock.lock().await;
         let privacy_mode = self.settings.read().await.privacy.mode;
-        let file_pw = self
-            .file_passwords
-            .lock()
-            .await
-            .remove(&download_id)
-            .filter(|s| !s.is_empty());
+        // Kept in RAM until the download is really over, so that a retry can still use it.
+        let file_pw = self.file_passwords.lock().await.get(&download_id).cloned();
+        if privacy_mode == PrivacyMode::VaultEncrypted
+            && file_pw.is_none()
+            && self.requires_file_password(download_id).await
+        {
+            return Err(anyhow!(FILE_PASSWORD_MISSING));
+        }
 
         match privacy_mode {
             PrivacyMode::Off | PrivacyMode::Discreet => {
@@ -761,12 +838,19 @@ impl DownloadEngine {
 
                 let src = src_path.to_path_buf();
                 let dst = vault_path.clone();
-                let plain_bytes = tokio::task::spawn_blocking(move || {
+                let encrypted = tokio::task::spawn_blocking(move || {
                     vault::encrypt_file_streaming(&src, &dst, &key, uses_file_password, &salt)
                 })
                 .await
-                .map_err(|e| anyhow!("Encryption task failed: {e}"))??;
-                let _ = tokio::fs::remove_file(src_path).await;
+                .map_err(|e| anyhow!("Encryption task failed: {e}"))
+                .and_then(|r| r);
+                let plain_bytes = match encrypted {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let _ = tokio::fs::remove_file(&vault_path).await;
+                        return Err(e);
+                    }
+                };
 
                 let (nonce_hex, meta_cipher_hex) = vault::encrypt_metadata(
                     &key,
@@ -786,7 +870,12 @@ impl DownloadEngine {
                     meta_cipher_hex,
                     created_at: Utc::now().timestamp_millis(),
                 };
-                self.db.insert_vault_item(&rec)?;
+                if let Err(e) = self.db.insert_vault_item(&rec) {
+                    let _ = tokio::fs::remove_file(&vault_path).await;
+                    return Err(e);
+                }
+                // The plaintext goes away only once the Vault item is safely recorded.
+                let _ = tokio::fs::remove_file(src_path).await;
                 self.emit_vault_updated().await;
                 Ok((vault_path, true))
             }
@@ -798,6 +887,10 @@ impl DownloadEngine {
     }
 
     pub async fn snapshots(&self) -> Vec<DownloadSnapshot> {
+        let vault_encrypted =
+            self.settings.read().await.privacy.mode == PrivacyMode::VaultEncrypted;
+        let with_password: HashSet<Uuid> =
+            self.file_passwords.lock().await.keys().copied().collect();
         let entries = self.entries.lock().await;
         let mut list: Vec<(&DownloadEntry, i32, i64)> = entries
             .values()
@@ -836,6 +929,9 @@ impl DownloadEngine {
                     status: e.record.status,
                     error_message: e.record.error_message.clone(),
                     priority: e.record.priority,
+                    file_password_missing: vault_encrypted
+                        && e.record.requires_file_password
+                        && !with_password.contains(&e.record.id),
                 }
             })
             .collect()
@@ -1033,6 +1129,8 @@ impl DownloadEngine {
             DownloadStatus::Paused
         };
 
+        let file_password = params.file_password.filter(|s| !s.is_empty());
+
         let record = DownloadRecord {
             id,
             kind: params.kind,
@@ -1052,6 +1150,7 @@ impl DownloadEngine {
             created_at: Utc::now().timestamp_millis(),
             priority: 0,
             expected_checksum: params.expected_checksum.filter(|s| !s.trim().is_empty()),
+            requires_file_password: file_password.is_some(),
         };
 
         self.db.upsert_download(&record)?;
@@ -1067,7 +1166,7 @@ impl DownloadEngine {
             cancel_tx: tx,
         });
 
-        if let Some(pw) = params.file_password.filter(|s| !s.is_empty()) {
+        if let Some(pw) = file_password {
             self.file_passwords.lock().await.insert(id, pw);
         }
 
@@ -1531,6 +1630,16 @@ impl DownloadEngine {
             }
         };
 
+        // Ask for a lost dedicated password before downloading, not at the very end.
+        if record.requires_file_password
+            && self.settings.read().await.privacy.mode == PrivacyMode::VaultEncrypted
+            && !self.file_passwords.lock().await.contains_key(&id)
+        {
+            self.mark_error(id, DownloadStatus::Error, FILE_PASSWORD_MISSING.into())
+                .await;
+            return;
+        }
+
         if record.kind == DownloadKind::Media {
             self.run_media_download(record, metrics).await;
             return;
@@ -1649,6 +1758,7 @@ impl DownloadEngine {
                         // Zero-history policy: delete from SQLite and active map immediately!
                         let _ = self.db.delete_download(id);
                         self.entries.lock().await.remove(&id);
+                        self.file_passwords.lock().await.remove(&id);
 
                         let notif_name = if privacy_mode == PrivacyMode::Off {
                             info!(
@@ -1778,25 +1888,37 @@ impl DownloadEngine {
                     )
                     .await
                 {
-                    Ok((final_path, in_vault)) => {
-                        // Also move any sidecar subtitle files (.srt/.vtt) right beside the video
-                        if !in_vault {
-                            for sidecar in &output.sidecar_files {
-                                if let Some(sname) = sidecar.file_name().and_then(|n| n.to_str()) {
-                                    let _ = finalize_part_file(
-                                        sidecar,
-                                        &record.dest_dir,
-                                        sname,
-                                        conflict_policy,
-                                    )
-                                    .await;
-                                }
+                    Ok((final_path, _in_vault)) => {
+                        // Subtitles follow the video: beside it, or into the Vault with the same key
+                        for sidecar in &output.sidecar_files {
+                            let Some(sname) = sidecar.file_name().and_then(|n| n.to_str()) else {
+                                continue;
+                            };
+                            if let Err(e) = self
+                                .finalize_with_privacy(
+                                    sidecar,
+                                    &record.dest_dir,
+                                    sname,
+                                    id,
+                                    conflict_policy,
+                                )
+                                .await
+                            {
+                                // Keep the partial folder: it still holds the subtitles
+                                self.mark_error(
+                                    id,
+                                    DownloadStatus::Error,
+                                    format!("Video salvato, ma non i sottotitoli: {e}"),
+                                )
+                                .await;
+                                return;
                             }
                         }
                         let _ = tokio::fs::remove_dir_all(&record.part_path).await;
                         let total = metrics.downloaded.load(Ordering::Relaxed);
                         let _ = self.db.delete_download(id);
                         self.entries.lock().await.remove(&id);
+                        self.file_passwords.lock().await.remove(&id);
 
                         let notif_name = if privacy_mode == PrivacyMode::Off {
                             info!(
@@ -2093,6 +2215,12 @@ impl DownloadEngine {
         let existing_len = std::fs::metadata(&record.part_path)
             .map(|m| m.len())
             .unwrap_or(0);
+
+        // Already complete (retry after a failed finalization): asking for more bytes would give 416
+        if record.supports_ranges && existing_len > 0 && record.total_size == Some(existing_len) {
+            metrics.downloaded.store(existing_len, Ordering::Relaxed);
+            return Ok(());
+        }
 
         let client = self.http_client().await;
         let mut req = self.apply_headers(client.get(&record.url), &record.headers);

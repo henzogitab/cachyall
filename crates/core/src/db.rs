@@ -111,6 +111,16 @@ impl Database {
             }
             conn.pragma_update(None, "user_version", 1i64)?;
         }
+        if current_version < 2 {
+            let existing_cols = table_columns(&conn, "downloads")?;
+            if !existing_cols.iter().any(|c| c == "requires_file_password") {
+                conn.execute(
+                    "ALTER TABLE downloads ADD COLUMN requires_file_password INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+            conn.pragma_update(None, "user_version", 2i64)?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -189,8 +199,8 @@ impl Database {
                 id, url, filename, dest_dir, part_path, headers_json,
                 total_size, downloaded_bytes, etag, last_modified,
                 supports_ranges, status, error_message, created_at,
-                kind, media_options_json, priority, expected_checksum
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                kind, media_options_json, priority, expected_checksum, requires_file_password
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
             ON CONFLICT(id) DO UPDATE SET
                 url = excluded.url,
                 filename = excluded.filename,
@@ -207,7 +217,8 @@ impl Database {
                 kind = excluded.kind,
                 media_options_json = excluded.media_options_json,
                 priority = excluded.priority,
-                expected_checksum = excluded.expected_checksum",
+                expected_checksum = excluded.expected_checksum,
+                requires_file_password = excluded.requires_file_password",
             params![
                 rec.id.to_string(),
                 rec.url,
@@ -227,6 +238,7 @@ impl Database {
                 media_options_json,
                 rec.priority as i64,
                 rec.expected_checksum,
+                if rec.requires_file_password { 1i64 } else { 0i64 },
             ],
         )?;
         Ok(())
@@ -269,7 +281,8 @@ impl Database {
             "SELECT id, url, filename, dest_dir, part_path, headers_json,
                     total_size, downloaded_bytes, etag, last_modified,
                     supports_ranges, status, error_message, created_at,
-                    kind, media_options_json, priority, expected_checksum
+                    kind, media_options_json, priority, expected_checksum,
+                    requires_file_password
              FROM downloads
              ORDER BY priority DESC, created_at ASC",
         )?;
@@ -307,6 +320,7 @@ impl Database {
                 created_at: row.get(13)?,
                 priority: priority as i32,
                 expected_checksum,
+                requires_file_password: row.get::<_, i64>(18)? != 0,
             })
         })?;
 
