@@ -373,6 +373,9 @@ async fn execute_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Stri
                 .iter()
                 .filter_map(|v| v.as_str().map(String::from))
                 .collect();
+            for u in &urls {
+                validate_mcp_public_url(u).await?;
+            }
             match send_request(
                 &paths.socket_path,
                 &IpcRequest::GrabLinks {
@@ -442,11 +445,24 @@ fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
             if let Some(mapped_v4) = v6.to_ipv4_mapped() {
                 return is_non_public_ip(std::net::IpAddr::V4(mapped_v4));
             }
+            let segs = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 -> extract embedded IPv4 from last 32 bits
+            if segs[0] == 0x0064 && segs[1] == 0xff9b {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                if is_non_public_ip(std::net::IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (segs[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (segs[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
         }
     }
 }
@@ -480,17 +496,26 @@ async fn validate_mcp_public_url(raw: &str) -> Result<()> {
         return Ok(());
     }
 
-    // Resolve DNS hostname and verify every returned IP is public (blocks e.g. 127.0.0.1.nip.io)
+    // Resolve DNS hostname and verify every returned IP is public (blocks e.g. 127.0.0.1.nip.io).
+    // Fail-closed if DNS resolution fails so unresolvable/local aliases cannot bypass the check.
     let port = parsed.port_or_known_default().unwrap_or(80);
-    if let Ok(addrs) = tokio::net::lookup_host((bare, port)).await {
-        for sock_addr in addrs {
-            if is_non_public_ip(sock_addr.ip()) {
-                return Err(anyhow!(
-                    "Security: MCP hostname '{bare}' resolves to private/loopback IP '{}'",
-                    sock_addr.ip()
-                ));
-            }
+    let addrs = tokio::net::lookup_host((bare, port))
+        .await
+        .map_err(|e| anyhow!("Security: MCP failed to resolve hostname '{bare}': {e}"))?;
+    let mut saw_any = false;
+    for sock_addr in addrs {
+        saw_any = true;
+        if is_non_public_ip(sock_addr.ip()) {
+            return Err(anyhow!(
+                "Security: MCP hostname '{bare}' resolves to private/loopback IP '{}'",
+                sock_addr.ip()
+            ));
         }
+    }
+    if !saw_any {
+        return Err(anyhow!(
+            "Security: MCP hostname '{bare}' resolved to no addresses"
+        ));
     }
     Ok(())
 }

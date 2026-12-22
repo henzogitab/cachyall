@@ -297,6 +297,10 @@ pub fn encrypt_file_streaming(
     }
 
     writer.flush()?;
+    let out_inner = writer
+        .into_inner()
+        .map_err(|e| anyhow!("Failed to flush encrypted vault file: {e}"))?;
+    out_inner.sync_all()?;
     Ok(total_plain)
 }
 
@@ -318,6 +322,11 @@ pub fn decrypt_file_streaming(src: &Path, dst: &Path, key: &[u8; 32]) -> Result<
             if let Err(e) = std::fs::rename(&tmp_path, dst) {
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(e.into());
+            }
+            if let Some(parent) = dst.parent()
+                && let Ok(dir) = File::open(parent)
+            {
+                let _ = dir.sync_all();
             }
             Ok(bytes)
         }
@@ -400,6 +409,10 @@ fn decrypt_file_inner(src: &Path, dst: &Path, key: &[u8; 32]) -> Result<u64> {
     }
 
     writer.flush()?;
+    let out_inner = writer
+        .into_inner()
+        .map_err(|e| anyhow!("Failed to flush decrypted file: {e}"))?;
+    out_inner.sync_all()?;
     Ok(total_plain)
 }
 

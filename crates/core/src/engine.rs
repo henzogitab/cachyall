@@ -18,7 +18,7 @@ use reqwest::header::{
     IF_RANGE, LAST_MODIFIED, RANGE, REFERER, USER_AGENT,
 };
 use reqwest::{Client, StatusCode};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -58,6 +58,7 @@ pub struct DownloadEngine {
     settings: RwLock<Settings>,
     post_queue_action: RwLock<PostQueueAction>,
     master_key: RwLock<Option<[u8; 32]>>,
+    vault_op_lock: Mutex<()>,
     file_passwords: Mutex<HashMap<Uuid, String>>,
     entries: Mutex<HashMap<Uuid, DownloadEntry>>,
     events_tx: broadcast::Sender<DaemonEvent>,
@@ -88,8 +89,11 @@ impl DownloadEngine {
         // Crash recovery for interrupted Master Passphrase rotation:
         // 1. Complete ONLY renames recorded in `pending_vault_renames` (committed atomically with
         //    the new Master credentials in SQLite).
+        //    NEVER remove a journal entry if the target drive is disconnected (neither src nor dst exists).
+        let mut protected_reenc_paths: HashSet<PathBuf> = HashSet::new();
         if let Ok(pending_renames) = db.list_pending_vault_renames() {
             for (src, dst) in pending_renames {
+                protected_reenc_paths.insert(src.clone());
                 if src.exists() {
                     if let Err(e) = std::fs::rename(&src, &dst) {
                         warn!(
@@ -105,17 +109,26 @@ impl DownloadEngine {
                         let _ = dir.sync_all();
                     }
                     info!("Recovered committed vault rotation -> {}", dst.display());
+                    let _ = db.remove_pending_vault_rename(&src);
+                } else if dst.exists() {
+                    // Rename already succeeded before crash and destination drive is mounted
+                    let _ = db.remove_pending_vault_rename(&src);
+                } else {
+                    warn!(
+                        "Pending vault rotation deferred (drive disconnected?): {} -> {}",
+                        src.display(),
+                        dst.display()
+                    );
                 }
-                let _ = db.remove_pending_vault_rename(&src);
             }
         }
         // 2. Delete any other orphaned `.cachyvault.reenc` files (left by a crash in Phase 1
-        //    BEFORE the SQLite transaction committed) so original vault files are never overwritten!
+        //    BEFORE the SQLite transaction committed), NEVER touching paths in the journal!
         if let Ok(vault_items) = db.list_vault_items() {
             for item in vault_items {
                 if item.content_encrypted {
                     let reenc_path = item.vault_path.with_extension("cachyvault.reenc");
-                    if reenc_path.exists() {
+                    if reenc_path.exists() && !protected_reenc_paths.contains(&reenc_path) {
                         warn!(
                             "Removing uncommitted orphaned vault temp file {}",
                             reenc_path.display()
@@ -164,6 +177,7 @@ impl DownloadEngine {
             settings: RwLock::new(settings),
             post_queue_action: RwLock::new(PostQueueAction::None),
             master_key: RwLock::new(None),
+            vault_op_lock: Mutex::new(()),
             file_passwords: Mutex::new(HashMap::new()),
             entries: Mutex::new(map),
             events_tx,
@@ -234,6 +248,7 @@ impl DownloadEngine {
         passphrase: String,
         unlock_existing_vault: bool,
     ) -> Result<()> {
+        let _vault_guard = self.vault_op_lock.lock().await;
         let mut settings = self.settings.read().await.clone();
         let has_master =
             settings.privacy.master_salt.is_some() && settings.privacy.master_verifier.is_some();
@@ -263,7 +278,7 @@ impl DownloadEngine {
         self.emit_event(DaemonEvent::SettingsUpdated { settings });
 
         if mode == PrivacyMode::Off && unlock_existing_vault {
-            let _ = self.unlock_all_vault().await;
+            let _ = self.unlock_all_vault_locked().await;
         }
 
         self.emit_vault_updated().await;
@@ -275,7 +290,8 @@ impl DownloadEngine {
         current_passphrase: String,
         new_passphrase: String,
     ) -> Result<usize> {
-        if new_passphrase.trim().is_empty() {
+        let _vault_guard = self.vault_op_lock.lock().await;
+        if new_passphrase.is_empty() {
             return Err(anyhow!("La nuova Master Passphrase non può essere vuota"));
         }
 
@@ -305,6 +321,7 @@ impl DownloadEngine {
 
         // Phase 1: Re-encrypt all Master-protected vault files to temporary files in RAM streaming
         // (zero plaintext on disk) without modifying original files or SQLite yet.
+        // If ANY encrypted vault file is missing (e.g. disconnected drive), abort immediately!
         let items = self.db.list_vault_items()?;
         let mut staged_renames: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut updated_records: Vec<VaultRecord> = Vec::new();
@@ -312,6 +329,15 @@ impl DownloadEngine {
         for mut item in items {
             if item.uses_file_password {
                 continue;
+            }
+            if item.content_encrypted && !item.vault_path.exists() {
+                for (tmp, _) in &staged_renames {
+                    let _ = tokio::fs::remove_file(tmp).await;
+                }
+                return Err(anyhow!(
+                    "File Vault non raggiungibile: {} (collega il disco prima di cambiare Master)",
+                    item.vault_path.display()
+                ));
             }
             let meta = vault::decrypt_metadata(&old_key, &item.nonce_hex, &item.meta_cipher_hex)
                 .with_context(|| {
@@ -321,7 +347,7 @@ impl DownloadEngine {
                     )
                 })?;
 
-            if item.content_encrypted && item.vault_path.exists() {
+            if item.content_encrypted {
                 let tmp_enc = item.vault_path.with_extension("cachyvault.reenc");
                 let src = item.vault_path.clone();
                 let te = tmp_enc.clone();
@@ -363,6 +389,12 @@ impl DownloadEngine {
             return Err(e);
         }
 
+        // Update in-memory Master key and settings IMMEDIATELY after SQLite commit so
+        // subsequent settings saves can never overwrite the DB with the old salt!
+        *self.master_key.write().await = Some(new_key);
+        *self.settings.write().await = settings.clone();
+        self.emit_event(DaemonEvent::SettingsUpdated { settings });
+
         // Phase 3: Atomically replace each .cachyvault file, sync parent dir, and clear journal entry
         for (tmp, target) in staged_renames {
             tokio::fs::rename(&tmp, &target).await?;
@@ -374,9 +406,6 @@ impl DownloadEngine {
             let _ = self.db.remove_pending_vault_rename(&tmp);
         }
 
-        *self.master_key.write().await = Some(new_key);
-        *self.settings.write().await = settings.clone();
-        self.emit_event(DaemonEvent::SettingsUpdated { settings });
         self.emit_vault_updated().await;
         Ok(migrated)
     }
@@ -386,6 +415,7 @@ impl DownloadEngine {
         current_passphrase: String,
         unlock_existing_vault: bool,
     ) -> Result<usize> {
+        let _vault_guard = self.vault_op_lock.lock().await;
         let mut settings = self.settings.read().await.clone();
         let (salt, verifier) = match (
             &settings.privacy.master_salt,
@@ -419,10 +449,23 @@ impl DownloadEngine {
                     "Ci sono {master_items_count} elementi nel Vault protetti con la Master: sbloccali prima di eliminarla"
                 ));
             }
-            self.unlock_all_vault().await?
+            self.unlock_all_vault_locked().await?
         } else {
             0
         };
+
+        // Safety gate: NEVER delete Master salt/verifier if ANY Master-protected item still remains in DB!
+        let remaining_master = self
+            .db
+            .list_vault_items()?
+            .iter()
+            .filter(|i| !i.uses_file_password)
+            .count();
+        if remaining_master > 0 {
+            return Err(anyhow!(
+                "Impossibile eliminare la Master Passphrase: {remaining_master} elementi Vault non sono stati sbloccati (controlla che tutti i dischi siano collegati)"
+            ));
+        }
 
         // Zero key in RAM and wipe master credentials from settings
         {
@@ -515,6 +558,15 @@ impl DownloadEngine {
     }
 
     pub async fn unlock_vault_item(&self, id: Uuid, passphrase: Option<String>) -> Result<PathBuf> {
+        let _vault_guard = self.vault_op_lock.lock().await;
+        self.unlock_vault_item_locked(id, passphrase).await
+    }
+
+    async fn unlock_vault_item_locked(
+        &self,
+        id: Uuid,
+        passphrase: Option<String>,
+    ) -> Result<PathBuf> {
         let item = self
             .db
             .get_vault_item(id)?
@@ -568,11 +620,16 @@ impl DownloadEngine {
             (k, m)
         };
 
-        let conflict_policy = self.settings.read().await.conflict_policy;
+        // Never apply ConflictPolicy::Skip when unlocking from Vault (it would either overwrite
+        // an existing file or delete the vault item silently); always fall back to Rename!
+        let raw_policy = self.settings.read().await.conflict_policy;
+        let unlock_policy = match raw_policy {
+            ConflictPolicy::Skip => ConflictPolicy::Rename,
+            other => other,
+        };
         let final_path = if item.content_encrypted {
             tokio::fs::create_dir_all(&item.dest_dir).await?;
-            let target =
-                resolve_dest_path(&item.dest_dir, &meta.original_filename, conflict_policy);
+            let target = resolve_dest_path(&item.dest_dir, &meta.original_filename, unlock_policy);
             let src = item.vault_path.clone();
             let dst = target.clone();
             tokio::task::spawn_blocking(move || vault::decrypt_file_streaming(&src, &dst, &key))
@@ -585,7 +642,7 @@ impl DownloadEngine {
                 &item.vault_path,
                 &item.dest_dir,
                 &meta.original_filename,
-                conflict_policy,
+                unlock_policy,
             )
             .await?
         };
@@ -598,10 +655,17 @@ impl DownloadEngine {
     }
 
     pub async fn unlock_all_vault(&self) -> Result<usize> {
+        let _vault_guard = self.vault_op_lock.lock().await;
+        self.unlock_all_vault_locked().await
+    }
+
+    async fn unlock_all_vault_locked(&self) -> Result<usize> {
         let items = self.db.list_vault_items()?;
         let mut count = 0usize;
         for item in items {
-            if !item.uses_file_password && self.unlock_vault_item(item.id, None).await.is_ok() {
+            if !item.uses_file_password
+                && self.unlock_vault_item_locked(item.id, None).await.is_ok()
+            {
                 count += 1;
             }
         }
@@ -609,6 +673,7 @@ impl DownloadEngine {
     }
 
     pub async fn delete_vault_item(&self, id: Uuid) -> Result<()> {
+        let _vault_guard = self.vault_op_lock.lock().await;
         if let Some(item) = self.db.get_vault_item(id)? {
             let _ = tokio::fs::remove_file(&item.vault_path).await;
         }
@@ -625,6 +690,7 @@ impl DownloadEngine {
         download_id: Uuid,
         conflict_policy: ConflictPolicy,
     ) -> Result<(PathBuf, bool)> {
+        let _vault_guard = self.vault_op_lock.lock().await;
         let privacy_mode = self.settings.read().await.privacy.mode;
         let file_pw = self
             .file_passwords
