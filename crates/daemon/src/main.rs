@@ -525,6 +525,12 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                 message: e.to_string(),
             },
         },
+        IpcRequest::ReleaseVault { mount } => match state.engine.release_vault(&mount).await {
+            Ok(()) => IpcResponse::Ok { message: None },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
         IpcRequest::RetryErrors => match state.engine.retry_errors().await {
             Ok(()) => IpcResponse::Ok { message: None },
             Err(e) => IpcResponse::Error {

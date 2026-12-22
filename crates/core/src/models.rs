@@ -290,6 +290,8 @@ pub enum DownloadStatus {
     Completed,
     Error,
     LinkExpired,
+    /// The encrypted folder it belongs to is locked: resumes by itself when it is opened again.
+    WaitingVault,
 }
 
 impl DownloadStatus {
@@ -303,6 +305,7 @@ impl DownloadStatus {
             Self::Completed => "completed",
             Self::Error => "error",
             Self::LinkExpired => "link_expired",
+            Self::WaitingVault => "waiting_vault",
         }
     }
 
@@ -316,6 +319,7 @@ impl DownloadStatus {
             "finalizing" => Self::Finalizing,
             "completed" => Self::Completed,
             "link_expired" => Self::LinkExpired,
+            "waiting_vault" => Self::WaitingVault,
             _ => Self::Error,
         }
     }
@@ -389,6 +393,12 @@ pub struct DownloadRecord {
     /// the password itself lives in RAM and must be re-entered after a daemon restart.
     #[serde(default)]
     pub requires_file_password: bool,
+    /// Mount that must be present when the file is moved to `dest_dir`.
+    #[serde(default)]
+    pub dest_mount: Option<PathBuf>,
+    /// Encrypted mount that holds `part_path`, if any.
+    #[serde(default)]
+    pub vault_mount: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,6 +421,9 @@ pub struct DownloadSnapshot {
     /// The dedicated Vault password was lost (daemon restart) and must be re-entered.
     #[serde(default)]
     pub file_password_missing: bool,
+    /// Encrypted mount this download is written to, if any.
+    #[serde(default)]
+    pub vault_mount: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -576,6 +589,10 @@ pub enum IpcRequest {
     },
     PauseAll,
     ResumeAll,
+    /// Stop using an encrypted mount so that it can be locked normally.
+    ReleaseVault {
+        mount: PathBuf,
+    },
     RetryErrors,
     SetFilePassword {
         id: Uuid,
@@ -692,6 +709,7 @@ impl std::fmt::Debug for IpcRequest {
             Self::Resume { id } => write!(f, "Resume({id})"),
             Self::Cancel { id } => write!(f, "Cancel({id})"),
             Self::PauseAll => write!(f, "PauseAll"),
+            Self::ReleaseVault { mount } => write!(f, "ReleaseVault({})", mount.display()),
             Self::ResumeAll => write!(f, "ResumeAll"),
             Self::RetryErrors => write!(f, "RetryErrors"),
             Self::SetFilePassword { id, .. } => write!(f, "SetFilePassword({id}, [REDACTED])"),

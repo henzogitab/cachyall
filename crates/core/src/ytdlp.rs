@@ -359,15 +359,18 @@ pub async fn download_media_to_partial_dir(
 
     let clean_stem = strip_known_ext(&sanitize_filename(desired_base_name));
     let output_template = if options.prefix_upload_date {
-        work_dir.join(format!(
-            "%(upload_date>%Y-%m-%d,release_date>%Y-%m-%d|0000-00-00)s - {clean_stem}.%(ext)s"
-        ))
+        format!(
+            "./%(upload_date>%Y-%m-%d,release_date>%Y-%m-%d|0000-00-00)s - {clean_stem}.%(ext)s"
+        )
     } else {
-        work_dir.join(format!("{clean_stem}.%(ext)s"))
+        format!("./{clean_stem}.%(ext)s")
     };
 
     let mut cmd = Command::new("yt-dlp");
-    cmd.arg("--no-playlist")
+    // Relative output from inside `work_dir`: if an encrypted mount is locked meanwhile, yt-dlp and
+    // the ffmpeg it starts can never write to the plain folder that appears in its place.
+    cmd.current_dir(work_dir)
+        .arg("--no-playlist")
         .arg("--continue")
         .arg("--newline")
         .arg("--no-warnings")

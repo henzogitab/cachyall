@@ -23,7 +23,9 @@ jobs:
             libwayland-dev \
             libxkbcommon-dev \
             libdbus-1-dev \
-            libsqlite3-dev
+            libsqlite3-dev \
+            fuse3 \
+            gocryptfs
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

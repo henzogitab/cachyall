@@ -726,6 +726,7 @@ pub enum Message {
     // Per-download actions
     PauseDownload(Uuid),
     ResumeDownload(Uuid),
+    ReleaseVault(PathBuf),
     CancelDownload(Uuid),
     CopyDownloadUrl(String),
     ChangePriority(Uuid, i32),
@@ -2003,6 +2004,7 @@ impl CachyAllApp {
 
             // Per-download actions
             Message::PauseDownload(id) => self.send_ipc(IpcRequest::Pause { id }),
+            Message::ReleaseVault(mount) => self.send_ipc(IpcRequest::ReleaseVault { mount }),
             Message::ResumeDownload(id) => self.send_ipc(IpcRequest::Resume { id }),
             Message::CancelDownload(id) => self.send_ipc(IpcRequest::Cancel { id }),
             Message::CopyDownloadUrl(url) => {
@@ -4446,6 +4448,7 @@ impl CachyAllApp {
             DownloadStatus::Completed => "Completato",
             DownloadStatus::Error => "Errore",
             DownloadStatus::LinkExpired => "Link scaduto",
+            DownloadStatus::WaitingVault => "In attesa del vault",
         };
 
         let size_str = match dl.total_size {
@@ -4502,8 +4505,21 @@ impl CachyAllApp {
                         .on_press(Message::PauseDownload(dl.id))
                         .padding([5, 10]),
                 );
+                if let Some(mount) = &dl.vault_mount {
+                    actions = actions.push(
+                        button(
+                            text(
+                                self.lang()
+                                    .t("Pausa e libera il vault", "Pause and free the vault"),
+                            )
+                            .size(12),
+                        )
+                        .on_press(Message::ReleaseVault(mount.clone()))
+                        .padding([5, 10]),
+                    );
+                }
             }
-            DownloadStatus::Paused | DownloadStatus::Error => {
+            DownloadStatus::Paused | DownloadStatus::Error | DownloadStatus::WaitingVault => {
                 actions = actions.push(
                     button(text("Riprendi").size(12))
                         .on_press(Message::ResumeDownload(dl.id))

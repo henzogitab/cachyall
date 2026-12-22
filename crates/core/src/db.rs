@@ -121,6 +121,29 @@ impl Database {
             }
             conn.pragma_update(None, "user_version", 2i64)?;
         }
+        if current_version < 3 {
+            let existing_cols = table_columns(&conn, "downloads")?;
+            for (name, decl) in [
+                ("dest_mount", "TEXT"),
+                ("vault_mount", "TEXT"),
+                ("vault_synced_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ] {
+                if !existing_cols.iter().any(|c| c == name) {
+                    conn.execute(
+                        &format!("ALTER TABLE downloads ADD COLUMN {name} {decl}"),
+                        [],
+                    )?;
+                }
+            }
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS known_vault_mounts (path TEXT PRIMARY KEY);
+                 CREATE TABLE IF NOT EXISTS vault_cleanup (
+                     part_path TEXT PRIMARY KEY,
+                     mount TEXT NOT NULL
+                 );",
+            )?;
+            conn.pragma_update(None, "user_version", 3i64)?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -201,8 +224,9 @@ impl Database {
                 id, url, filename, dest_dir, part_path, headers_json,
                 total_size, downloaded_bytes, etag, last_modified,
                 supports_ranges, status, error_message, created_at,
-                kind, media_options_json, priority, expected_checksum, requires_file_password
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                kind, media_options_json, priority, expected_checksum, requires_file_password,
+                dest_mount, vault_mount
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
             ON CONFLICT(id) DO UPDATE SET
                 url = excluded.url,
                 filename = excluded.filename,
@@ -220,7 +244,9 @@ impl Database {
                 media_options_json = excluded.media_options_json,
                 priority = excluded.priority,
                 expected_checksum = excluded.expected_checksum,
-                requires_file_password = excluded.requires_file_password",
+                requires_file_password = excluded.requires_file_password,
+                dest_mount = excluded.dest_mount,
+                vault_mount = excluded.vault_mount",
             params![
                 rec.id.to_string(),
                 rec.url,
@@ -241,6 +267,8 @@ impl Database {
                 rec.priority as i64,
                 rec.expected_checksum,
                 if rec.requires_file_password { 1i64 } else { 0i64 },
+                rec.dest_mount.as_ref().map(|p| p.to_string_lossy()),
+                rec.vault_mount.as_ref().map(|p| p.to_string_lossy()),
             ],
         )?;
         Ok(())
@@ -284,7 +312,7 @@ impl Database {
                     total_size, downloaded_bytes, etag, last_modified,
                     supports_ranges, status, error_message, created_at,
                     kind, media_options_json, priority, expected_checksum,
-                    requires_file_password
+                    requires_file_password, dest_mount, vault_mount
              FROM downloads
              ORDER BY priority DESC, created_at ASC",
         )?;
@@ -323,6 +351,8 @@ impl Database {
                 priority: priority as i32,
                 expected_checksum,
                 requires_file_password: row.get::<_, i64>(18)? != 0,
+                dest_mount: row.get::<_, Option<String>>(19)?.map(PathBuf::from),
+                vault_mount: row.get::<_, Option<String>>(20)?.map(PathBuf::from),
             })
         })?;
 
@@ -331,6 +361,78 @@ impl Database {
             list.push(r?);
         }
         Ok(list)
+    }
+
+    /// Bytes of a download inside an encrypted mount that are known to be safely stored.
+    pub fn vault_synced_bytes(&self, id: Uuid) -> Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        let n: Option<i64> = conn
+            .query_row(
+                "SELECT vault_synced_bytes FROM downloads WHERE id = ?1",
+                params![id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(n.unwrap_or(0).max(0) as u64)
+    }
+
+    pub fn set_vault_synced_bytes(&self, id: Uuid, bytes: u64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE downloads SET vault_synced_bytes = ?1 WHERE id = ?2",
+            params![bytes as i64, id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_known_vault_mounts(&self) -> Result<Vec<PathBuf>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT path FROM known_vault_mounts")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_known_vault_mount(&self, mount: &Path) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO known_vault_mounts (path) VALUES (?1)",
+            params![mount.to_string_lossy().as_ref()],
+        )?;
+        Ok(())
+    }
+
+    /// Unfinished files to delete once their (currently locked) mount is opened again.
+    pub fn list_vault_cleanup(&self) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT part_path, mount FROM vault_cleanup")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                PathBuf::from(row.get::<_, String>(0)?),
+                PathBuf::from(row.get::<_, String>(1)?),
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_vault_cleanup(&self, part_path: &Path, mount: &Path) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO vault_cleanup (part_path, mount) VALUES (?1, ?2)",
+            params![
+                part_path.to_string_lossy().as_ref(),
+                mount.to_string_lossy().as_ref()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_vault_cleanup(&self, part_path: &Path) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM vault_cleanup WHERE part_path = ?1",
+            params![part_path.to_string_lossy().as_ref()],
+        )?;
+        Ok(())
     }
 
     pub fn save_chunks(&self, download_id: Uuid, chunks: &[ChunkState]) -> Result<()> {

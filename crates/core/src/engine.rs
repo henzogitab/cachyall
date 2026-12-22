@@ -7,6 +7,7 @@ use crate::models::{
     PostQueueAction, PrivacyConfig, PrivacyMode, ProbeResult, ScheduleConfig, Settings,
     VaultRecord, VaultSnapshot,
 };
+use crate::mounts::{self, MountRoot, MountWatcher};
 use crate::throttle::BandwidthLimiter;
 use crate::vault;
 use crate::ytdlp;
@@ -44,6 +45,8 @@ struct LiveMetrics {
     cancel_flag: AtomicBool,
     delete_on_cancel: AtomicBool,
     cancel_tx: watch::Sender<bool>,
+    /// A worker is still running, possibly winding down after a pause: do not start another one.
+    running: AtomicBool,
 }
 
 struct DownloadEntry {
@@ -67,6 +70,13 @@ pub struct DownloadEngine {
     vault_last_used: AtomicI64,
     /// The screen was locked while downloads were running: lock the Vault when they finish.
     vault_lock_pending: AtomicBool,
+    /// Every encrypted mount point ever used: when nothing is mounted there it is a locked vault,
+    /// not an ordinary folder.
+    known_vault_mounts: std::sync::Mutex<HashSet<PathBuf>>,
+    /// Mounts released on request: not touched again until they have been locked and reopened.
+    released_mounts: std::sync::Mutex<HashSet<PathBuf>>,
+    mounts_recheck: AtomicBool,
+    stopped: AtomicBool,
     file_passwords: Mutex<HashMap<Uuid, String>>,
     entries: Mutex<HashMap<Uuid, DownloadEntry>>,
     events_tx: broadcast::Sender<DaemonEvent>,
@@ -83,6 +93,9 @@ fn boot_time_secs() -> i64 {
     unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
     ts.tv_sec
 }
+
+const VAULT_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
+const VAULT_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
 
 const FILE_PASSWORD_MISSING: &str =
     "Password dedicata richiesta: dopo un riavvio va inserita di nuovo per proteggere questo file";
@@ -167,7 +180,15 @@ impl DownloadEngine {
         }
 
         let settings = db.load_settings(paths)?;
-        std::fs::create_dir_all(&settings.partials_dir)?;
+        let known_vault_mounts: HashSet<PathBuf> =
+            db.list_known_vault_mounts()?.into_iter().collect();
+        // Never create folders where a locked vault would be mounted
+        if !known_vault_mounts
+            .iter()
+            .any(|m| mounts::resolve(&settings.partials_dir).starts_with(m))
+        {
+            std::fs::create_dir_all(&settings.partials_dir)?;
+        }
 
         let client = build_http_client(settings.proxy_url.as_deref())
             .or_else(|_| build_http_client(None))?;
@@ -187,6 +208,7 @@ impl DownloadEngine {
                 cancel_flag: AtomicBool::new(false),
                 delete_on_cancel: AtomicBool::new(false),
                 cancel_tx: tx,
+                running: AtomicBool::new(false),
             });
             map.insert(
                 rec.id,
@@ -208,6 +230,10 @@ impl DownloadEngine {
             settings_write_lock: Mutex::new(()),
             vault_last_used: AtomicI64::new(boot_time_secs()),
             vault_lock_pending: AtomicBool::new(false),
+            known_vault_mounts: std::sync::Mutex::new(known_vault_mounts),
+            released_mounts: std::sync::Mutex::new(HashSet::new()),
+            mounts_recheck: AtomicBool::new(true),
+            stopped: AtomicBool::new(false),
             file_passwords: Mutex::new(HashMap::new()),
             entries: Mutex::new(map),
             events_tx,
@@ -254,7 +280,20 @@ impl DownloadEngine {
     }
 
     pub async fn update_settings(&self, mut new_settings: Settings) -> Result<()> {
-        std::fs::create_dir_all(&new_settings.partials_dir)?;
+        for dir in [&new_settings.default_download_dir].into_iter().chain(
+            new_settings
+                .categories
+                .iter()
+                .filter_map(|c| c.dest_dir.as_ref()),
+        ) {
+            let _ = self.vault_containing(&mounts::resolve(dir));
+        }
+        if self
+            .vault_containing(&mounts::resolve(&new_settings.partials_dir))
+            .is_none()
+        {
+            std::fs::create_dir_all(&new_settings.partials_dir)?;
+        }
         let new_client = build_http_client(new_settings.proxy_url.as_deref())?;
         let _settings_guard = self.settings_write_lock.lock().await;
         // Privacy config can only be mutated via set_privacy_mode (requires Master Passphrase)
@@ -563,6 +602,128 @@ impl DownloadEngine {
         Ok(())
     }
 
+    /// The encrypted mount `path` (already resolved) belongs to, even if it is locked now.
+    fn vault_containing(&self, path: &Path) -> Option<PathBuf> {
+        let mut known = self.known_vault_mounts.lock().unwrap();
+        if let Some(m) = mounts::mount_containing(path)
+            && m.is_vault()
+        {
+            if known.insert(m.mount_point.clone()) {
+                let _ = self.db.add_known_vault_mount(&m.mount_point);
+            }
+            return Some(m.mount_point);
+        }
+        known.iter().find(|m| path.starts_with(m)).cloned()
+    }
+
+    async fn wait_for_vault(&self, id: Uuid, mount: &Path) {
+        let name = mount
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut entries = self.entries.lock().await;
+        if let Some(e) = entries.get_mut(&id)
+            && e.record.status != DownloadStatus::Paused
+        {
+            let msg = format!("In attesa: apri il vault «{name}» per continuare");
+            e.metrics.speed_bps.store(0, Ordering::Relaxed);
+            e.record.status = DownloadStatus::WaitingVault;
+            e.record.error_message = Some(msg.clone());
+            let _ = self.db.update_download_progress(
+                id,
+                e.metrics.downloaded.load(Ordering::Relaxed),
+                DownloadStatus::WaitingVault,
+                Some(&msg),
+            );
+        }
+        self.mounts_recheck.store(true, Ordering::Relaxed);
+    }
+
+    /// Stops a running download because its vault is closing.
+    async fn suspend_for_vault(&self, id: Uuid, mount: &Path) {
+        if let Some(e) = self.entries.lock().await.get(&id) {
+            e.metrics.cancel_flag.store(true, Ordering::SeqCst);
+            let _ = e.metrics.cancel_tx.send(true);
+        }
+        self.wait_for_vault(id, mount).await;
+    }
+
+    /// Stops using an encrypted mount, so that it can be locked without forcing it.
+    pub async fn release_vault(&self, mount: &Path) -> Result<()> {
+        self.released_mounts
+            .lock()
+            .unwrap()
+            .insert(mount.to_path_buf());
+        let ids: Vec<Uuid> = self
+            .entries
+            .lock()
+            .await
+            .values()
+            .filter(|e| {
+                e.record.vault_mount.as_deref() == Some(mount)
+                    && matches!(
+                        e.record.status,
+                        DownloadStatus::Queued
+                            | DownloadStatus::Probing
+                            | DownloadStatus::Downloading
+                    )
+            })
+            .map(|e| e.record.id)
+            .collect();
+        for id in ids {
+            self.suspend_for_vault(id, mount).await;
+        }
+        Ok(())
+    }
+
+    /// Reacts to vaults being locked or opened.
+    async fn handle_mount_changes(&self) {
+        let by_mount: HashMap<PathBuf, Vec<(Uuid, DownloadStatus)>> = {
+            let entries = self.entries.lock().await;
+            let mut map: HashMap<PathBuf, Vec<_>> = HashMap::new();
+            for e in entries.values() {
+                if let Some(m) = &e.record.vault_mount {
+                    map.entry(m.clone())
+                        .or_default()
+                        .push((e.record.id, e.record.status));
+                }
+            }
+            map
+        };
+        self.released_mounts
+            .lock()
+            .unwrap()
+            .retain(|m| mounts::is_open(m));
+
+        for (mount, downloads) in by_mount {
+            let open = mounts::is_open(&mount);
+            let released = self.released_mounts.lock().unwrap().contains(&mount);
+            for (id, status) in downloads {
+                match status {
+                    DownloadStatus::Queued
+                    | DownloadStatus::Probing
+                    | DownloadStatus::Downloading
+                        if !open =>
+                    {
+                        self.suspend_for_vault(id, &mount).await;
+                    }
+                    DownloadStatus::WaitingVault if open && !released => {
+                        info!("Vault {} is open again", mount.display());
+                        let _ = self.requeue(id).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for (part_path, mount) in self.db.list_vault_cleanup().unwrap_or_default() {
+            if let Ok(root) = MountRoot::open(&mount) {
+                remove_partial(&root.map(&part_path)).await;
+                let _ = self.db.remove_vault_cleanup(&part_path);
+            }
+        }
+    }
+
     fn touch_vault(&self) {
         self.vault_last_used
             .store(boot_time_secs(), Ordering::Relaxed);
@@ -740,6 +901,12 @@ impl DownloadEngine {
             ConflictPolicy::Skip => ConflictPolicy::Rename,
             other => other,
         };
+        if !item.vault_path.exists() {
+            return Err(anyhow!(
+                "File Vault non raggiungibile: {} (collega il disco o apri il vault)",
+                item.vault_path.display()
+            ));
+        }
         let final_path = if item.content_encrypted {
             tokio::fs::create_dir_all(&item.dest_dir).await?;
             let target = resolve_dest_path(&item.dest_dir, &meta.original_filename, unlock_policy);
@@ -825,12 +992,30 @@ impl DownloadEngine {
     async fn finalize_with_privacy(
         &self,
         src_path: &Path,
-        dest_dir: &Path,
+        record: &DownloadRecord,
         original_filename: &str,
-        download_id: Uuid,
         conflict_policy: ConflictPolicy,
+        vault_root: Option<&MountRoot>,
     ) -> Result<(PathBuf, bool)> {
+        let download_id = record.id;
         let _vault_guard = self.vault_op_lock.lock().await;
+        // Without its disk the destination is just a folder of the disk below
+        if vault_root.is_none()
+            && let Some(mount) = &record.dest_mount
+            && !mounts::is_open(mount)
+        {
+            return Err(anyhow!(
+                "il disco di destinazione {} non è collegato",
+                mount.display()
+            ));
+        }
+        // `dest_dir` goes through the vault handle; `real` gives back the path to show and store
+        let mapped_dest = vault_root.map_or_else(
+            || record.dest_dir.clone(),
+            |root| root.map(&record.dest_dir),
+        );
+        let dest_dir = mapped_dest.as_path();
+        let real = |p: &Path| vault_root.map_or_else(|| p.to_path_buf(), |root| root.unmap(p));
         let privacy_mode = self.settings.read().await.privacy.mode;
         // Kept in RAM until the download is really over, so that a retry can still use it.
         let file_pw = self.file_passwords.lock().await.get(&download_id).cloned();
@@ -845,7 +1030,7 @@ impl DownloadEngine {
             PrivacyMode::Off | PrivacyMode::Discreet => {
                 let p = finalize_part_file(src_path, dest_dir, original_filename, conflict_policy)
                     .await?;
-                Ok((p, false))
+                Ok((real(&p), false))
             }
             PrivacyMode::VaultNames => {
                 let key = self.master_key.read().await.ok_or_else(|| {
@@ -869,8 +1054,8 @@ impl DownloadEngine {
                 )?;
                 let rec = VaultRecord {
                     id: vault_id,
-                    vault_path: vault_path.clone(),
-                    dest_dir: dest_dir.to_path_buf(),
+                    vault_path: real(&vault_path),
+                    dest_dir: record.dest_dir.clone(),
                     size_bytes,
                     content_encrypted: false,
                     uses_file_password: false,
@@ -882,7 +1067,7 @@ impl DownloadEngine {
                 self.db.insert_vault_item(&rec)?;
                 self.touch_vault();
                 self.emit_vault_updated().await;
-                Ok((vault_path, true))
+                Ok((real(&vault_path), true))
             }
             PrivacyMode::VaultEncrypted => {
                 let (key, uses_file_password, salt, salt_hex) = if let Some(pw) = file_pw {
@@ -926,8 +1111,8 @@ impl DownloadEngine {
                 )?;
                 let rec = VaultRecord {
                     id: vault_id,
-                    vault_path: vault_path.clone(),
-                    dest_dir: dest_dir.to_path_buf(),
+                    vault_path: real(&vault_path),
+                    dest_dir: record.dest_dir.clone(),
                     size_bytes: plain_bytes,
                     content_encrypted: true,
                     uses_file_password,
@@ -944,7 +1129,7 @@ impl DownloadEngine {
                 let _ = tokio::fs::remove_file(src_path).await;
                 self.touch_vault();
                 self.emit_vault_updated().await;
-                Ok((vault_path, true))
+                Ok((real(&vault_path), true))
             }
         }
     }
@@ -999,6 +1184,7 @@ impl DownloadEngine {
                     file_password_missing: vault_encrypted
                         && e.record.requires_file_password
                         && !with_password.contains(&e.record.id),
+                    vault_mount: e.record.vault_mount.clone(),
                 }
             })
             .collect()
@@ -1150,15 +1336,33 @@ impl DownloadEngine {
     pub async fn add_download(self: &Arc<Self>, params: AddDownloadParams) -> Result<Uuid> {
         validate_http_url(&params.url)?;
         let settings = self.settings.read().await.clone();
-        std::fs::create_dir_all(&settings.partials_dir)?;
 
         let id = Uuid::new_v4();
-        let dest_dir = params
+        let mut dest_dir = params
             .dest_dir
             .unwrap_or_else(|| settings.default_download_dir.clone());
+        let resolved_dest = mounts::resolve(&dest_dir);
+        // A file meant for an encrypted folder must not touch the plain disk, not even half-way
+        let (partials_dir, vault_mount) = match self.vault_containing(&resolved_dest) {
+            Some(mount) => {
+                dest_dir = resolved_dest.clone();
+                (mount.join(mounts::PARTIALS_DIR_NAME), Some(mount))
+            }
+            None => {
+                let dir = mounts::resolve(&settings.partials_dir);
+                let mount = self.vault_containing(&dir);
+                if mount.is_none() {
+                    std::fs::create_dir_all(&dir)?;
+                }
+                (dir, mount)
+            }
+        };
+        let dest_mount = self
+            .vault_containing(&resolved_dest)
+            .or_else(|| mounts::mount_containing(&resolved_dest).map(|m| m.mount_point));
         let part_path = match params.kind {
-            DownloadKind::Http => settings.partials_dir.join(format!("{id}.part")),
-            DownloadKind::Media => settings.partials_dir.join(format!("{id}-media")),
+            DownloadKind::Http => partials_dir.join(format!("{id}.part")),
+            DownloadKind::Media => partials_dir.join(format!("{id}-media")),
         };
 
         let (url, filename, total_size, supports_ranges, etag, last_modified) =
@@ -1218,6 +1422,8 @@ impl DownloadEngine {
             priority: 0,
             expected_checksum: params.expected_checksum.filter(|s| !s.trim().is_empty()),
             requires_file_password: file_password.is_some(),
+            dest_mount,
+            vault_mount,
         };
 
         self.db.upsert_download(&record)?;
@@ -1231,6 +1437,7 @@ impl DownloadEngine {
             cancel_flag: AtomicBool::new(false),
             delete_on_cancel: AtomicBool::new(false),
             cancel_tx: tx,
+            running: AtomicBool::new(false),
         });
 
         if let Some(pw) = file_password {
@@ -1265,18 +1472,28 @@ impl DownloadEngine {
     }
 
     pub async fn resume(self: &Arc<Self>, id: Uuid) -> Result<()> {
+        self.requeue(id).await?;
+        self.schedule_next().await;
+        Ok(())
+    }
+
+    async fn requeue(&self, id: Uuid) -> Result<()> {
         {
             let mut entries = self.entries.lock().await;
             if let Some(entry) = entries.get_mut(&id)
                 && matches!(
                     entry.record.status,
-                    DownloadStatus::Paused | DownloadStatus::Error | DownloadStatus::LinkExpired
+                    DownloadStatus::Paused
+                        | DownloadStatus::Error
+                        | DownloadStatus::LinkExpired
+                        | DownloadStatus::WaitingVault
                 )
             {
+                if let Some(m) = &entry.record.vault_mount {
+                    self.released_mounts.lock().unwrap().remove(m);
+                }
                 entry.record.status = DownloadStatus::Queued;
                 entry.record.error_message = None;
-                entry.metrics.cancel_flag.store(false, Ordering::SeqCst);
-                let _ = entry.metrics.cancel_tx.send(false);
                 self.db.update_download_progress(
                     id,
                     entry.metrics.downloaded.load(Ordering::Relaxed),
@@ -1285,7 +1502,6 @@ impl DownloadEngine {
                 )?;
             }
         }
-        self.schedule_next().await;
         Ok(())
     }
 
@@ -1296,7 +1512,7 @@ impl DownloadEngine {
                 entry.metrics.delete_on_cancel.store(true, Ordering::SeqCst);
                 entry.metrics.cancel_flag.store(true, Ordering::SeqCst);
                 let _ = entry.metrics.cancel_tx.send(true);
-                Some(entry.record.part_path)
+                Some(entry.record)
             } else {
                 None
             }
@@ -1305,11 +1521,13 @@ impl DownloadEngine {
         // Zero-history policy: remove immediately from SQLite and delete .part file/dir
         self.file_passwords.lock().await.remove(&id);
         self.db.delete_download(id)?;
-        if let Some(part_path) = removed {
-            if part_path.is_dir() {
-                let _ = tokio::fs::remove_dir_all(&part_path).await;
-            } else {
-                let _ = tokio::fs::remove_file(&part_path).await;
+        if let Some(record) = removed {
+            match &record.vault_mount {
+                Some(mount) => match MountRoot::open(mount) {
+                    Ok(root) => remove_partial(&root.map(&record.part_path)).await,
+                    Err(_) => self.db.add_vault_cleanup(&record.part_path, mount)?,
+                },
+                None => remove_partial(&record.part_path).await,
             }
         }
         Ok(())
@@ -1345,7 +1563,9 @@ impl DownloadEngine {
                 .filter(|e| {
                     matches!(
                         e.record.status,
-                        DownloadStatus::Paused | DownloadStatus::Error
+                        DownloadStatus::Paused
+                            | DownloadStatus::Error
+                            | DownloadStatus::WaitingVault
                     )
                 })
                 .map(|e| e.record.id)
@@ -1390,8 +1610,6 @@ impl DownloadEngine {
             }
             entry.record.error_message = None;
             entry.record.status = DownloadStatus::Queued;
-            entry.metrics.cancel_flag.store(false, Ordering::SeqCst);
-            let _ = entry.metrics.cancel_tx.send(false);
             self.db.upsert_download(&entry.record)?;
         }
         self.schedule_next().await;
@@ -1399,6 +1617,7 @@ impl DownloadEngine {
     }
 
     pub async fn shutdown(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
         self.lock_privacy_session().await;
         self.file_passwords.lock().await.clear();
         let _ = self.pause_all().await;
@@ -1411,14 +1630,24 @@ impl DownloadEngine {
         let mut last_tick = Instant::now();
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         let mut sleep_inhibitor: Option<tokio::process::Child> = None;
+        let mut mount_watcher = MountWatcher::new();
 
         loop {
             tokio::select! {
                 _ = interval.tick() => {}
                 _ = self.schedule_notify.notified() => {
+                    if self.stopped.load(Ordering::SeqCst) {
+                        return;
+                    }
                     self.schedule_next().await;
                     continue;
                 }
+            }
+            if self.stopped.load(Ordering::SeqCst) {
+                if let Some(mut child) = sleep_inhibitor.take() {
+                    let _ = child.kill().await;
+                }
+                return;
             }
             let now = Instant::now();
             let dt = now.duration_since(last_tick).as_secs_f64().max(0.05);
@@ -1494,6 +1723,9 @@ impl DownloadEngine {
                 total_speed_bps: total_speed,
             });
 
+            if mount_watcher.changed() | self.mounts_recheck.swap(false, Ordering::Relaxed) {
+                self.handle_mount_changes().await;
+            }
             self.auto_lock_vault().await;
 
             // Enforce hourly scheduler (speed boost window or pause outside window)
@@ -1528,7 +1760,7 @@ impl DownloadEngine {
         if schedule.enabled && schedule.pause_outside_window && !is_within_schedule(&schedule) {
             return;
         }
-        let to_start: Vec<Uuid> = {
+        let to_start: Vec<(Uuid, Arc<LiveMetrics>)> = {
             let mut entries = self.entries.lock().await;
             let active_count = entries
                 .values()
@@ -1549,7 +1781,10 @@ impl DownloadEngine {
             let slots = max_concurrent - active_count;
             let mut queued: Vec<(Uuid, i32, i64)> = entries
                 .values()
-                .filter(|e| e.record.status == DownloadStatus::Queued)
+                .filter(|e| {
+                    e.record.status == DownloadStatus::Queued
+                        && !e.metrics.running.load(Ordering::SeqCst)
+                })
                 .map(|e| (e.record.id, e.record.priority, e.record.created_at))
                 .collect();
             queued.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
@@ -1560,16 +1795,18 @@ impl DownloadEngine {
                     entry.record.status = DownloadStatus::Probing;
                     entry.metrics.cancel_flag.store(false, Ordering::SeqCst);
                     let _ = entry.metrics.cancel_tx.send(false);
-                    started.push(id);
+                    entry.metrics.running.store(true, Ordering::SeqCst);
+                    started.push((id, Arc::clone(&entry.metrics)));
                 }
             }
             started
         };
 
-        for id in to_start {
+        for (id, metrics) in to_start {
             let engine = Arc::clone(self);
             tokio::spawn(async move {
                 engine.clone().run_download(id).await;
+                metrics.running.store(false, Ordering::SeqCst);
                 engine.schedule_notify.notify_one();
             });
         }
@@ -1709,8 +1946,22 @@ impl DownloadEngine {
             return;
         }
 
+        // Held until the end: keeps the vault from being locked normally, and keeps every write
+        // inside it if it is forced.
+        let vault_root = match &record.vault_mount {
+            Some(mount) => match MountRoot::open(mount) {
+                Ok(root) => Some(root),
+                Err(_) => {
+                    let mount = mount.clone();
+                    self.wait_for_vault(id, &mount).await;
+                    return;
+                }
+            },
+            None => None,
+        };
+
         if record.kind == DownloadKind::Media {
-            self.run_media_download(record, metrics).await;
+            self.run_media_download(record, metrics, vault_root).await;
             return;
         }
 
@@ -1729,7 +1980,9 @@ impl DownloadEngine {
                     let _ = self.db.upsert_download(&record);
                     let mut entries = self.entries.lock().await;
                     if let Some(e) = entries.get_mut(&id) {
+                        let status = e.record.status;
                         e.record = record.clone();
+                        e.record.status = status;
                     }
                 }
                 Err(err) => {
@@ -1740,6 +1993,7 @@ impl DownloadEngine {
         }
 
         if metrics.cancel_flag.load(Ordering::SeqCst) {
+            self.persist_stopped(id).await;
             return;
         }
 
@@ -1757,30 +2011,33 @@ impl DownloadEngine {
             None,
         );
 
+        // `work` reaches the partial file through the vault handle; `record` keeps the real paths
+        let mut work = record.clone();
+        if let Some(root) = &vault_root {
+            work.part_path = root.map(&record.part_path);
+        }
+
         let conns = self.settings.read().await.connections_per_download.max(1);
-        let result = if record.supports_ranges
+        let result = if record.vault_mount.is_none()
+            && record.supports_ranges
             && record.total_size.is_some_and(|s| s >= MIN_MULTI_CONN_SIZE)
             && conns > 1
         {
-            self.download_multi_chunk(&record, &metrics, conns).await
+            self.download_multi_chunk(&work, &metrics, conns).await
         } else {
-            self.download_single_stream(&record, &metrics).await
+            self.download_single_stream(&work, &metrics).await
         };
 
         metrics.active_chunks.store(0, Ordering::Relaxed);
         metrics.speed_bps.store(0, Ordering::Relaxed);
 
         if metrics.delete_on_cancel.load(Ordering::SeqCst) {
-            let _ = tokio::fs::remove_file(&record.part_path).await;
+            remove_partial(&work.part_path).await;
             return;
         }
 
         if metrics.cancel_flag.load(Ordering::SeqCst) {
-            // Paused by user
-            let downloaded = metrics.downloaded.load(Ordering::Relaxed);
-            let _ = self
-                .db
-                .update_download_progress(id, downloaded, DownloadStatus::Paused, None);
+            self.persist_stopped(id).await;
             return;
         }
 
@@ -1795,7 +2052,7 @@ impl DownloadEngine {
                 }
 
                 let checksum_verified = if let Some(expected) = &record.expected_checksum {
-                    match verify_file_checksum(&record.part_path, expected).await {
+                    match verify_file_checksum(&work.part_path, expected).await {
                         Ok(()) => Some(true),
                         Err(e) => {
                             error!("Checksum mismatch for {}: {}", record.filename, e);
@@ -1814,15 +2071,16 @@ impl DownloadEngine {
                 };
                 match self
                     .finalize_with_privacy(
-                        &record.part_path,
-                        &record.dest_dir,
+                        &work.part_path,
+                        &record,
                         &record.filename,
-                        id,
                         conflict_policy,
+                        vault_root.as_ref(),
                     )
                     .await
                 {
                     Ok((final_path, _in_vault)) => {
+                        remove_partial(&work.part_path).await;
                         let total = metrics.downloaded.load(Ordering::Relaxed);
                         // Zero-history policy: delete from SQLite and active map immediately!
                         let _ = self.db.delete_download(id);
@@ -1869,8 +2127,13 @@ impl DownloadEngine {
         self: Arc<Self>,
         record: DownloadRecord,
         metrics: Arc<LiveMetrics>,
+        vault_root: Option<MountRoot>,
     ) {
         let id = record.id;
+        let work_dir = match &vault_root {
+            Some(root) => root.map(&record.part_path),
+            None => record.part_path.clone(),
+        };
         {
             let mut entries = self.entries.lock().await;
             if let Some(e) = entries.get_mut(&id) {
@@ -1895,12 +2158,16 @@ impl DownloadEngine {
         };
         let options = record.media_options.clone().unwrap_or_default();
         let mut cancel_rx = metrics.cancel_tx.subscribe();
+        if metrics.cancel_flag.load(Ordering::SeqCst) {
+            self.persist_stopped(id).await;
+            return;
+        }
         metrics.active_chunks.store(1, Ordering::Relaxed);
 
         let res = ytdlp::download_media_to_partial_dir(
             &record.url,
             &record.filename,
-            &record.part_path,
+            &work_dir,
             &record.headers,
             &options,
             speed_limit,
@@ -1920,15 +2187,12 @@ impl DownloadEngine {
         metrics.speed_bps.store(0, Ordering::Relaxed);
 
         if metrics.delete_on_cancel.load(Ordering::SeqCst) {
-            let _ = tokio::fs::remove_dir_all(&record.part_path).await;
+            remove_partial(&work_dir).await;
             return;
         }
 
         if metrics.cancel_flag.load(Ordering::SeqCst) {
-            let dl = metrics.downloaded.load(Ordering::Relaxed);
-            let _ = self
-                .db
-                .update_download_progress(id, dl, DownloadStatus::Paused, None);
+            self.persist_stopped(id).await;
             return;
         }
 
@@ -1950,10 +2214,10 @@ impl DownloadEngine {
                 match self
                     .finalize_with_privacy(
                         &output.main_file,
-                        &record.dest_dir,
+                        &record,
                         &final_name,
-                        id,
                         conflict_policy,
+                        vault_root.as_ref(),
                     )
                     .await
                 {
@@ -1966,10 +2230,10 @@ impl DownloadEngine {
                             if let Err(e) = self
                                 .finalize_with_privacy(
                                     sidecar,
-                                    &record.dest_dir,
+                                    &record,
                                     sname,
-                                    id,
                                     conflict_policy,
+                                    vault_root.as_ref(),
                                 )
                                 .await
                             {
@@ -1983,7 +2247,7 @@ impl DownloadEngine {
                                 return;
                             }
                         }
-                        let _ = tokio::fs::remove_dir_all(&record.part_path).await;
+                        remove_partial(&work_dir).await;
                         let total = metrics.downloaded.load(Ordering::Relaxed);
                         let _ = self.db.delete_download(id);
                         self.entries.lock().await.remove(&id);
@@ -2015,12 +2279,7 @@ impl DownloadEngine {
                     }
                 }
             }
-            Ok(None) => {
-                let dl = metrics.downloaded.load(Ordering::Relaxed);
-                let _ = self
-                    .db
-                    .update_download_progress(id, dl, DownloadStatus::Paused, None);
-            }
+            Ok(None) => self.persist_stopped(id).await,
             Err(e) => {
                 self.mark_error(id, DownloadStatus::Error, e.to_string())
                     .await;
@@ -2070,7 +2329,38 @@ impl DownloadEngine {
         });
     }
 
+    /// Saves the state of a download whose worker was told to stop (by the user or by its vault).
+    async fn persist_stopped(&self, id: Uuid) {
+        let entries = self.entries.lock().await;
+        if let Some(e) = entries.get(&id) {
+            let status = match e.record.status {
+                DownloadStatus::WaitingVault => DownloadStatus::WaitingVault,
+                DownloadStatus::Queued => DownloadStatus::Queued,
+                _ => DownloadStatus::Paused,
+            };
+            let _ = self.db.update_download_progress(
+                id,
+                e.metrics.downloaded.load(Ordering::Relaxed),
+                status,
+                e.record.error_message.as_deref(),
+            );
+        }
+    }
+
     async fn mark_error(&self, id: Uuid, status: DownloadStatus, msg: String) {
+        // Any failure while the vault is gone (its program crashed, say) just means "wait for it"
+        let vault_mount = self
+            .entries
+            .lock()
+            .await
+            .get(&id)
+            .and_then(|e| e.record.vault_mount.clone());
+        if let Some(mount) = vault_mount
+            && !mounts::is_open(&mount)
+        {
+            self.wait_for_vault(id, &mount).await;
+            return;
+        }
         let mut entries = self.entries.lock().await;
         if let Some(e) = entries.get_mut(&id) {
             e.record.status = status;
@@ -2264,6 +2554,9 @@ impl DownloadEngine {
                         record.filename, attempt, MAX_RETRY_ATTEMPTS, delay, msg
                     );
                     tokio::time::sleep(Duration::from_secs(delay)).await;
+                    if metrics.cancel_flag.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
                 }
                 Err(DownloadFailure::Transient(msg)) => return Err(DownloadFailure::Other(msg)),
                 Err(e) => return Err(e),
@@ -2281,9 +2574,15 @@ impl DownloadEngine {
                 .map_err(|e| DownloadFailure::Other(format!("Cannot create partials dir: {e}")))?;
         }
 
-        let existing_len = std::fs::metadata(&record.part_path)
+        let mut existing_len = std::fs::metadata(&record.part_path)
             .map(|m| m.len())
             .unwrap_or(0);
+        // Inside a vault only the bytes confirmed by a sync are trusted: a forced lock can lose or
+        // damage what came after them.
+        let in_vault = record.vault_mount.is_some();
+        if in_vault {
+            existing_len = existing_len.min(self.db.vault_synced_bytes(record.id).unwrap_or(0));
+        }
 
         // Already complete (retry after a failed finalization): asking for more bytes would give 416
         if record.supports_ranges && existing_len > 0 && record.total_size == Some(existing_len) {
@@ -2336,6 +2635,11 @@ impl DownloadEngine {
         if status != StatusCode::PARTIAL_CONTENT {
             offset = 0;
         }
+        if in_vault && offset == 0 {
+            self.db
+                .set_vault_synced_bytes(record.id, 0)
+                .map_err(|e| DownloadFailure::Other(e.to_string()))?;
+        }
 
         let file = OpenOptions::new()
             .create(true)
@@ -2343,24 +2647,32 @@ impl DownloadEngine {
             .truncate(offset == 0)
             .open(&record.part_path)
             .map_err(|e| DownloadFailure::Other(format!("Cannot open part file: {e}")))?;
+        if in_vault {
+            file.set_len(offset)
+                .map_err(|e| DownloadFailure::Other(format!("Cannot trim part file: {e}")))?;
+        }
+        let checkpoint = |offset: u64| {
+            if in_vault && file.sync_all().is_ok() {
+                let _ = self.db.set_vault_synced_bytes(record.id, offset);
+            }
+        };
+        let mut last_checkpoint = (Instant::now(), offset);
 
         metrics.downloaded.store(offset, Ordering::Relaxed);
         metrics.active_chunks.store(1, Ordering::Relaxed);
 
         let mut stream = resp.bytes_stream();
         let mut cancel_rx = metrics.cancel_tx.subscribe();
+        if metrics.cancel_flag.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let mut last_db_flush = Instant::now();
 
         loop {
             let next_chunk = tokio::select! {
                 _ = cancel_rx.changed() => {
                     if metrics.cancel_flag.load(Ordering::SeqCst) {
-                        let _ = self.db.update_download_progress(
-                            record.id,
-                            offset,
-                            DownloadStatus::Paused,
-                            None,
-                        );
+                        checkpoint(offset);
                         return Ok(());
                     }
                     continue;
@@ -2376,6 +2688,14 @@ impl DownloadEngine {
                     offset += bytes.len() as u64;
                     metrics.downloaded.store(offset, Ordering::Relaxed);
 
+                    if in_vault
+                        && (last_checkpoint.0.elapsed() >= VAULT_CHECKPOINT_INTERVAL
+                            || offset - last_checkpoint.1 >= VAULT_CHECKPOINT_BYTES)
+                    {
+                        checkpoint(offset);
+                        last_checkpoint = (Instant::now(), offset);
+                    }
+
                     if last_db_flush.elapsed() >= Duration::from_millis(500) {
                         let _ = self.db.update_download_progress(
                             record.id,
@@ -2387,6 +2707,7 @@ impl DownloadEngine {
                     }
                 }
                 Some(Err(e)) => {
+                    checkpoint(offset);
                     let _ = self.db.update_download_progress(
                         record.id,
                         offset,
@@ -2398,6 +2719,8 @@ impl DownloadEngine {
                 None => break,
             }
         }
+
+        checkpoint(offset);
 
         if !metrics.cancel_flag.load(Ordering::SeqCst)
             && let Some(expected_total) = record.total_size
@@ -2539,6 +2862,9 @@ async fn download_chunk_with_retry(
                     chunk.chunk_index, attempt, MAX_RETRY_ATTEMPTS, delay, msg
                 );
                 tokio::time::sleep(Duration::from_secs(delay)).await;
+                if metrics.cancel_flag.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
             }
             Err(DownloadFailure::Transient(msg)) => return Err(DownloadFailure::Other(msg)),
             Err(e) => return Err(e),
@@ -2645,6 +2971,9 @@ async fn download_single_chunk(
 
     let mut stream = resp.bytes_stream();
     let mut cancel_rx = metrics.cancel_tx.subscribe();
+    if metrics.cancel_flag.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let mut last_flush = Instant::now();
 
     loop {
@@ -2805,6 +3134,21 @@ fn is_within_schedule(cfg: &ScheduleConfig) -> bool {
 
 /// Moves a completed `.part` file from the partials directory to the final destination directory.
 /// Applies `ConflictPolicy` (`Rename`, `Overwrite`, `Skip`) and handles cross-device `EXDEV`.
+/// Deletes an unfinished file (or yt-dlp folder), and the hidden vault folder once it is empty.
+async fn remove_partial(part_path: &Path) {
+    if part_path.is_dir() {
+        let _ = tokio::fs::remove_dir_all(part_path).await;
+    } else {
+        let _ = tokio::fs::remove_file(part_path).await;
+    }
+    if let Some(dir) = part_path
+        .parent()
+        .filter(|d| d.ends_with(mounts::PARTIALS_DIR_NAME))
+    {
+        let _ = tokio::fs::remove_dir(dir).await;
+    }
+}
+
 async fn finalize_part_file(
     part_path: &Path,
     dest_dir: &Path,
