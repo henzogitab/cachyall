@@ -36,14 +36,14 @@ async fn spawn_range_server(payload: Arc<Vec<u8>>, chunk_delay_ms: u64) -> Strin
                         .or_else(|| line.strip_prefix("range: bytes="))
                     {
                         let mut parts = val.trim().split('-');
-                        if let (Some(s), Some(e)) = (parts.next(), parts.next()) {
-                            if let Ok(start) = s.parse::<usize>() {
-                                let end = e
-                                    .parse::<usize>()
-                                    .unwrap_or(data.len().saturating_sub(1))
-                                    .min(data.len().saturating_sub(1));
-                                range_bounds = Some((start, end));
-                            }
+                        if let (Some(s), Some(e)) = (parts.next(), parts.next())
+                            && let Ok(start) = s.parse::<usize>()
+                        {
+                            let end = e
+                                .parse::<usize>()
+                                .unwrap_or(data.len().saturating_sub(1))
+                                .min(data.len().saturating_sub(1));
+                            range_bounds = Some((start, end));
                         }
                     }
                 }
@@ -155,6 +155,7 @@ async fn test_multiconn_pause_resume_separate_partials_and_zero_history() {
             kind: cachyall_core::DownloadKind::Http,
             media_options: None,
             expected_checksum: None,
+            file_password: None,
         })
         .await
         .unwrap();
@@ -182,10 +183,9 @@ async fn test_multiconn_pause_resume_separate_partials_and_zero_history() {
                 dest_path,
                 ..
             }) = events.recv().await
+                && ev_id == id
             {
-                if ev_id == id {
-                    return dest_path;
-                }
+                return dest_path;
             }
         }
     })

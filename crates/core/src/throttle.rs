@@ -26,7 +26,8 @@ impl BandwidthLimiter {
     }
 
     pub fn set_limit(&self, limit_bps: Option<u64>) {
-        self.limit_bps.store(limit_bps.unwrap_or(0), Ordering::Relaxed);
+        self.limit_bps
+            .store(limit_bps.unwrap_or(0), Ordering::Relaxed);
     }
 
     pub fn get_limit(&self) -> Option<u64> {

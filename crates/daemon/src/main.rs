@@ -1,16 +1,21 @@
 use anyhow::{Context, Result};
+use cachyall_core::config::validate_http_url;
 use cachyall_core::{
     AppPaths, DaemonEvent, DownloadEngine, DownloadHeaders, IpcRequest, IpcResponse,
     PendingConfirmation,
 };
 use std::collections::VecDeque;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify};
 use tracing::{error, info, warn};
 use uuid::Uuid;
+
+const MAX_IPC_LINE_BYTES: u64 = 1024 * 1024; // 1 MiB max per IPC line
+const MAX_PENDING_CONFIRMATIONS: usize = 50;
 
 struct DaemonState {
     engine: Arc<DownloadEngine>,
@@ -33,7 +38,10 @@ async fn main() -> Result<()> {
     // If another daemon is already alive on the socket, exit cleanly
     if paths.socket_path.exists() {
         if UnixStream::connect(&paths.socket_path).await.is_ok() {
-            info!("cachyalld is already running at {}", paths.socket_path.display());
+            info!(
+                "cachyalld is already running at {}",
+                paths.socket_path.display()
+            );
             return Ok(());
         }
         let _ = std::fs::remove_file(&paths.socket_path);
@@ -42,6 +50,7 @@ async fn main() -> Result<()> {
     let engine = DownloadEngine::new(&paths)?;
     let listener = UnixListener::bind(&paths.socket_path)
         .with_context(|| format!("Failed to bind Unix socket {}", paths.socket_path.display()))?;
+    let _ = std::fs::set_permissions(&paths.socket_path, std::fs::Permissions::from_mode(0o600));
 
     info!("cachyalld listening on {}", paths.socket_path.display());
 
@@ -75,12 +84,23 @@ async fn main() -> Result<()> {
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((stream, _)) => {
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            if let Err(e) = handle_client(stream, st).await {
-                                warn!("IPC client ended: {e}");
+                        let expected_uid = unsafe { libc::geteuid() };
+                        match stream.peer_cred() {
+                            Ok(cred) if cred.uid() == expected_uid => {
+                                let st = Arc::clone(&state);
+                                tokio::spawn(async move {
+                                    if let Err(e) = handle_client(stream, st).await {
+                                        warn!("IPC client ended: {e}");
+                                    }
+                                });
                             }
-                        });
+                            Ok(cred) => {
+                                warn!("Rejected IPC client with mismatched UID {}", cred.uid());
+                            }
+                            Err(e) => {
+                                warn!("Rejected IPC client (peer_cred failed): {e}");
+                            }
+                        }
                     }
                     Err(e) => {
                         error!("Accept error: {e}");
@@ -104,8 +124,18 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
 
     loop {
         line.clear();
-        let n = reader.read_line(&mut line).await?;
+        let n = (&mut reader)
+            .take(MAX_IPC_LINE_BYTES + 1)
+            .read_line(&mut line)
+            .await?;
         if n == 0 {
+            break;
+        }
+        if n as u64 > MAX_IPC_LINE_BYTES {
+            let resp = IpcResponse::Error {
+                message: "IPC request exceeds maximum allowed size".into(),
+            };
+            let _ = write_json_line(&mut write_half, &resp).await;
             break;
         }
         let trimmed = line.trim();
@@ -179,6 +209,8 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
             let downloads = state.engine.snapshots().await;
             let settings = state.engine.get_settings().await;
             let post_queue_action = state.engine.get_post_queue_action().await;
+            let privacy_unlocked = state.engine.is_privacy_unlocked().await;
+            let vault_items = state.engine.list_vault().await.unwrap_or_default();
             let pending_confirmations = state
                 .pending_confirmations
                 .lock()
@@ -191,9 +223,16 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                 settings,
                 pending_confirmations,
                 post_queue_action,
+                privacy_unlocked,
+                vault_items,
             }
         }
         IpcRequest::ProbeUrl { url, headers } => {
+            if let Err(e) = validate_http_url(&url) {
+                return IpcResponse::Error {
+                    message: e.to_string(),
+                };
+            }
             if cachyall_core::ytdlp::is_media_url(&url) {
                 let s = state.engine.get_settings().await;
                 match tokio::time::timeout(
@@ -236,6 +275,11 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
             }
         }
         IpcRequest::ProbeMedia { url, headers } => {
+            if let Err(e) = validate_http_url(&url) {
+                return IpcResponse::Error {
+                    message: e.to_string(),
+                };
+            }
             let s = state.engine.get_settings().await;
             match tokio::time::timeout(
                 Duration::from_secs(20),
@@ -262,6 +306,16 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
             IpcResponse::Grabbed { items }
         }
         IpcRequest::InterceptFromBrowser { payload } => {
+            if let Err(e) = validate_http_url(&payload.url) {
+                return IpcResponse::Error {
+                    message: e.to_string(),
+                };
+            }
+            if state.pending_confirmations.lock().await.len() >= MAX_PENDING_CONFIRMATIONS {
+                return IpcResponse::Error {
+                    message: "Coda conferme piena (max 50 elementi). Conferma o annulla i download in attesa.".into(),
+                };
+            }
             let headers = DownloadHeaders {
                 cookie: payload.cookie,
                 referer: payload.referer,
@@ -289,9 +343,7 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                     .as_ref()
                     .map(|m| m.title.clone())
                     .filter(|t| !is_generic_media_title(t));
-                let tab_title = payload
-                    .page_title
-                    .filter(|s| !s.trim().is_empty());
+                let tab_title = payload.page_title.filter(|s| !s.trim().is_empty());
 
                 // For direct CDN stream URLs (.m3u8, .mpd, .mp4, .webm), yt-dlp only sees the CDN
                 // path (e.g. "master" or "240p.av1.mp4"), so always prefer the browser tab title
@@ -334,9 +386,9 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                     .await
                     .push_back(confirmation.clone());
 
-                state.engine.emit_event(DaemonEvent::ConfirmRequested {
-                    confirmation,
-                });
+                state
+                    .engine
+                    .emit_event(DaemonEvent::ConfirmRequested { confirmation });
 
                 return IpcResponse::Ok {
                     message: Some("queued_for_media_confirmation".into()),
@@ -412,9 +464,9 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                 .await
                 .push_back(confirmation.clone());
 
-            state.engine.emit_event(DaemonEvent::ConfirmRequested {
-                confirmation,
-            });
+            state
+                .engine
+                .emit_event(DaemonEvent::ConfirmRequested { confirmation });
 
             IpcResponse::Ok {
                 message: Some("queued_for_confirmation".into()),
@@ -497,20 +549,115 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                 },
             }
         }
-        IpcRequest::SetPriority { id, delta } => {
-            match state.engine.set_priority(id, delta).await {
-                Ok(()) => IpcResponse::Ok { message: None },
-                Err(e) => IpcResponse::Error {
-                    message: e.to_string(),
-                },
-            }
-        }
+        IpcRequest::SetPriority { id, delta } => match state.engine.set_priority(id, delta).await {
+            Ok(()) => IpcResponse::Ok { message: None },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
         IpcRequest::SetPostQueueAction { action } => {
             state.engine.set_post_queue_action(action).await;
             IpcResponse::Ok { message: None }
         }
         IpcRequest::TestDebrid { config } => match state.engine.test_debrid(&config).await {
             Ok(msg) => IpcResponse::Ok { message: Some(msg) },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::SetPrivacyMode {
+            mode,
+            passphrase,
+            unlock_existing_vault,
+        } => match state
+            .engine
+            .set_privacy_mode(mode, passphrase, unlock_existing_vault)
+            .await
+        {
+            Ok(()) => IpcResponse::Ok { message: None },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::ChangeMasterPassphrase {
+            current_passphrase,
+            new_passphrase,
+        } => match state
+            .engine
+            .change_master_passphrase(current_passphrase, new_passphrase)
+            .await
+        {
+            Ok(migrated) => IpcResponse::Ok {
+                message: Some(if migrated > 0 {
+                    format!("Master Passphrase aggiornata ({migrated} elementi Vault ri-cifrati)")
+                } else {
+                    "Master Passphrase aggiornata con successo".into()
+                }),
+            },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::ResetMasterPassphrase {
+            current_passphrase,
+            unlock_existing_vault,
+        } => match state
+            .engine
+            .reset_master_passphrase(current_passphrase, unlock_existing_vault)
+            .await
+        {
+            Ok(unlocked) => IpcResponse::Ok {
+                message: Some(if unlocked > 0 {
+                    format!("Master Passphrase eliminata ({unlocked} elementi Vault ripristinati)")
+                } else {
+                    "Master Passphrase eliminata: puoi impostarne una nuova quando vuoi".into()
+                }),
+            },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::UnlockPrivacySession { passphrase } => {
+            match state.engine.unlock_privacy_session(passphrase).await {
+                Ok(()) => IpcResponse::Ok { message: None },
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        IpcRequest::LockPrivacySession => {
+            state.engine.lock_privacy_session().await;
+            IpcResponse::Ok { message: None }
+        }
+        IpcRequest::ListVault => match state.engine.list_vault().await {
+            Ok(items) => IpcResponse::VaultList {
+                items,
+                privacy_unlocked: state.engine.is_privacy_unlocked().await,
+            },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::UnlockVaultItem { id, passphrase } => {
+            match state.engine.unlock_vault_item(id, passphrase).await {
+                Ok(p) => IpcResponse::Ok {
+                    message: Some(p.to_string_lossy().to_string()),
+                },
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        IpcRequest::UnlockAllVault => match state.engine.unlock_all_vault().await {
+            Ok(n) => IpcResponse::Ok {
+                message: Some(format!("{n}")),
+            },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::DeleteVaultItem { id } => match state.engine.delete_vault_item(id).await {
+            Ok(()) => IpcResponse::Ok { message: None },
             Err(e) => IpcResponse::Error {
                 message: e.to_string(),
             },
@@ -526,9 +673,11 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
 
 fn is_direct_stream_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    [".m3u8", ".mpd", ".mp4", ".webm", ".mkv", ".mp3", ".m4a", ".opus"]
-        .iter()
-        .any(|ext| lower.contains(ext))
+    [
+        ".m3u8", ".mpd", ".mp4", ".webm", ".mkv", ".mp3", ".m4a", ".opus",
+    ]
+    .iter()
+    .any(|ext| lower.contains(ext))
 }
 
 fn is_generic_media_title(title: &str) -> bool {
@@ -538,7 +687,15 @@ fn is_generic_media_title(title: &str) -> bool {
     }
     matches!(
         t.as_str(),
-        "master" | "index" | "playlist" | "manifest" | "video" | "stream" | "media" | "hls" | "dash"
+        "master"
+            | "index"
+            | "playlist"
+            | "manifest"
+            | "video"
+            | "stream"
+            | "media"
+            | "hls"
+            | "dash"
     ) || t.starts_with("index-")
         || t.starts_with("master-")
         || t.starts_with("chunklist")

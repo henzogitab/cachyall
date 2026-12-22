@@ -1,8 +1,8 @@
 use crate::ipc_client::{ensure_daemon_running, send_request};
 use anyhow::{Result, anyhow};
 use cachyall_core::{
-    AddDownloadParams, AppPaths, DownloadHeaders, DownloadKind, IpcRequest, IpcResponse,
-    MediaMode, MediaOptions,
+    AddDownloadParams, AppPaths, DownloadHeaders, DownloadKind, IpcRequest, IpcResponse, MediaMode,
+    MediaOptions,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -83,7 +83,10 @@ pub fn run_mcp_server() -> Result<()> {
             }),
             "tools/call" => {
                 let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let tool_args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 match rt.block_on(execute_tool(&paths, tool_name, &tool_args)) {
                     Ok(text_out) => json!({
                         "jsonrpc": "2.0",
@@ -240,16 +243,43 @@ async fn execute_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Stri
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow!("Missing required parameter 'url'"))?
                 .to_string();
+            validate_mcp_public_url(&url).await?;
 
             let filename = args
                 .get("filename")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            let dest_dir = args
+            if let Some(ref f) = filename {
+                let clean = cachyall_core::engine::sanitize_filename(f);
+                let lower = clean.to_ascii_lowercase();
+                if clean.starts_with('.') || lower.ends_with(".desktop") {
+                    return Err(anyhow!(
+                        "Security: MCP cannot write hidden dotfiles or .desktop launchers"
+                    ));
+                }
+            }
+            let requested_dest = args
                 .get("dest_dir")
                 .and_then(|v| v.as_str())
                 .map(PathBuf::from);
-            let paused = args.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
+            let dest_dir = if let Some(req_dir) = requested_dest {
+                let settings = match send_request(&paths.socket_path, &IpcRequest::GetState).await?
+                {
+                    IpcResponse::State { settings, .. } => settings,
+                    _ => {
+                        return Err(anyhow!(
+                            "Unable to read CachyAll settings for path validation"
+                        ));
+                    }
+                };
+                Some(validate_mcp_dest_dir(&req_dir, &settings)?)
+            } else {
+                None
+            };
+            let paused = args
+                .get("paused")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let checksum = args
                 .get("checksum")
                 .and_then(|v| v.as_str())
@@ -325,6 +355,7 @@ async fn execute_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Stri
                 },
                 media_options,
                 expected_checksum: checksum,
+                file_password: None,
             };
 
             match send_request(&paths.socket_path, &IpcRequest::AddDownload { params }).await? {
@@ -391,6 +422,131 @@ async fn execute_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Stri
             }
         }
         other => Err(anyhow!("Unknown tool: {other}")),
+    }
+}
+
+fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64; // 100.64.0.0/10
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || is_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_non_public_ip(std::net::IpAddr::V4(mapped_v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
+/// Blocks SSRF from MCP agents toward localhost, loopback, IPv4-mapped IPv6, CGNAT,
+/// link-local, and private LAN hosts (including DNS resolution checks).
+async fn validate_mcp_public_url(raw: &str) -> Result<()> {
+    let parsed = cachyall_core::config::validate_http_url(raw)?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("URL missing host"))?
+        .to_ascii_lowercase();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+
+    if bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare.ends_with(".local")
+        || bare == "0.0.0.0"
+    {
+        return Err(anyhow!(
+            "Security: MCP cannot access localhost or local network host '{bare}'"
+        ));
+    }
+
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        if is_non_public_ip(ip) {
+            return Err(anyhow!(
+                "Security: MCP cannot access private/loopback IP '{ip}'"
+            ));
+        }
+        return Ok(());
+    }
+
+    // Resolve DNS hostname and verify every returned IP is public (blocks e.g. 127.0.0.1.nip.io)
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    if let Ok(addrs) = tokio::net::lookup_host((bare, port)).await {
+        for sock_addr in addrs {
+            if is_non_public_ip(sock_addr.ip()) {
+                return Err(anyhow!(
+                    "Security: MCP hostname '{bare}' resolves to private/loopback IP '{}'",
+                    sock_addr.ip()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ensures MCP `dest_dir` stays strictly within CachyAll's configured download directories
+/// (default download dir or any configured category folder), preventing arbitrary file writes
+/// such as `~/.config/autostart/*.desktop` via prompt injection.
+fn validate_mcp_dest_dir(
+    requested: &std::path::Path,
+    settings: &cachyall_core::Settings,
+) -> Result<PathBuf> {
+    use std::path::Component;
+
+    for comp in requested.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(anyhow!("Security: '..' is not allowed in MCP dest_dir"));
+        }
+    }
+
+    let mut existing = requested.to_path_buf();
+    let mut suffix_parts = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        suffix_parts.push(name.to_os_string());
+        match existing.parent() {
+            Some(p) if !p.as_os_str().is_empty() => existing = p.to_path_buf(),
+            _ => break,
+        }
+    }
+    let mut resolved = std::fs::canonicalize(&existing)
+        .map_err(|_| anyhow!("Security: MCP dest_dir base does not exist"))?;
+    for part in suffix_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(c) = std::fs::canonicalize(&settings.default_download_dir) {
+        allowed_roots.push(c);
+    }
+    for cat in &settings.categories {
+        if let Some(d) = &cat.dest_dir
+            && let Ok(c) = std::fs::canonicalize(d)
+        {
+            allowed_roots.push(c);
+        }
+    }
+
+    if allowed_roots.iter().any(|root| resolved.starts_with(root)) {
+        Ok(resolved)
+    } else {
+        Err(anyhow!(
+            "Security: MCP dest_dir '{}' is outside configured CachyAll download directories",
+            requested.display()
+        ))
     }
 }
 

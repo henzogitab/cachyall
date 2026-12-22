@@ -30,7 +30,11 @@ fn main() -> Result<()> {
                     .windows(2)
                     .find(|w| w[0] == "--ext-id")
                     .map(|w| w[1].as_str())
-                    .or_else(|| args.get(1).map(|s| s.as_str()).filter(|s| !s.starts_with('-')));
+                    .or_else(|| {
+                        args.get(1)
+                            .map(|s| s.as_str())
+                            .filter(|s| !s.starts_with('-'))
+                    });
 
                 let Some(ext_id) = ext_id else {
                     eprintln!("Uso: cachyall {cmd} --ext-id <EXTENSION_ID>");
@@ -106,7 +110,9 @@ fn print_help() {
     println!("  cachyall pause-all                          Mette in pausa tutti i download");
     println!("  cachyall resume-all                         Riprende tutti i download");
     println!("  cachyall quit                               Arresta il daemon cachyalld");
-    println!("  cachyall mcp                                Avvia il server MCP via stdio (per AI)");
+    println!(
+        "  cachyall mcp                                Avvia il server MCP via stdio (per AI)"
+    );
     println!("  cachyall install-desktop                    Installa binari, icona e voce KDE");
     println!("  cachyall setup-brave --ext-id <ID>          Collega l'estensione Brave");
     println!("  cachyall setup-chrome --ext-id <ID>         Collega l'estensione Chrome");
@@ -229,6 +235,7 @@ fn run_cli_add(args: &[String]) -> Result<()> {
                 None
             },
             expected_checksum: checksum,
+            file_password: None,
         };
         match ipc_client::send_request(&paths.socket_path, &IpcRequest::AddDownload { params })
             .await?

@@ -1,6 +1,27 @@
 use crate::models::{CategoryRule, MediaMode, Settings};
+use anyhow::{Result, bail};
 use directories::{BaseDirs, UserDirs};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use url::Url;
+
+/// Central URL validator: accepts only `http://` or `https://` URLs with a valid host.
+/// Rejects CLI flag injection (e.g. `-...`), `file://`, `javascript:`, etc.
+pub fn validate_http_url(raw: &str) -> Result<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        bail!("URL non valido");
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| anyhow::anyhow!("URL non valido"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => bail!("Schema URL non supportato: {other}"),
+    }
+    if parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
+        bail!("URL privo di host valido");
+    }
+    Ok(parsed)
+}
 
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -27,10 +48,11 @@ impl AppPaths {
         let default_partials_dir = data_dir.join("partials");
         let db_path = data_dir.join("state.db");
 
-        let socket_path = std::env::var_os("XDG_RUNTIME_DIR")
+        let uid = unsafe { libc::geteuid() };
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("cachyall.sock");
+            .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
+        let socket_path = runtime_dir.join("cachyall.sock");
 
         let default_download_dir = user
             .as_ref()
@@ -85,10 +107,7 @@ impl AppPaths {
             },
             CategoryRule {
                 name: "ISO".into(),
-                extensions: vec!["iso", "img"]
-                    .into_iter()
-                    .map(String::from)
-                    .collect(),
+                extensions: vec!["iso", "img"].into_iter().map(String::from).collect(),
                 dest_dir: None,
             },
             CategoryRule {
@@ -112,6 +131,7 @@ impl AppPaths {
 
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.data_dir)?;
+        let _ = std::fs::set_permissions(&self.data_dir, std::fs::Permissions::from_mode(0o700));
         std::fs::create_dir_all(&self.default_partials_dir)?;
         Ok(())
     }
@@ -147,18 +167,10 @@ pub fn suggest_dest_dir(
         .map(|s| s.to_ascii_lowercase())
     {
         for rule in &settings.categories {
-            if rule
-                .extensions
-                .iter()
-                .any(|e| e.eq_ignore_ascii_case(&ext))
+            if rule.extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext))
+                && let Some(dir) = rule.dest_dir.as_ref().filter(|p| !p.as_os_str().is_empty())
             {
-                if let Some(dir) = rule
-                    .dest_dir
-                    .as_ref()
-                    .filter(|p| !p.as_os_str().is_empty())
-                {
-                    return dir.clone();
-                }
+                return dir.clone();
             }
         }
     }

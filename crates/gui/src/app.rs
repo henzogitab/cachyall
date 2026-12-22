@@ -5,7 +5,8 @@ use cachyall_core::{
     AddDownloadParams, AppPaths, ConflictPolicy, DaemonEvent, DebridConfig, DebridProvider,
     DownloadHeaders, DownloadKind, DownloadSnapshot, DownloadStatus, GrabbedLink, IpcRequest,
     IpcResponse, Language, MediaMode, MediaOptions, MediaProbeResult, PendingConfirmation,
-    PostQueueAction, ProbeResult, ScheduleConfig, Settings, ThemeMode,
+    PostQueueAction, PrivacyConfig, PrivacyMode, ProbeResult, ScheduleConfig, Settings, ThemeMode,
+    VaultSnapshot,
 };
 use iced::widget::{
     Space, button, checkbox, column, container, horizontal_rule, pick_list, progress_bar, row,
@@ -15,7 +16,7 @@ use iced::{
     Alignment, Background, Border, Color, Element, Length, Size, Subscription, Task, Theme,
     clipboard, time, window,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +27,7 @@ use uuid::Uuid;
 pub enum ActiveTab {
     Downloads,
     LinkGrabber,
+    Vault,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,9 +35,61 @@ pub enum SettingsTab {
     Folders,
     Network,
     Debrid,
+    Privacy,
     Appearance,
     Mcp,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivacyChoice {
+    Off,
+    Discreet,
+    VaultNames,
+    VaultEncrypted,
+}
+
+impl PrivacyChoice {
+    fn from_core(m: PrivacyMode) -> Self {
+        match m {
+            PrivacyMode::Off => Self::Off,
+            PrivacyMode::Discreet => Self::Discreet,
+            PrivacyMode::VaultNames => Self::VaultNames,
+            PrivacyMode::VaultEncrypted => Self::VaultEncrypted,
+        }
+    }
+
+    fn to_core(self) -> PrivacyMode {
+        match self {
+            Self::Off => PrivacyMode::Off,
+            Self::Discreet => PrivacyMode::Discreet,
+            Self::VaultNames => PrivacyMode::VaultNames,
+            Self::VaultEncrypted => PrivacyMode::VaultEncrypted,
+        }
+    }
+}
+
+impl std::fmt::Display for PrivacyChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Off => write!(f, "Disattivata (normale)"),
+            Self::Discreet => write!(
+                f,
+                "A1 — Discreto (maschera UI/notifiche, ripristina al termine)"
+            ),
+            Self::VaultNames => write!(f, "A2 — Vault Nomi (file anonimi ca_*.dat fino a sblocco)"),
+            Self::VaultEncrypted => {
+                write!(f, "B — Total Privacy (cifratura AES-256-GCM .cachyvault)")
+            }
+        }
+    }
+}
+
+const PRIVACY_CHOICES: &[PrivacyChoice] = &[
+    PrivacyChoice::Off,
+    PrivacyChoice::Discreet,
+    PrivacyChoice::VaultNames,
+    PrivacyChoice::VaultEncrypted,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpeedPreset {
@@ -50,13 +104,34 @@ impl std::fmt::Display for SpeedPreset {
 }
 
 const SPEED_PRESETS: &[SpeedPreset] = &[
-    SpeedPreset { label: "Illimitato", bps: None },
-    SpeedPreset { label: "1 MB/s", bps: Some(1_000_000) },
-    SpeedPreset { label: "2 MB/s", bps: Some(2_000_000) },
-    SpeedPreset { label: "5 MB/s", bps: Some(5_000_000) },
-    SpeedPreset { label: "10 MB/s", bps: Some(10_000_000) },
-    SpeedPreset { label: "25 MB/s", bps: Some(25_000_000) },
-    SpeedPreset { label: "50 MB/s", bps: Some(50_000_000) },
+    SpeedPreset {
+        label: "Illimitato",
+        bps: None,
+    },
+    SpeedPreset {
+        label: "1 MB/s",
+        bps: Some(1_000_000),
+    },
+    SpeedPreset {
+        label: "2 MB/s",
+        bps: Some(2_000_000),
+    },
+    SpeedPreset {
+        label: "5 MB/s",
+        bps: Some(5_000_000),
+    },
+    SpeedPreset {
+        label: "10 MB/s",
+        bps: Some(10_000_000),
+    },
+    SpeedPreset {
+        label: "25 MB/s",
+        bps: Some(25_000_000),
+    },
+    SpeedPreset {
+        label: "50 MB/s",
+        bps: Some(50_000_000),
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,17 +156,38 @@ fn best_quality_preset() -> QualityPreset {
 fn default_quality_presets() -> Vec<QualityPreset> {
     vec![
         best_quality_preset(),
-        QualityPreset { label: "2160p (4K)".into(), max_height: Some(2160) },
-        QualityPreset { label: "1440p (2K)".into(), max_height: Some(1440) },
-        QualityPreset { label: "1080p (Full HD)".into(), max_height: Some(1080) },
-        QualityPreset { label: "720p (HD)".into(), max_height: Some(720) },
-        QualityPreset { label: "480p".into(), max_height: Some(480) },
-        QualityPreset { label: "360p".into(), max_height: Some(360) },
+        QualityPreset {
+            label: "2160p (4K)".into(),
+            max_height: Some(2160),
+        },
+        QualityPreset {
+            label: "1440p (2K)".into(),
+            max_height: Some(1440),
+        },
+        QualityPreset {
+            label: "1080p (Full HD)".into(),
+            max_height: Some(1080),
+        },
+        QualityPreset {
+            label: "720p (HD)".into(),
+            max_height: Some(720),
+        },
+        QualityPreset {
+            label: "480p".into(),
+            max_height: Some(480),
+        },
+        QualityPreset {
+            label: "360p".into(),
+            max_height: Some(360),
+        },
     ]
 }
 
 fn quality_presets_from_probe(probe: Option<&MediaProbeResult>) -> Vec<QualityPreset> {
-    let Some(heights) = probe.map(|p| &p.available_heights).filter(|h| !h.is_empty()) else {
+    let Some(heights) = probe
+        .map(|p| &p.available_heights)
+        .filter(|h| !h.is_empty())
+    else {
         return default_quality_presets();
     };
     let mut list = vec![best_quality_preset()];
@@ -124,9 +220,7 @@ impl MediaModeChoice {
     fn has_subtitles(&self) -> bool {
         matches!(
             self,
-            Self::VideoSubtitlesSeparate
-                | Self::VideoSubtitlesBurned
-                | Self::SubtitlesOnly
+            Self::VideoSubtitlesSeparate | Self::VideoSubtitlesBurned | Self::SubtitlesOnly
         )
     }
 
@@ -177,10 +271,22 @@ impl std::fmt::Display for SubLangPreset {
 }
 
 const SUB_LANG_PRESETS: &[SubLangPreset] = &[
-    SubLangPreset { label: "Sub: IT + EN", value: "it.*,en.*" },
-    SubLangPreset { label: "Sub: Italiano", value: "it.*" },
-    SubLangPreset { label: "Sub: Inglese", value: "en.*" },
-    SubLangPreset { label: "Sub: Tutte", value: "all" },
+    SubLangPreset {
+        label: "Sub: IT + EN",
+        value: "it.*,en.*",
+    },
+    SubLangPreset {
+        label: "Sub: Italiano",
+        value: "it.*",
+    },
+    SubLangPreset {
+        label: "Sub: Inglese",
+        value: "en.*",
+    },
+    SubLangPreset {
+        label: "Sub: Tutte",
+        value: "all",
+    },
 ];
 
 const MEDIA_MODES: &[MediaModeChoice] = &[
@@ -302,11 +408,8 @@ impl std::fmt::Display for LanguageChoice {
     }
 }
 
-const LANGUAGE_CHOICES: &[LanguageChoice] = &[
-    LanguageChoice::Auto,
-    LanguageChoice::En,
-    LanguageChoice::It,
-];
+const LANGUAGE_CHOICES: &[LanguageChoice] =
+    &[LanguageChoice::Auto, LanguageChoice::En, LanguageChoice::It];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictChoice {
@@ -490,6 +593,7 @@ struct ConfirmDraft {
     sponsorblock_remove: bool,
     clip_range: String,
     prefix_upload_date: bool,
+    file_password: String,
 }
 
 #[derive(Debug, Clone)]
@@ -508,26 +612,32 @@ pub enum FolderPickTarget {
     SettingsCategory(usize),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyfileTarget {
+    MainPassphrase,
+    ChangeCurrent,
+    ChangeNew,
+}
+
 #[derive(Debug, Clone)]
 pub enum ManualProbeOutcome {
     Http(ProbeResult),
     Media(MediaProbeResult),
 }
 
+pub type InitialStatePayload = (
+    Vec<DownloadSnapshot>,
+    Settings,
+    Vec<PendingConfirmation>,
+    PostQueueAction,
+    bool,
+    Vec<VaultSnapshot>,
+);
+
 #[derive(Debug, Clone)]
 pub enum Message {
     // Initialization & IPC
-    InitialStateLoaded(
-        Result<
-            (
-                Vec<DownloadSnapshot>,
-                Settings,
-                Vec<PendingConfirmation>,
-                PostQueueAction,
-            ),
-            String,
-        >,
-    ),
+    InitialStateLoaded(Result<InitialStatePayload, String>),
     DaemonEventReceived(DaemonEvent),
     TrayCommandReceived(TrayCommand),
     WindowCloseRequested(window::Id),
@@ -564,6 +674,7 @@ pub enum Message {
     ConfirmSponsorBlockToggled(bool),
     ConfirmClipRangeChanged(String),
     ConfirmPrefixDateToggled(bool),
+    ConfirmFilePasswordChanged(String),
     ConfirmSendPlaylistToGrabber,
     BrowseFolder(FolderPickTarget),
     FolderPicked(FolderPickTarget, Option<PathBuf>),
@@ -634,6 +745,32 @@ pub enum Message {
     DebridTestCompleted(Result<String, String>),
     CopyMcpConfig,
     SaveSettings,
+
+    // Privacy & Vault
+    PrivacyModeSelected(PrivacyChoice),
+    PrivacyPassphraseChanged(String),
+    PrivacyPassphraseConfirmChanged(String),
+    PrivacyPickKeyfile(KeyfileTarget),
+    PrivacyKeyfilePicked(KeyfileTarget, Option<PathBuf>),
+    PrivacyApplyMode,
+    PrivacyConfirmDisable { unlock_all: bool },
+    PrivacyCancelDisable,
+    PrivacyToggleChangeMaster,
+    PrivacyChangeCurrentChanged(String),
+    PrivacyChangeNewChanged(String),
+    PrivacyChangeConfirmChanged(String),
+    PrivacySubmitChangeMaster,
+    PrivacyRequestResetMaster,
+    PrivacyConfirmResetMaster { unlock_all: bool },
+    PrivacyCancelResetMaster,
+    PrivacyUnlockSession,
+    PrivacyLockSession,
+    PrivacyToggleReveal,
+    VaultItemPasswordChanged(Uuid, String),
+    VaultUnlockItem(Uuid),
+    VaultUnlockAll,
+    VaultDeleteItem(Uuid),
+    PrivacyActionDone(Result<Option<String>, String>),
 }
 
 pub struct CachyAllApp {
@@ -675,6 +812,21 @@ pub struct CachyAllApp {
     has_ffmpeg: bool,
     ytdlp_version_label: String,
     ffmpeg_version_label: String,
+
+    // Privacy & Vault state
+    vault_items: Vec<VaultSnapshot>,
+    privacy_unlocked: bool,
+    privacy_reveal_names: bool,
+    settings_privacy_mode: PrivacyChoice,
+    privacy_passphrase_input: String,
+    privacy_passphrase_confirm_input: String,
+    privacy_pending_disable: bool,
+    privacy_pending_reset: bool,
+    privacy_show_change_master: bool,
+    privacy_change_current_input: String,
+    privacy_change_new_input: String,
+    privacy_change_confirm_input: String,
+    vault_item_passwords: HashMap<Uuid, String>,
 
     clipboard_watch: bool,
     last_clipboard_url: Option<String>,
@@ -741,6 +893,7 @@ impl CachyAllApp {
             ytdlp_cookies_browser: None,
             schedule: ScheduleConfig::default(),
             debrid: DebridConfig::default(),
+            privacy: PrivacyConfig::default(),
         };
 
         let sock_for_init = paths.socket_path.clone();
@@ -752,7 +905,16 @@ impl CachyAllApp {
                         settings,
                         pending_confirmations,
                         post_queue_action,
-                    }) => Ok((downloads, settings, pending_confirmations, post_queue_action)),
+                        privacy_unlocked,
+                        vault_items,
+                    }) => Ok((
+                        downloads,
+                        settings,
+                        pending_confirmations,
+                        post_queue_action,
+                        privacy_unlocked,
+                        vault_items,
+                    )),
                     Ok(IpcResponse::Error { message }) => Err(message),
                     Ok(_) => Err("Unexpected response from cachyalld".into()),
                     Err(e) => Err(e.to_string()),
@@ -816,6 +978,19 @@ impl CachyAllApp {
             has_ffmpeg: ffmpeg_ver.is_some(),
             ytdlp_version_label: ytdlp_ver.unwrap_or_else(|| "Non installato".into()),
             ffmpeg_version_label: ffmpeg_ver.unwrap_or_else(|| "Non installato".into()),
+            vault_items: Vec::new(),
+            privacy_unlocked: false,
+            privacy_reveal_names: false,
+            settings_privacy_mode: PrivacyChoice::Off,
+            privacy_passphrase_input: String::new(),
+            privacy_passphrase_confirm_input: String::new(),
+            privacy_pending_disable: false,
+            privacy_pending_reset: false,
+            privacy_show_change_master: false,
+            privacy_change_current_input: String::new(),
+            privacy_change_new_input: String::new(),
+            privacy_change_confirm_input: String::new(),
+            vault_item_passwords: HashMap::new(),
             clipboard_watch: false,
             last_clipboard_url: None,
             last_kde_progress_pct: None,
@@ -903,12 +1078,22 @@ impl CachyAllApp {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::InitialStateLoaded(Ok((downloads, settings, pending, post_action))) => {
+            Message::InitialStateLoaded(Ok((
+                downloads,
+                settings,
+                pending,
+                post_action,
+                privacy_unlocked,
+                vault_items,
+            ))) => {
                 self.downloads = downloads;
                 self.apply_settings_to_inputs(&settings);
-                self.grabber_dest_dir = settings.default_download_dir.to_string_lossy().into_owned();
+                self.grabber_dest_dir =
+                    settings.default_download_dir.to_string_lossy().into_owned();
                 self.settings = settings;
                 self.post_queue_action = post_action;
+                self.privacy_unlocked = privacy_unlocked;
+                self.vault_items = vault_items;
                 self.sync_tray_state();
                 for conf in pending {
                     self.enqueue_confirmation(conf);
@@ -955,9 +1140,8 @@ impl CachyAllApp {
                     } else {
                         ""
                     };
-                    let _ = notify_rust::Notification::new()
-                        .summary("CachyAll — Download completato")
-                        .body(&format!(
+                    let notif_body = if self.settings.privacy.mode == PrivacyMode::Off {
+                        format!(
                             "{} ({}){}\nSalvato in {}",
                             filename,
                             format_bytes(total_bytes),
@@ -966,7 +1150,17 @@ impl CachyAllApp {
                                 .parent()
                                 .map(|p| p.display().to_string())
                                 .unwrap_or_default()
-                        ))
+                        )
+                    } else {
+                        format!(
+                            "Download protetto completato ({}){}",
+                            format_bytes(total_bytes),
+                            check_note
+                        )
+                    };
+                    let _ = notify_rust::Notification::new()
+                        .summary("CachyAll — Download completato")
+                        .body(&notif_body)
                         .icon("org.cachyall.CachyAll")
                         .show();
                     Task::none()
@@ -978,6 +1172,17 @@ impl CachyAllApp {
                 }
                 DaemonEvent::PostQueueActionUpdated { action } => {
                     self.post_queue_action = action;
+                    Task::none()
+                }
+                DaemonEvent::VaultUpdated {
+                    items,
+                    privacy_unlocked,
+                } => {
+                    self.vault_items = items;
+                    self.privacy_unlocked = privacy_unlocked;
+                    if !privacy_unlocked {
+                        self.privacy_reveal_names = false;
+                    }
                     Task::none()
                 }
                 DaemonEvent::ShuttingDown => iced::exit(),
@@ -1064,7 +1269,9 @@ impl CachyAllApp {
                         )
                         .await
                         {
-                            Ok(IpcResponse::Probe { result }) => Ok(ManualProbeOutcome::Http(result)),
+                            Ok(IpcResponse::Probe { result }) => {
+                                Ok(ManualProbeOutcome::Http(result))
+                            }
                             Ok(IpcResponse::MediaProbe { result }) => {
                                 Ok(ManualProbeOutcome::Media(result))
                             }
@@ -1110,6 +1317,7 @@ impl CachyAllApp {
                             sponsorblock_remove: false,
                             clip_range: String::new(),
                             prefix_upload_date: false,
+                            file_password: String::new(),
                         });
                     }
                     Ok(ManualProbeOutcome::Media(m)) => {
@@ -1142,6 +1350,7 @@ impl CachyAllApp {
                             sponsorblock_remove: false,
                             clip_range: String::new(),
                             prefix_upload_date: false,
+                            file_password: String::new(),
                         });
                     }
                     Err(e) => {
@@ -1179,6 +1388,7 @@ impl CachyAllApp {
                             sponsorblock_remove: false,
                             clip_range: String::new(),
                             prefix_upload_date: false,
+                            file_password: String::new(),
                         });
                     }
                 }
@@ -1344,6 +1554,12 @@ impl CachyAllApp {
                 }
                 Task::none()
             }
+            Message::ConfirmFilePasswordChanged(s) => {
+                if let Some(d) = &mut self.active_confirm {
+                    d.file_password = s;
+                }
+                Task::none()
+            }
             Message::ConfirmSendPlaylistToGrabber => {
                 if let Some(draft) = self.active_confirm.take() {
                     if let Some(mp) = draft.media_probe {
@@ -1367,9 +1583,8 @@ impl CachyAllApp {
                     self.active_tab = ActiveTab::LinkGrabber;
                     self.pop_next_confirmation();
                     if let Some(req_id) = draft.request_id {
-                        return self.send_ipc(IpcRequest::DismissConfirmation {
-                            request_id: req_id,
-                        });
+                        return self
+                            .send_ipc(IpcRequest::DismissConfirmation { request_id: req_id });
                     }
                 }
                 Task::none()
@@ -1452,7 +1667,8 @@ impl CachyAllApp {
                     } else {
                         (DownloadKind::Http, None)
                     };
-                    let expected_checksum = if !draft.is_media && !draft.checksum.trim().is_empty() {
+                    let expected_checksum = if !draft.is_media && !draft.checksum.trim().is_empty()
+                    {
                         Some(draft.checksum.trim().to_string())
                     } else {
                         None
@@ -1468,6 +1684,13 @@ impl CachyAllApp {
                         kind,
                         media_options,
                         expected_checksum,
+                        file_password: {
+                            if draft.file_password.is_empty() {
+                                None
+                            } else {
+                                Some(draft.file_password)
+                            }
+                        },
                     };
                     self.active_tab = ActiveTab::Downloads;
                     return self.send_ipc(IpcRequest::AddDownload { params });
@@ -1478,9 +1701,8 @@ impl CachyAllApp {
                 if let Some(draft) = self.active_confirm.take() {
                     self.pop_next_confirmation();
                     if let Some(req_id) = draft.request_id {
-                        return self.send_ipc(IpcRequest::DismissConfirmation {
-                            request_id: req_id,
-                        });
+                        return self
+                            .send_ipc(IpcRequest::DismissConfirmation { request_id: req_id });
                     }
                 }
                 Task::none()
@@ -1501,54 +1723,52 @@ impl CachyAllApp {
                 },
                 Message::GrabberTxtPicked,
             ),
-            Message::GrabberTxtPicked(Some(path)) => {
-                match std::fs::read_to_string(&path) {
-                    Ok(content) => {
-                        let urls: Vec<String> = content
-                            .lines()
-                            .map(str::trim)
-                            .filter(|l| l.starts_with("http://") || l.starts_with("https://"))
-                            .map(String::from)
-                            .collect();
-                        if urls.is_empty() {
-                            self.status_banner = Some(
-                                self.lang()
-                                    .t(
-                                        "Nessun URL valido trovato nel file .txt",
-                                        "No valid URLs found in the .txt file",
-                                    )
-                                    .into(),
-                            );
-                            return Task::none();
-                        }
-                        self.grabber_busy = true;
-                        let sock = self.paths.socket_path.clone();
-                        Task::perform(
-                            async move {
-                                match send_request(
-                                    &sock,
-                                    &IpcRequest::GrabLinks {
-                                        urls,
-                                        headers: DownloadHeaders::default(),
-                                    },
+            Message::GrabberTxtPicked(Some(path)) => match std::fs::read_to_string(&path) {
+                Ok(content) => {
+                    let urls: Vec<String> = content
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| l.starts_with("http://") || l.starts_with("https://"))
+                        .map(String::from)
+                        .collect();
+                    if urls.is_empty() {
+                        self.status_banner = Some(
+                            self.lang()
+                                .t(
+                                    "Nessun URL valido trovato nel file .txt",
+                                    "No valid URLs found in the .txt file",
                                 )
-                                .await
-                                {
-                                    Ok(IpcResponse::Grabbed { items }) => Ok(items),
-                                    Ok(IpcResponse::Error { message }) => Err(message),
-                                    Ok(_) => Err("Unexpected daemon response".into()),
-                                    Err(e) => Err(e.to_string()),
-                                }
-                            },
-                            Message::GrabberAnalyzeDone,
-                        )
+                                .into(),
+                        );
+                        return Task::none();
                     }
-                    Err(e) => {
-                        self.status_banner = Some(format!("Errore lettura file: {e}"));
-                        Task::none()
-                    }
+                    self.grabber_busy = true;
+                    let sock = self.paths.socket_path.clone();
+                    Task::perform(
+                        async move {
+                            match send_request(
+                                &sock,
+                                &IpcRequest::GrabLinks {
+                                    urls,
+                                    headers: DownloadHeaders::default(),
+                                },
+                            )
+                            .await
+                            {
+                                Ok(IpcResponse::Grabbed { items }) => Ok(items),
+                                Ok(IpcResponse::Error { message }) => Err(message),
+                                Ok(_) => Err("Unexpected daemon response".into()),
+                                Err(e) => Err(e.to_string()),
+                            }
+                        },
+                        Message::GrabberAnalyzeDone,
+                    )
                 }
-            }
+                Err(e) => {
+                    self.status_banner = Some(format!("Errore lettura file: {e}"));
+                    Task::none()
+                }
+            },
             Message::GrabberTxtPicked(None) => Task::none(),
             Message::GrabberAnalyze => {
                 let urls: Vec<String> = self
@@ -1700,7 +1920,9 @@ impl CachyAllApp {
                                 item.filename
                             };
                             let item_dest = if use_pl_subfolder {
-                                if let Some(pl) = item.playlist_title.filter(|s| !s.trim().is_empty()) {
+                                if let Some(pl) =
+                                    item.playlist_title.filter(|s| !s.trim().is_empty())
+                                {
                                     dest_dir.join(pl)
                                 } else {
                                     dest_dir.clone()
@@ -1727,6 +1949,7 @@ impl CachyAllApp {
                                     None
                                 },
                                 expected_checksum: None,
+                                file_password: None,
                             };
                             let _ = send_request(&sock, &IpcRequest::AddDownload { params }).await;
                         }
@@ -1985,8 +2208,18 @@ impl CachyAllApp {
                 };
                 next.schedule = ScheduleConfig {
                     enabled: self.settings_sched_enabled,
-                    start_hour: self.settings_sched_start.trim().parse::<u8>().unwrap_or(1).min(23),
-                    end_hour: self.settings_sched_end.trim().parse::<u8>().unwrap_or(7).min(23),
+                    start_hour: self
+                        .settings_sched_start
+                        .trim()
+                        .parse::<u8>()
+                        .unwrap_or(1)
+                        .min(23),
+                    end_hour: self
+                        .settings_sched_end
+                        .trim()
+                        .parse::<u8>()
+                        .unwrap_or(7)
+                        .min(23),
                     pause_outside_window: self.settings_sched_pause_outside,
                 };
                 next.debrid = DebridConfig {
@@ -2000,6 +2233,277 @@ impl CachyAllApp {
                 self.settings = next.clone();
                 self.show_settings = false;
                 self.send_ipc(IpcRequest::UpdateSettings { settings: next })
+            }
+
+            // Privacy & Vault
+            Message::PrivacyModeSelected(choice) => {
+                self.settings_privacy_mode = choice;
+                self.privacy_pending_disable = false;
+                Task::none()
+            }
+            Message::PrivacyPassphraseChanged(s) => {
+                self.privacy_passphrase_input = s;
+                Task::none()
+            }
+            Message::PrivacyPassphraseConfirmChanged(s) => {
+                self.privacy_passphrase_confirm_input = s;
+                Task::none()
+            }
+            Message::PrivacyPickKeyfile(target) => Task::perform(
+                async move {
+                    let picked = rfd::AsyncFileDialog::new()
+                        .pick_file()
+                        .await
+                        .map(|h| h.path().to_path_buf());
+                    (target, picked)
+                },
+                |(t, p)| Message::PrivacyKeyfilePicked(t, p),
+            ),
+            Message::PrivacyKeyfilePicked(target, Some(path)) => {
+                match cachyall_core::vault::passphrase_from_keyfile(&path) {
+                    Ok(val) => {
+                        match target {
+                            KeyfileTarget::MainPassphrase => {
+                                self.privacy_passphrase_input = val.clone();
+                                self.privacy_passphrase_confirm_input = val;
+                            }
+                            KeyfileTarget::ChangeCurrent => {
+                                self.privacy_change_current_input = val;
+                            }
+                            KeyfileTarget::ChangeNew => {
+                                self.privacy_change_new_input = val.clone();
+                                self.privacy_change_confirm_input = val;
+                            }
+                        }
+                        self.status_banner = Some(
+                            self.lang()
+                                .t(
+                                    "Chiave caricata dal file (solo in RAM, percorso non salvato).",
+                                    "Key loaded from file (RAM only, path not saved).",
+                                )
+                                .into(),
+                        );
+                    }
+                    Err(e) => {
+                        self.status_banner = Some(format!("Errore lettura file chiave: {e}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::PrivacyKeyfilePicked(_, None) => Task::none(),
+            Message::PrivacyApplyMode => {
+                let target = self.settings_privacy_mode.to_core();
+                let pass = self.privacy_passphrase_input.clone();
+                let has_master = self.settings.privacy.master_salt.is_some();
+                if (has_master || target != PrivacyMode::Off) && pass.is_empty() {
+                    self.status_banner = Some(
+                        self.lang()
+                            .t(
+                                "Inserisci la Master Passphrase (o caricala da file .txt) per applicare.",
+                                "Enter the Master Passphrase (or load a .txt keyfile) to apply.",
+                            )
+                            .into(),
+                    );
+                    return Task::none();
+                }
+                if !has_master && target != PrivacyMode::Off {
+                    let confirm = self.privacy_passphrase_confirm_input.as_str();
+                    if pass != confirm {
+                        self.status_banner = Some(
+                            self.lang()
+                                .t(
+                                    "Le due passphrase non coincidono. Riprova.",
+                                    "Passphrases do not match. Please try again.",
+                                )
+                                .into(),
+                        );
+                        return Task::none();
+                    }
+                }
+                if target == PrivacyMode::Off
+                    && self.settings.privacy.mode != PrivacyMode::Off
+                    && !self.vault_items.is_empty()
+                {
+                    self.privacy_pending_disable = true;
+                    return Task::none();
+                }
+                self.privacy_pending_disable = false;
+                self.send_privacy_ipc(IpcRequest::SetPrivacyMode {
+                    mode: target,
+                    passphrase: pass,
+                    unlock_existing_vault: false,
+                })
+            }
+            Message::PrivacyConfirmDisable { unlock_all } => {
+                let pass = self.privacy_passphrase_input.clone();
+                self.privacy_pending_disable = false;
+                self.send_privacy_ipc(IpcRequest::SetPrivacyMode {
+                    mode: PrivacyMode::Off,
+                    passphrase: pass,
+                    unlock_existing_vault: unlock_all,
+                })
+            }
+            Message::PrivacyCancelDisable => {
+                self.privacy_pending_disable = false;
+                Task::none()
+            }
+            Message::PrivacyToggleChangeMaster => {
+                self.privacy_show_change_master = !self.privacy_show_change_master;
+                if !self.privacy_show_change_master {
+                    self.privacy_change_current_input.clear();
+                    self.privacy_change_new_input.clear();
+                    self.privacy_change_confirm_input.clear();
+                }
+                Task::none()
+            }
+            Message::PrivacyChangeCurrentChanged(s) => {
+                self.privacy_change_current_input = s;
+                Task::none()
+            }
+            Message::PrivacyChangeNewChanged(s) => {
+                self.privacy_change_new_input = s;
+                Task::none()
+            }
+            Message::PrivacyChangeConfirmChanged(s) => {
+                self.privacy_change_confirm_input = s;
+                Task::none()
+            }
+            Message::PrivacySubmitChangeMaster => {
+                let cur = self.privacy_change_current_input.clone();
+                let new_pw = self.privacy_change_new_input.clone();
+                let conf = self.privacy_change_confirm_input.as_str();
+                if cur.is_empty() || new_pw.is_empty() {
+                    self.status_banner = Some(
+                        self.lang()
+                            .t(
+                                "Inserisci sia la Master Passphrase attuale che quella nuova.",
+                                "Enter both current and new Master Passphrase.",
+                            )
+                            .into(),
+                    );
+                    return Task::none();
+                }
+                if new_pw != conf {
+                    self.status_banner = Some(
+                        self.lang()
+                            .t(
+                                "La nuova passphrase e la conferma non coincidono.",
+                                "New passphrase and confirmation do not match.",
+                            )
+                            .into(),
+                    );
+                    return Task::none();
+                }
+                self.send_privacy_ipc(IpcRequest::ChangeMasterPassphrase {
+                    current_passphrase: cur,
+                    new_passphrase: new_pw,
+                })
+            }
+            Message::PrivacyRequestResetMaster => {
+                let pass = self.privacy_passphrase_input.clone();
+                if pass.is_empty() {
+                    self.status_banner = Some(
+                        self.lang()
+                            .t(
+                                "Inserisci prima la Master Passphrase attuale nel campo sopra (o caricala da file) per eliminarla.",
+                                "Enter the current Master Passphrase above (or load keyfile) before deleting it.",
+                            )
+                            .into(),
+                    );
+                    return Task::none();
+                }
+                self.privacy_pending_reset = true;
+                self.privacy_pending_disable = false;
+                Task::none()
+            }
+            Message::PrivacyConfirmResetMaster { unlock_all } => {
+                let pass = self.privacy_passphrase_input.clone();
+                self.privacy_pending_reset = false;
+                self.send_privacy_ipc(IpcRequest::ResetMasterPassphrase {
+                    current_passphrase: pass,
+                    unlock_existing_vault: unlock_all,
+                })
+            }
+            Message::PrivacyCancelResetMaster => {
+                self.privacy_pending_reset = false;
+                Task::none()
+            }
+            Message::PrivacyUnlockSession => {
+                let pass = self.privacy_passphrase_input.clone();
+                if pass.is_empty() {
+                    self.status_banner = Some(
+                        self.lang()
+                            .t(
+                                "Inserisci la Master Passphrase o caricala da file .txt.",
+                                "Enter Master Passphrase or load from .txt file.",
+                            )
+                            .into(),
+                    );
+                    return Task::none();
+                }
+                self.send_privacy_ipc(IpcRequest::UnlockPrivacySession { passphrase: pass })
+            }
+            Message::PrivacyLockSession => {
+                self.privacy_passphrase_input.clear();
+                self.privacy_reveal_names = false;
+                self.vault_item_passwords.clear();
+                self.send_privacy_ipc(IpcRequest::LockPrivacySession)
+            }
+            Message::PrivacyToggleReveal => {
+                if self.privacy_unlocked {
+                    self.privacy_reveal_names = !self.privacy_reveal_names;
+                }
+                Task::none()
+            }
+            Message::VaultItemPasswordChanged(id, pw) => {
+                self.vault_item_passwords.insert(id, pw);
+                Task::none()
+            }
+            Message::VaultUnlockItem(id) => {
+                let item_pw = self
+                    .vault_item_passwords
+                    .remove(&id)
+                    .filter(|s| !s.is_empty());
+                let fallback_pw = if item_pw.is_some() {
+                    item_pw
+                } else if self.privacy_passphrase_input.is_empty() {
+                    None
+                } else {
+                    Some(self.privacy_passphrase_input.clone())
+                };
+                self.send_privacy_ipc(IpcRequest::UnlockVaultItem {
+                    id,
+                    passphrase: fallback_pw,
+                })
+            }
+            Message::VaultUnlockAll => self.send_privacy_ipc(IpcRequest::UnlockAllVault),
+            Message::VaultDeleteItem(id) => {
+                self.vault_item_passwords.remove(&id);
+                self.send_privacy_ipc(IpcRequest::DeleteVaultItem { id })
+            }
+            Message::PrivacyActionDone(Ok(msg)) => {
+                self.privacy_passphrase_input.clear();
+                self.privacy_passphrase_confirm_input.clear();
+                self.privacy_change_current_input.clear();
+                self.privacy_change_new_input.clear();
+                self.privacy_change_confirm_input.clear();
+                self.privacy_show_change_master = false;
+                self.privacy_pending_reset = false;
+                self.status_banner = Some(match msg {
+                    Some(m) => format!("✓ {m}"),
+                    None => self
+                        .lang()
+                        .t(
+                            "Operazione Privacy/Vault completata.",
+                            "Privacy/Vault operation completed.",
+                        )
+                        .into(),
+                });
+                Task::none()
+            }
+            Message::PrivacyActionDone(Err(e)) => {
+                self.status_banner = Some(format!("Privacy/Vault: {e}"));
+                Task::none()
             }
         }
     }
@@ -2016,42 +2520,77 @@ impl CachyAllApp {
             .find(|p| p.bps == self.settings.speed_limit_bps)
             .unwrap_or(SPEED_PRESETS[0]);
 
-        let dl_tab_label = format!("{} ({})", l.t("Download", "Downloads"), self.downloads.len());
+        let dl_tab_label = format!(
+            "{} ({})",
+            l.t("Download", "Downloads"),
+            self.downloads.len()
+        );
         let grab_tab_label = if self.grabber_items.is_empty() {
             "LinkGrabber".to_string()
         } else {
             format!("LinkGrabber ({})", self.grabber_items.len())
         };
 
-        let toolbar = row![
+        let mut toolbar = row![
             button(text(dl_tab_label).size(14))
                 .on_press(Message::SelectTab(ActiveTab::Downloads))
                 .padding([7, 14]),
             button(text(grab_tab_label).size(14))
                 .on_press(Message::SelectTab(ActiveTab::LinkGrabber))
                 .padding([7, 14]),
-            button(text("+ URL").size(14))
-                .on_press(Message::OpenAddUrlModal)
-                .padding([7, 12]),
-            button(text(l.t("Riprendi", "Resume")).size(13))
-                .on_press(Message::ResumeAll)
-                .padding([7, 10]),
-            button(text(l.t("Pausa", "Pause")).size(13))
-                .on_press(Message::PauseAll)
-                .padding([7, 10]),
-            Space::with_width(Length::Fill),
-            text(l.t("Limite:", "Limit:")).size(13),
-            pick_list(SPEED_PRESETS, Some(current_preset), Message::SpeedPresetSelected)
-                .padding([5, 10]),
-            button(text(l.t("Impostazioni", "Settings")).size(13))
-                .on_press(Message::ToggleSettings)
-                .padding([7, 10]),
-            button(text(l.t("Esci", "Quit")).size(13))
-                .on_press(Message::QuitApp)
-                .padding([7, 10]),
         ]
         .spacing(7)
         .align_y(Alignment::Center);
+
+        if !self.vault_items.is_empty() || self.settings.privacy.mode != PrivacyMode::Off {
+            let vault_label = if self.vault_items.is_empty() {
+                "Vault".to_string()
+            } else {
+                format!("Vault ({})", self.vault_items.len())
+            };
+            toolbar = toolbar.push(
+                button(text(vault_label).size(14))
+                    .on_press(Message::SelectTab(ActiveTab::Vault))
+                    .padding([7, 12]),
+            );
+        }
+
+        toolbar = toolbar
+            .push(
+                button(text("+ URL").size(14))
+                    .on_press(Message::OpenAddUrlModal)
+                    .padding([7, 12]),
+            )
+            .push(
+                button(text(l.t("Riprendi", "Resume")).size(13))
+                    .on_press(Message::ResumeAll)
+                    .padding([7, 10]),
+            )
+            .push(
+                button(text(l.t("Pausa", "Pause")).size(13))
+                    .on_press(Message::PauseAll)
+                    .padding([7, 10]),
+            )
+            .push(Space::with_width(Length::Fill))
+            .push(text(l.t("Limite:", "Limit:")).size(13))
+            .push(
+                pick_list(
+                    SPEED_PRESETS,
+                    Some(current_preset),
+                    Message::SpeedPresetSelected,
+                )
+                .padding([5, 10]),
+            )
+            .push(
+                button(text(l.t("Impostazioni", "Settings")).size(13))
+                    .on_press(Message::ToggleSettings)
+                    .padding([7, 10]),
+            )
+            .push(
+                button(text(l.t("Esci", "Quit")).size(13))
+                    .on_press(Message::QuitApp)
+                    .padding([7, 10]),
+            );
 
         let mut body = column![toolbar, horizontal_rule(1)].spacing(10);
 
@@ -2085,14 +2624,18 @@ impl CachyAllApp {
                 ActiveTab::LinkGrabber => {
                     body = body.push(self.view_linkgrabber_tab());
                 }
+                ActiveTab::Vault => {
+                    body = body.push(self.view_vault_tab());
+                }
             }
         }
 
         // Bottom status bar with live free disk space
         let post_choice = PostQueueChoice::from_core(self.post_queue_action);
-        let free_label = cachyall_core::config::free_space_bytes(&self.settings.default_download_dir)
-            .map(|b| format!("{}: {}", l.t("Liberi", "Free"), format_bytes(b)))
-            .unwrap_or_default();
+        let free_label =
+            cachyall_core::config::free_space_bytes(&self.settings.default_download_dir)
+                .map(|b| format!("{}: {}", l.t("Liberi", "Free"), format_bytes(b)))
+                .unwrap_or_default();
         let status_bar = row![
             text(format!(
                 "{}: {}/s",
@@ -2136,6 +2679,67 @@ impl CachyAllApp {
 
     fn view_downloads_tab(&self) -> Element<'_, Message> {
         let mut list_col = column![].spacing(8);
+        if self.settings.privacy.mode != PrivacyMode::Off {
+            let mode_txt = match self.settings.privacy.mode {
+                PrivacyMode::Discreet => "Privacy A1 — Discreto",
+                PrivacyMode::VaultNames => "Privacy A2 — Vault Nomi",
+                PrivacyMode::VaultEncrypted => "Total Privacy B — Vault Cifrato AES-256",
+                PrivacyMode::Off => "",
+            };
+            let mut pbar = row![
+                text(format!(
+                    "{}  •  {}",
+                    mode_txt,
+                    if self.privacy_unlocked {
+                        "Sessione sbloccata"
+                    } else {
+                        "Sessione bloccata"
+                    }
+                ))
+                .size(12)
+                .color(if self.privacy_unlocked {
+                    Color::from_rgb(0.45, 0.9, 0.7)
+                } else {
+                    Color::from_rgb(1.0, 0.72, 0.42)
+                }),
+                Space::with_width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if self.privacy_unlocked {
+                pbar = pbar
+                    .push(
+                        button(
+                            text(if self.privacy_reveal_names {
+                                "Nascondi nomi"
+                            } else {
+                                "Mostra nomi"
+                            })
+                            .size(11),
+                        )
+                        .on_press(Message::PrivacyToggleReveal)
+                        .padding([4, 9]),
+                    )
+                    .push(
+                        button(text("Blocca sessione").size(11))
+                            .on_press(Message::PrivacyLockSession)
+                            .padding([4, 9]),
+                    );
+            } else {
+                pbar = pbar.push(
+                    button(text("Sblocca nel Vault").size(11))
+                        .on_press(Message::SelectTab(ActiveTab::Vault))
+                        .padding([4, 9]),
+                );
+            }
+            list_col = list_col.push(
+                container(pbar)
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(card_style),
+            );
+        }
         let err_count = self
             .downloads
             .iter()
@@ -2153,8 +2757,11 @@ impl CachyAllApp {
                     .color(Color::from_rgb(1.0, 0.62, 0.52)),
                     Space::with_width(Length::Fill),
                     button(
-                        text(self.lang().t("Riprova tutti gli errori", "Retry all errors"))
-                            .size(12)
+                        text(
+                            self.lang()
+                                .t("Riprova tutti gli errori", "Retry all errors")
+                        )
+                        .size(12)
                     )
                     .on_press(Message::RetryErrors)
                     .padding([5, 12]),
@@ -2334,7 +2941,8 @@ impl CachyAllApp {
                 checkbox("SponsorBlock", self.grabber_sponsorblock)
                     .on_toggle(Message::GrabberSponsorBlockToggled),
                 checkbox(
-                    self.lang().t("Sottocartella playlist", "Playlist subfolder"),
+                    self.lang()
+                        .t("Sottocartella playlist", "Playlist subfolder"),
                     self.grabber_playlist_subfolder
                 )
                 .on_toggle(Message::GrabberPlaylistSubfolderToggled),
@@ -2350,7 +2958,8 @@ impl CachyAllApp {
             .align_y(Alignment::Center),
             row![
                 text_input(
-                    self.lang().t("Filtra per titolo o URL...", "Filter by title or URL..."),
+                    self.lang()
+                        .t("Filtra per titolo o URL...", "Filter by title or URL..."),
                     &self.grabber_filter
                 )
                 .on_input(Message::GrabberFilterChanged)
@@ -2402,7 +3011,11 @@ impl CachyAllApp {
                 {
                     continue;
                 }
-                let badge = if item.is_media { "[VIDEO/AUDIO]" } else { "[HTTP]" };
+                let badge = if item.is_media {
+                    "[VIDEO/AUDIO]"
+                } else {
+                    "[HTTP]"
+                };
                 let meta = if let Some(sz) = item.total_size {
                     format_bytes(sz)
                 } else if let Some(dur) = item.duration_secs {
@@ -2416,13 +3029,11 @@ impl CachyAllApp {
                         row![
                             checkbox("", item.selected)
                                 .on_toggle(move |v| Message::GrabberToggleItem(id, v)),
-                            text(badge)
-                                .size(11)
-                                .color(if item.is_media {
-                                    Color::from_rgb(0.45, 0.9, 0.7)
-                                } else {
-                                    Color::from_rgb(0.55, 0.78, 1.0)
-                                }),
+                            text(badge).size(11).color(if item.is_media {
+                                Color::from_rgb(0.45, 0.9, 0.7)
+                            } else {
+                                Color::from_rgb(0.55, 0.78, 1.0)
+                            }),
                             column![
                                 text(&item.filename).size(14),
                                 text(truncate_url(&item.url, 92))
@@ -2444,6 +3055,188 @@ impl CachyAllApp {
         }
 
         col = col.push(scrollable(items_col).height(Length::Fill));
+        col.height(Length::Fill).into()
+    }
+
+    fn view_vault_tab(&self) -> Element<'_, Message> {
+        let mut col = column![].spacing(10);
+
+        // Session unlock/lock bar
+        if !self.privacy_unlocked {
+            let mut unlock_row = row![
+                text("Master Passphrase:").size(13),
+                text_input(
+                    "Inserisci passphrase o carica file .txt...",
+                    &self.privacy_passphrase_input
+                )
+                .secure(true)
+                .on_input(Message::PrivacyPassphraseChanged)
+                .on_submit(Message::PrivacyUnlockSession)
+                .padding(6),
+                button(text("Carica file chiave...").size(12))
+                    .on_press(Message::PrivacyPickKeyfile(KeyfileTarget::MainPassphrase))
+                    .padding([6, 10]),
+                button(text("Sblocca sessione").size(13))
+                    .on_press(Message::PrivacyUnlockSession)
+                    .padding([6, 12]),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if self.settings.privacy.master_salt.is_none() {
+                unlock_row = row![
+                    text("Nessuna Master Passphrase configurata. Apri Impostazioni → Privacy per attivarla.")
+                        .size(13)
+                        .color(Color::from_rgb(0.75, 0.78, 0.85)),
+                    Space::with_width(Length::Fill),
+                    button(text("Apri Privacy").size(12))
+                        .on_press(Message::ToggleSettings)
+                        .padding([5, 10]),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+            }
+
+            col = col.push(
+                container(unlock_row)
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(card_style),
+            );
+        } else {
+            let master_count = self
+                .vault_items
+                .iter()
+                .filter(|v| !v.uses_file_password)
+                .count();
+            let mut bar = row![
+                text("Sessione Privacy sbloccata in RAM")
+                    .size(13)
+                    .color(Color::from_rgb(0.45, 0.9, 0.7)),
+                Space::with_width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if master_count > 0 {
+                bar = bar.push(
+                    button(text(format!("Sblocca tutti ({master_count})")).size(12))
+                        .on_press(Message::VaultUnlockAll)
+                        .padding([6, 12]),
+                );
+            }
+            bar = bar.push(
+                button(text("Blocca sessione").size(12))
+                    .on_press(Message::PrivacyLockSession)
+                    .padding([6, 12]),
+            );
+
+            col = col.push(
+                container(bar)
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(card_style),
+            );
+        }
+
+        let mut list_col = column![].spacing(8);
+        if self.vault_items.is_empty() {
+            list_col = list_col.push(
+                container(
+                    column![
+                        text("Il Vault è vuoto").size(16),
+                        text("I file scaricati in modalità A2 (Vault Nomi) o B (Total Privacy) appariranno qui finché non li sblocchi.")
+                            .size(12)
+                            .color(Color::from_rgb(0.65, 0.68, 0.75)),
+                    ]
+                    .spacing(6)
+                    .align_x(Alignment::Center),
+                )
+                .padding(36)
+                .center_x(Length::Fill),
+            );
+        } else {
+            for item in &self.vault_items {
+                let id = item.id;
+                let badge = if item.content_encrypted {
+                    "[CIFRATO AES-256]"
+                } else {
+                    "[NOME ANONIMO]"
+                };
+                let key_badge = if item.uses_file_password {
+                    "[Password dedicata]"
+                } else {
+                    "[Master]"
+                };
+                let title = match &item.decrypted_name {
+                    Some(real) => format!("{}  →  {}", item.vault_filename, real),
+                    None => item.vault_filename.clone(),
+                };
+
+                let mut actions = row![].spacing(6).align_y(Alignment::Center);
+                if item.uses_file_password {
+                    let pw_val = self
+                        .vault_item_passwords
+                        .get(&id)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    actions = actions.push(
+                        text_input("Password file...", pw_val)
+                            .secure(true)
+                            .on_input(move |s| Message::VaultItemPasswordChanged(id, s))
+                            .on_submit(Message::VaultUnlockItem(id))
+                            .width(Length::Fixed(160.0))
+                            .padding(5),
+                    );
+                }
+                actions = actions
+                    .push(
+                        button(text("Sblocca e ripristina").size(12))
+                            .on_press(Message::VaultUnlockItem(id))
+                            .padding([5, 10]),
+                    )
+                    .push(
+                        button(text("Elimina").size(12))
+                            .on_press(Message::VaultDeleteItem(id))
+                            .padding([5, 10]),
+                    );
+
+                list_col = list_col.push(
+                    container(
+                        column![
+                            row![
+                                text(badge).size(11).color(if item.content_encrypted {
+                                    Color::from_rgb(0.95, 0.65, 0.45)
+                                } else {
+                                    Color::from_rgb(0.55, 0.82, 1.0)
+                                }),
+                                text(key_badge)
+                                    .size(11)
+                                    .color(Color::from_rgb(0.7, 0.75, 0.82)),
+                                text(title).size(14),
+                                Space::with_width(Length::Fill),
+                                actions,
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                            text(format!(
+                                "{}  •  Cartella: {}",
+                                format_bytes(item.size_bytes),
+                                item.dest_dir.display()
+                            ))
+                            .size(11)
+                            .color(Color::from_rgb(0.6, 0.65, 0.72)),
+                        ]
+                        .spacing(5),
+                    )
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(card_style),
+                );
+            }
+        }
+
+        col = col.push(scrollable(list_col).height(Length::Fill));
         col.height(Length::Fill).into()
     }
 
@@ -2561,7 +3354,8 @@ impl CachyAllApp {
                     checkbox("SponsorBlock", draft.sponsorblock_remove)
                         .on_toggle(Message::ConfirmSponsorBlockToggled),
                     checkbox(
-                        self.lang().t("Prefisso data (YYYY-MM-DD)", "Date prefix (YYYY-MM-DD)"),
+                        self.lang()
+                            .t("Prefisso data (YYYY-MM-DD)", "Date prefix (YYYY-MM-DD)"),
                         draft.prefix_upload_date
                     )
                     .on_toggle(Message::ConfirmPrefixDateToggled),
@@ -2624,6 +3418,23 @@ impl CachyAllApp {
                     text_input("Opzionale (SHA256 o MD5)", &draft.checksum)
                         .on_input(Message::ConfirmChecksumChanged)
                         .padding(6),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        if self.settings.privacy.mode == PrivacyMode::VaultEncrypted {
+            content = content.push(
+                row![
+                    text("Password file:").size(13).width(Length::Fixed(105.0)),
+                    text_input(
+                        "Opzionale (vuoto = usa Master Passphrase)",
+                        &draft.file_password
+                    )
+                    .secure(true)
+                    .on_input(Message::ConfirmFilePasswordChanged)
+                    .padding(6),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -2769,6 +3580,16 @@ impl CachyAllApp {
             .on_press(Message::SelectSettingsTab(SettingsTab::Debrid))
             .padding([5, 12]),
             button(
+                text(if self.settings_tab == SettingsTab::Privacy {
+                    "• Privacy"
+                } else {
+                    "Privacy"
+                })
+                .size(13),
+            )
+            .on_press(Message::SelectSettingsTab(SettingsTab::Privacy))
+            .padding([5, 12]),
+            button(
                 text(if self.settings_tab == SettingsTab::Appearance {
                     "• Aspetto"
                 } else {
@@ -2842,9 +3663,7 @@ impl CachyAllApp {
                         row![
                             column![
                                 text(name).size(13),
-                                text(exts)
-                                    .size(10)
-                                    .color(Color::from_rgb(0.55, 0.6, 0.68)),
+                                text(exts).size(10).color(Color::from_rgb(0.55, 0.6, 0.68)),
                             ]
                             .width(Length::Fixed(190.0)),
                             text_input("Usa cartella Catch-All", dest)
@@ -3048,9 +3867,7 @@ impl CachyAllApp {
                         tab_body = tab_body
                             .push(
                                 row![
-                                    text("Endpoint URL:")
-                                        .size(13)
-                                        .width(Length::Fixed(190.0)),
+                                    text("Endpoint URL:").size(13).width(Length::Fixed(190.0)),
                                     text_input(
                                         "https://api.esempio.com/unlock?key={key}&link={url}",
                                         &self.settings_debrid_endpoint
@@ -3069,9 +3886,7 @@ impl CachyAllApp {
                             )
                             .push(
                                 row![
-                                    text("Header Auth:")
-                                        .size(13)
-                                        .width(Length::Fixed(190.0)),
+                                    text("Header Auth:").size(13).width(Length::Fixed(190.0)),
                                     text_input(
                                         "Opzionale, es. Authorization: Bearer {key}",
                                         &self.settings_debrid_auth_header
@@ -3099,17 +3914,300 @@ impl CachyAllApp {
                             );
                     }
                     if let Some(status) = &self.debrid_test_status {
-                        tab_body = tab_body.push(
-                            text(status)
-                                .size(12)
-                                .color(if status.starts_with('✓') {
-                                    Color::from_rgb(0.45, 0.9, 0.68)
-                                } else {
-                                    Color::from_rgb(1.0, 0.6, 0.52)
-                                }),
-                        );
+                        tab_body = tab_body.push(text(status).size(12).color(
+                            if status.starts_with('✓') {
+                                Color::from_rgb(0.45, 0.9, 0.68)
+                            } else {
+                                Color::from_rgb(1.0, 0.6, 0.52)
+                            },
+                        ));
                     }
                 }
+            }
+            SettingsTab::Privacy => {
+                let has_master = self.settings.privacy.master_salt.is_some();
+                let current_mode_str =
+                    PrivacyChoice::from_core(self.settings.privacy.mode).to_string();
+                let session_str = if !has_master {
+                    "Non configurata"
+                } else if self.privacy_unlocked {
+                    "Sbloccata in RAM"
+                } else {
+                    "Bloccata"
+                };
+
+                tab_body = tab_body
+                    .push(
+                        text(format!(
+                            "Stato attuale: {}  •  Sessione: {}  •  Elementi nel Vault: {}",
+                            current_mode_str,
+                            session_str,
+                            self.vault_items.len()
+                        ))
+                        .size(13)
+                        .color(Color::from_rgb(0.55, 0.88, 0.78)),
+                    )
+                    .push(
+                        row![
+                            text("Modalità Privacy:")
+                                .size(13)
+                                .width(Length::Fixed(160.0)),
+                            pick_list(
+                                PRIVACY_CHOICES,
+                                Some(self.settings_privacy_mode),
+                                Message::PrivacyModeSelected
+                            )
+                            .padding([5, 10]),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .push(
+                        row![
+                            text(if has_master {
+                                "Master Passphrase:"
+                            } else {
+                                "Imposta Master:"
+                            })
+                            .size(13)
+                            .width(Length::Fixed(160.0)),
+                            text_input(
+                                if has_master {
+                                    "Inserisci Master Passphrase per confermare..."
+                                } else {
+                                    "Scegli una nuova Master Passphrase..."
+                                },
+                                &self.privacy_passphrase_input
+                            )
+                            .secure(true)
+                            .on_input(Message::PrivacyPassphraseChanged)
+                            .on_submit(Message::PrivacyApplyMode)
+                            .padding(6),
+                            button(text("Carica file chiave...").size(12))
+                                .on_press(Message::PrivacyPickKeyfile(
+                                    KeyfileTarget::MainPassphrase
+                                ))
+                                .padding([6, 10]),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
+
+                if !has_master {
+                    tab_body = tab_body.push(
+                        row![
+                            text("Conferma Master:")
+                                .size(13)
+                                .width(Length::Fixed(160.0)),
+                            text_input(
+                                "Ripeti la Master Passphrase per conferma...",
+                                &self.privacy_passphrase_confirm_input
+                            )
+                            .secure(true)
+                            .on_input(Message::PrivacyPassphraseConfirmChanged)
+                            .on_submit(Message::PrivacyApplyMode)
+                            .padding(6),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
+                }
+
+                let mut action_row = row![
+                    button(text("Applica modalità Privacy").size(13))
+                        .on_press(Message::PrivacyApplyMode)
+                        .padding([6, 14]),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                if has_master {
+                    if self.privacy_unlocked {
+                        action_row = action_row.push(
+                            button(text("Blocca sessione (azzera RAM)").size(12))
+                                .on_press(Message::PrivacyLockSession)
+                                .padding([6, 12]),
+                        );
+                    } else {
+                        action_row = action_row.push(
+                            button(text("Sblocca sessione").size(12))
+                                .on_press(Message::PrivacyUnlockSession)
+                                .padding([6, 12]),
+                        );
+                    }
+                    action_row = action_row
+                        .push(
+                            button(
+                                text(if self.privacy_show_change_master {
+                                    "Chiudi cambio Master"
+                                } else {
+                                    "Cambia Master"
+                                })
+                                .size(12),
+                            )
+                            .on_press(Message::PrivacyToggleChangeMaster)
+                            .padding([6, 12]),
+                        )
+                        .push(
+                            button(text("Elimina Master").size(12))
+                                .on_press(Message::PrivacyRequestResetMaster)
+                                .padding([6, 12]),
+                        );
+                }
+                tab_body = tab_body.push(action_row);
+
+                if has_master && self.privacy_pending_reset {
+                    let master_vault_count = self
+                        .vault_items
+                        .iter()
+                        .filter(|v| !v.uses_file_password)
+                        .count();
+                    let reset_msg = if master_vault_count > 0 {
+                        format!(
+                            "Attenzione: ci sono {master_vault_count} file nel Vault protetti con la Master. Eliminando la Master verranno prima sbloccati e ripristinati tutti, e la Privacy verrà disattivata."
+                        )
+                    } else {
+                        "Confermi di voler eliminare la Master Passphrase? La modalità Privacy verrà disattivata e potrai impostarne una nuova da zero in futuro.".into()
+                    };
+                    tab_body = tab_body.push(
+                        container(
+                            column![
+                                text(reset_msg)
+                                    .size(12)
+                                    .color(Color::from_rgb(1.0, 0.65, 0.52)),
+                                row![
+                                    button(
+                                        text(if master_vault_count > 0 {
+                                            "Sblocca Vault ed elimina Master"
+                                        } else {
+                                            "Conferma elimina Master"
+                                        })
+                                        .size(12),
+                                    )
+                                    .on_press(Message::PrivacyConfirmResetMaster {
+                                        unlock_all: master_vault_count > 0
+                                    })
+                                    .padding([6, 12]),
+                                    button(text("Annulla").size(12))
+                                        .on_press(Message::PrivacyCancelResetMaster)
+                                        .padding([6, 10]),
+                                ]
+                                .spacing(8),
+                            ]
+                            .spacing(8),
+                        )
+                        .padding(10)
+                        .width(Length::Fill)
+                        .style(card_style),
+                    );
+                }
+
+                if has_master && self.privacy_show_change_master {
+                    tab_body = tab_body.push(
+                        container(
+                            column![
+                                text("Cambia Master Passphrase (tutti i file nel Vault protetti con Master verranno ri-cifrati automaticamente):")
+                                    .size(12)
+                                    .color(Color::from_rgb(0.75, 0.85, 0.95)),
+                                row![
+                                    text("Passphrase attuale:")
+                                        .size(12)
+                                        .width(Length::Fixed(150.0)),
+                                    text_input("Master attuale...", &self.privacy_change_current_input)
+                                        .secure(true)
+                                        .on_input(Message::PrivacyChangeCurrentChanged)
+                                        .padding(6),
+                                    button(text("Carica file chiave...").size(11))
+                                        .on_press(Message::PrivacyPickKeyfile(KeyfileTarget::ChangeCurrent))
+                                        .padding([5, 9]),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                                row![
+                                    text("Nuova passphrase:")
+                                        .size(12)
+                                        .width(Length::Fixed(150.0)),
+                                    text_input("Nuova Master...", &self.privacy_change_new_input)
+                                        .secure(true)
+                                        .on_input(Message::PrivacyChangeNewChanged)
+                                        .padding(6),
+                                    button(text("Carica file chiave...").size(11))
+                                        .on_press(Message::PrivacyPickKeyfile(KeyfileTarget::ChangeNew))
+                                        .padding([5, 9]),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                                row![
+                                    text("Conferma nuova:")
+                                        .size(12)
+                                        .width(Length::Fixed(150.0)),
+                                    text_input("Ripeti nuova Master...", &self.privacy_change_confirm_input)
+                                        .secure(true)
+                                        .on_input(Message::PrivacyChangeConfirmChanged)
+                                        .on_submit(Message::PrivacySubmitChangeMaster)
+                                        .padding(6),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                                row![
+                                    button(text("Salva nuova Master Passphrase").size(12))
+                                        .on_press(Message::PrivacySubmitChangeMaster)
+                                        .padding([6, 12]),
+                                    button(text("Annulla").size(12))
+                                        .on_press(Message::PrivacyToggleChangeMaster)
+                                        .padding([6, 10]),
+                                ]
+                                .spacing(8),
+                            ]
+                            .spacing(8),
+                        )
+                        .padding(10)
+                        .width(Length::Fill)
+                        .style(card_style),
+                    );
+                }
+
+                if self.privacy_pending_disable {
+                    tab_body = tab_body.push(
+                        container(
+                            column![
+                                text(format!(
+                                    "Ci sono {} elementi bloccati nel Vault. Come vuoi procedere disattivando la modalità Privacy?",
+                                    self.vault_items.len()
+                                ))
+                                .size(13)
+                                .color(Color::from_rgb(1.0, 0.78, 0.45)),
+                                row![
+                                    button(text("Sblocca e ripristina tutto (con Master)").size(12))
+                                        .on_press(Message::PrivacyConfirmDisable { unlock_all: true })
+                                        .padding([6, 12]),
+                                    button(text("Conserva i Vault bloccati").size(12))
+                                        .on_press(Message::PrivacyConfirmDisable { unlock_all: false })
+                                        .padding([6, 12]),
+                                    button(text("Annulla").size(12))
+                                        .on_press(Message::PrivacyCancelDisable)
+                                        .padding([6, 10]),
+                                ]
+                                .spacing(8),
+                            ]
+                            .spacing(8),
+                        )
+                        .padding(10)
+                        .width(Length::Fill)
+                        .style(card_style),
+                    );
+                }
+
+                tab_body = tab_body.push(
+                    text(
+                        "• A1 (Discreto): maschera nomi in UI e notifiche KDE; ripristina il nome reale al completamento.\n\
+                         • A2 (Vault Nomi): i file completati restano anonimi (ca_*.dat) finché non li sblocchi dal tab Vault.\n\
+                         • B (Total Privacy): cifra anche il contenuto in streaming AES-256-GCM (.cachyvault), con Master Passphrase (o file .txt) oppure password dedicata per singolo file.\n\
+                         • Sicurezza: la passphrase non viene mai salvata su disco; la chiave resta solo in RAM fino a 'Blocca sessione' o 'Esci'."
+                    )
+                    .size(11)
+                    .color(Color::from_rgb(0.62, 0.68, 0.76)),
+                );
             }
             SettingsTab::Appearance => {
                 tab_body = tab_body
@@ -3279,7 +4377,11 @@ impl CachyAllApp {
                 .map(format_duration)
                 .unwrap_or_else(|| "--".into());
             if dl.kind == DownloadKind::Media {
-                format!("{}/s  •  ETA {}  •  yt-dlp", format_bytes(dl.speed_bps), eta)
+                format!(
+                    "{}/s  •  ETA {}  •  yt-dlp",
+                    format_bytes(dl.speed_bps),
+                    eta
+                )
             } else {
                 format!(
                     "{}/s  •  ETA {}  •  {} conn",
@@ -3354,9 +4456,23 @@ impl CachyAllApp {
             String::new()
         };
 
+        let is_masked =
+            self.settings.privacy.mode != PrivacyMode::Off && !self.privacy_reveal_names;
+        let display_filename = if is_masked {
+            let short = &dl.id.to_string()[..6];
+            format!("Elemento #{short}")
+        } else {
+            dl.filename.clone()
+        };
+        let display_dest = if is_masked {
+            "[Protetta]".to_string()
+        } else {
+            dl.dest_dir.display().to_string()
+        };
+
         let mut card_col = column![
             row![
-                text(format!("{kind_tag}{}{prio_tag}", dl.filename)).size(15),
+                text(format!("{kind_tag}{display_filename}{prio_tag}")).size(15),
                 Space::with_width(Length::Fill),
                 actions,
             ]
@@ -3371,18 +4487,14 @@ impl CachyAllApp {
                     .size(12)
                     .color(Color::from_rgb(0.55, 0.85, 0.95)),
             ],
-            text(format!("Destinazione: {}", dl.dest_dir.display()))
+            text(format!("Destinazione: {display_dest}"))
                 .size(11)
                 .color(Color::from_rgb(0.55, 0.58, 0.64)),
         ]
         .spacing(6);
 
         if let Some(err) = &dl.error_message {
-            card_col = card_col.push(
-                text(err)
-                    .size(12)
-                    .color(Color::from_rgb(1.0, 0.55, 0.5)),
-            );
+            card_col = card_col.push(text(err).size(12).color(Color::from_rgb(1.0, 0.55, 0.5)));
         }
 
         container(card_col)
@@ -3414,6 +4526,7 @@ impl CachyAllApp {
                 sponsorblock_remove: false,
                 clip_range: String::new(),
                 prefix_upload_date: false,
+                file_password: String::new(),
             });
         } else {
             let already = self.active_confirm.as_ref().and_then(|d| d.request_id)
@@ -3450,6 +4563,7 @@ impl CachyAllApp {
                 sponsorblock_remove: false,
                 clip_range: String::new(),
                 prefix_upload_date: false,
+                file_password: String::new(),
             });
         }
     }
@@ -3495,6 +4609,22 @@ impl CachyAllApp {
         };
         self.settings_debrid_auth_header = s.debrid.custom_auth_header.clone();
         self.settings_debrid_json_path = s.debrid.custom_json_path.clone();
+        self.settings_privacy_mode = PrivacyChoice::from_core(s.privacy.mode);
+    }
+
+    fn send_privacy_ipc(&self, req: IpcRequest) -> Task<Message> {
+        let sock = self.paths.socket_path.clone();
+        Task::perform(
+            async move {
+                match send_request(&sock, &req).await {
+                    Ok(IpcResponse::Ok { message }) => Ok(message),
+                    Ok(IpcResponse::Error { message }) => Err(message),
+                    Ok(_) => Ok(None),
+                    Err(e) => Err(e.to_string()),
+                }
+            },
+            Message::PrivacyActionDone,
+        )
     }
 
     fn send_ipc(&self, req: IpcRequest) -> Task<Message> {
@@ -3595,7 +4725,10 @@ impl CachyAllApp {
     fn build_tray_tooltip(&self, l: ResolvedLang) -> String {
         if self.downloads.is_empty() {
             return l
-                .t("In attesa — nessun download attivo", "Idle — no active downloads")
+                .t(
+                    "In attesa — nessun download attivo",
+                    "Idle — no active downloads",
+                )
                 .to_string();
         }
         let active = self
@@ -3604,7 +4737,9 @@ impl CachyAllApp {
             .filter(|d| {
                 matches!(
                     d.status,
-                    DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Finalizing
+                    DownloadStatus::Downloading
+                        | DownloadStatus::Probing
+                        | DownloadStatus::Finalizing
                 )
             })
             .count();
@@ -3735,10 +4870,7 @@ fn truncate_url(url: &str, max_chars: usize) -> String {
     let head_len = (max_chars * 2) / 3;
     let tail_len = max_chars.saturating_sub(head_len + 1);
     let head: String = url.chars().take(head_len).collect();
-    let tail: String = url
-        .chars()
-        .skip(total.saturating_sub(tail_len))
-        .collect();
+    let tail: String = url.chars().skip(total.saturating_sub(tail_len)).collect();
     format!("{head}…{tail}")
 }
 

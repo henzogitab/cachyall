@@ -39,9 +39,9 @@ fn make_tray_pixmap() -> Vec<ksni::Icon> {
             let g = (210.0 * (1.0 - t) + 119.0 * t) as u8;
             let b = (160.0 * (1.0 - t) + 204.0 * t) as u8;
 
-            let is_shaft = (x >= 14 && x <= 17) && (y >= 6 && y <= 19);
-            let is_head = y >= 14 && y <= 21 && (x - 15).abs() <= (21 - y);
-            let is_bar = (x >= 8 && x <= 23) && (y >= 24 && y <= 26);
+            let is_shaft = (14..=17).contains(&x) && (6..=19).contains(&y);
+            let is_head = (14..=21).contains(&y) && (x - 15).abs() <= (21 - y);
+            let is_bar = (8..=23).contains(&x) && (24..=26).contains(&y);
 
             if is_shaft || is_head || is_bar {
                 data[idx] = 255;
@@ -159,7 +159,10 @@ pub fn spawn_kde_tray(
     lang: ResolvedLang,
 ) -> ksni::Handle<CachyAllTray> {
     let idle = lang
-        .t("In attesa — nessun download attivo", "Idle — no active downloads")
+        .t(
+            "In attesa — nessun download attivo",
+            "Idle — no active downloads",
+        )
         .to_string();
     let service = ksni::TrayService::new(CachyAllTray {
         tx,

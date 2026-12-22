@@ -4,6 +4,7 @@ pub mod debrid;
 pub mod engine;
 pub mod models;
 pub mod throttle;
+pub mod vault;
 pub mod ytdlp;
 
 pub use config::AppPaths;

@@ -76,16 +76,17 @@ pub fn install_desktop() -> Result<()> {
     std::fs::create_dir_all(&local_bin)?;
 
     // Copy sibling binaries (cachyall, cachyalld, cachyall-host) into ~/.local/bin if running from target/
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(src_dir) = exe.parent() {
-            for bin_name in ["cachyall", "cachyalld", "cachyall-host"] {
-                let src = src_dir.join(bin_name);
-                let dst = local_bin.join(bin_name);
-                if src.exists() && src != dst {
-                    let _ = std::fs::remove_file(&dst);
-                    std::fs::copy(&src, &dst)
-                        .with_context(|| format!("Failed to copy {} to {}", src.display(), dst.display()))?;
-                }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(src_dir) = exe.parent()
+    {
+        for bin_name in ["cachyall", "cachyalld", "cachyall-host"] {
+            let src = src_dir.join(bin_name);
+            let dst = local_bin.join(bin_name);
+            if src.exists() && src != dst {
+                let _ = std::fs::remove_file(&dst);
+                std::fs::copy(&src, &dst).with_context(|| {
+                    format!("Failed to copy {} to {}", src.display(), dst.display())
+                })?;
             }
         }
     }
@@ -127,7 +128,10 @@ pub fn install_desktop() -> Result<()> {
          StartupWMClass=org.cachyall.CachyAll\n",
         bin_path.display()
     );
-    std::fs::write(apps_dir.join("org.cachyall.CachyAll.desktop"), desktop_entry)?;
+    std::fs::write(
+        apps_dir.join("org.cachyall.CachyAll.desktop"),
+        desktop_entry,
+    )?;
 
     Ok(())
 }
@@ -142,12 +146,12 @@ fn resolve_host_binary() -> Result<PathBuf> {
     if Path::new("/usr/bin/cachyall-host").exists() {
         return Ok(PathBuf::from("/usr/bin/cachyall-host"));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("cachyall-host");
-            if sibling.exists() {
-                return Ok(sibling);
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("cachyall-host");
+        if sibling.exists() {
+            return Ok(sibling);
         }
     }
     Ok(Path::new("cachyall-host").to_path_buf())

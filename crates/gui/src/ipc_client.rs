@@ -58,12 +58,12 @@ pub fn ensure_daemon_running(paths: &AppPaths) -> Result<()> {
 }
 
 fn find_sibling_binary(name: &str) -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(name);
-            if candidate.exists() {
-                return candidate;
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join(name);
+        if candidate.exists() {
+            return candidate;
         }
     }
     PathBuf::from(name)
@@ -77,7 +77,10 @@ pub async fn run_event_stream(
     loop {
         match UnixStream::connect(&socket_path).await {
             Ok(mut stream) => {
-                let sub = format!("{}\n", serde_json::to_string(&IpcRequest::Subscribe).unwrap());
+                let sub = format!(
+                    "{}\n",
+                    serde_json::to_string(&IpcRequest::Subscribe).unwrap()
+                );
                 if stream.write_all(sub.as_bytes()).await.is_err() {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     continue;

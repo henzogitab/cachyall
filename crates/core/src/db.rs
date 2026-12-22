@@ -1,10 +1,11 @@
 use crate::config::AppPaths;
 use crate::models::{
     ChunkState, DownloadHeaders, DownloadKind, DownloadRecord, DownloadStatus, MediaOptions,
-    Settings,
+    Settings, VaultRecord,
 };
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use uuid::Uuid;
@@ -19,9 +20,11 @@ impl Database {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path).context("Failed to open SQLite state database")?;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "secure_delete", "ON")?;
 
         conn.execute_batch(
             "
@@ -57,26 +60,57 @@ impl Database {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS vault_items (
+                id TEXT PRIMARY KEY,
+                vault_path TEXT NOT NULL,
+                dest_dir TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                content_encrypted INTEGER NOT NULL DEFAULT 0,
+                uses_file_password INTEGER NOT NULL DEFAULT 0,
+                salt_hex TEXT,
+                nonce_hex TEXT NOT NULL,
+                meta_cipher_hex TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_vault_renames (
+                src_path TEXT PRIMARY KEY,
+                dst_path TEXT NOT NULL
+            );
             ",
         )?;
 
-        // Safe schema migration for existing databases
-        let _ = conn.execute(
-            "ALTER TABLE downloads ADD COLUMN kind TEXT NOT NULL DEFAULT 'http'",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE downloads ADD COLUMN media_options_json TEXT",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE downloads ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE downloads ADD COLUMN expected_checksum TEXT",
-            [],
-        );
+        // Versioned schema migrations using SQLite's native PRAGMA user_version
+        let current_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current_version < 1 {
+            let existing_cols = table_columns(&conn, "downloads")?;
+            if !existing_cols.iter().any(|c| c == "kind") {
+                conn.execute(
+                    "ALTER TABLE downloads ADD COLUMN kind TEXT NOT NULL DEFAULT 'http'",
+                    [],
+                )?;
+            }
+            if !existing_cols.iter().any(|c| c == "media_options_json") {
+                conn.execute(
+                    "ALTER TABLE downloads ADD COLUMN media_options_json TEXT",
+                    [],
+                )?;
+            }
+            if !existing_cols.iter().any(|c| c == "priority") {
+                conn.execute(
+                    "ALTER TABLE downloads ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+            if !existing_cols.iter().any(|c| c == "expected_checksum") {
+                conn.execute(
+                    "ALTER TABLE downloads ADD COLUMN expected_checksum TEXT",
+                    [],
+                )?;
+            }
+            conn.pragma_update(None, "user_version", 1i64)?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -93,13 +127,13 @@ impl Database {
             )
             .optional()?;
 
-        if let Some(raw) = json {
-            if let Ok(mut settings) = serde_json::from_str::<Settings>(&raw) {
-                if settings.categories.is_empty() {
-                    settings.categories = paths.default_categories();
-                }
-                return Ok(settings);
+        if let Some(raw) = json
+            && let Ok(mut settings) = serde_json::from_str::<Settings>(&raw)
+        {
+            if settings.categories.is_empty() {
+                settings.categories = paths.default_categories();
             }
+            return Ok(settings);
         }
 
         Ok(Settings {
@@ -116,6 +150,7 @@ impl Database {
             ytdlp_cookies_browser: None,
             schedule: crate::models::ScheduleConfig::default(),
             debrid: crate::models::DebridConfig::default(),
+            privacy: crate::models::PrivacyConfig::default(),
         })
     }
 
@@ -286,7 +321,10 @@ impl Database {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let id_str = download_id.to_string();
-        tx.execute("DELETE FROM chunks WHERE download_id = ?1", params![&id_str])?;
+        tx.execute(
+            "DELETE FROM chunks WHERE download_id = ?1",
+            params![&id_str],
+        )?;
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO chunks (download_id, chunk_index, start_byte, current_byte, end_byte, done)
@@ -346,4 +384,173 @@ impl Database {
         }
         Ok(list)
     }
+
+    pub fn insert_vault_item(&self, item: &VaultRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO vault_items (
+                id, vault_path, dest_dir, size_bytes, content_encrypted,
+                uses_file_password, salt_hex, nonce_hex, meta_cipher_hex, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(id) DO UPDATE SET
+                vault_path = excluded.vault_path,
+                dest_dir = excluded.dest_dir,
+                size_bytes = excluded.size_bytes,
+                content_encrypted = excluded.content_encrypted,
+                uses_file_password = excluded.uses_file_password,
+                salt_hex = excluded.salt_hex,
+                nonce_hex = excluded.nonce_hex,
+                meta_cipher_hex = excluded.meta_cipher_hex",
+            params![
+                item.id.to_string(),
+                item.vault_path.to_string_lossy().as_ref(),
+                item.dest_dir.to_string_lossy().as_ref(),
+                item.size_bytes as i64,
+                if item.content_encrypted { 1i64 } else { 0i64 },
+                if item.uses_file_password { 1i64 } else { 0i64 },
+                item.salt_hex,
+                item.nonce_hex,
+                item.meta_cipher_hex,
+                item.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_vault_item(&self, id: Uuid) -> Result<Option<VaultRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, vault_path, dest_dir, size_bytes, content_encrypted,
+                        uses_file_password, salt_hex, nonce_hex, meta_cipher_hex, created_at
+                 FROM vault_items WHERE id = ?1",
+                params![id.to_string()],
+                |row| {
+                    let id_str: String = row.get(0)?;
+                    Ok(VaultRecord {
+                        id: Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::new_v4()),
+                        vault_path: PathBuf::from(row.get::<_, String>(1)?),
+                        dest_dir: PathBuf::from(row.get::<_, String>(2)?),
+                        size_bytes: row.get::<_, i64>(3)?.max(0) as u64,
+                        content_encrypted: row.get::<_, i64>(4)? != 0,
+                        uses_file_password: row.get::<_, i64>(5)? != 0,
+                        salt_hex: row.get(6)?,
+                        nonce_hex: row.get(7)?,
+                        meta_cipher_hex: row.get(8)?,
+                        created_at: row.get(9)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_vault_items(&self) -> Result<Vec<VaultRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, vault_path, dest_dir, size_bytes, content_encrypted,
+                    uses_file_password, salt_hex, nonce_hex, meta_cipher_hex, created_at
+             FROM vault_items
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id_str: String = row.get(0)?;
+            Ok(VaultRecord {
+                id: Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::new_v4()),
+                vault_path: PathBuf::from(row.get::<_, String>(1)?),
+                dest_dir: PathBuf::from(row.get::<_, String>(2)?),
+                size_bytes: row.get::<_, i64>(3)?.max(0) as u64,
+                content_encrypted: row.get::<_, i64>(4)? != 0,
+                uses_file_password: row.get::<_, i64>(5)? != 0,
+                salt_hex: row.get(6)?,
+                nonce_hex: row.get(7)?,
+                meta_cipher_hex: row.get(8)?,
+                created_at: row.get(9)?,
+            })
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    pub fn delete_vault_item(&self, id: Uuid) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM vault_items WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically commits updated settings (new Master salt/verifier), all re-encrypted
+    /// Vault metadata records, and the journal of staged `.reenc` renames in one SQLite transaction.
+    pub fn commit_master_rotation(
+        &self,
+        settings: &Settings,
+        items: &[VaultRecord],
+        renames: &[(PathBuf, PathBuf)],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let raw = serde_json::to_string(settings)?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![raw],
+        )?;
+        for item in items {
+            tx.execute(
+                "UPDATE vault_items SET nonce_hex = ?1, meta_cipher_hex = ?2 WHERE id = ?3",
+                params![item.nonce_hex, item.meta_cipher_hex, item.id.to_string()],
+            )?;
+        }
+        for (src, dst) in renames {
+            tx.execute(
+                "INSERT OR REPLACE INTO pending_vault_renames (src_path, dst_path) VALUES (?1, ?2)",
+                params![
+                    src.to_string_lossy().as_ref(),
+                    dst.to_string_lossy().as_ref()
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_pending_vault_renames(&self) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT src_path, dst_path FROM pending_vault_renames")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                PathBuf::from(row.get::<_, String>(0)?),
+                PathBuf::from(row.get::<_, String>(1)?),
+            ))
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    pub fn remove_pending_vault_rename(&self, src: &Path) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM pending_vault_renames WHERE src_path = ?1",
+            params![src.to_string_lossy().as_ref()],
+        )?;
+        Ok(())
+    }
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    let mut cols = Vec::new();
+    for r in rows {
+        cols.push(r?);
+    }
+    Ok(cols)
 }

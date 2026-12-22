@@ -85,7 +85,9 @@ pub async fn unrestrict_link(
         DebridProvider::DebridLink => unrestrict_debrid_link(client, key, raw_url).await.map(Some),
         DebridProvider::TorBox => unrestrict_torbox(client, key, raw_url).await.map(Some),
         DebridProvider::Offcloud => unrestrict_offcloud(client, key, raw_url).await.map(Some),
-        DebridProvider::WorldDebrid => unrestrict_world_debrid(client, key, raw_url).await.map(Some),
+        DebridProvider::WorldDebrid => unrestrict_world_debrid(client, key, raw_url)
+            .await
+            .map(Some),
         DebridProvider::LinkSnappy => unrestrict_linksnappy(client, key, raw_url).await.map(Some),
         DebridProvider::MegaDebrid => unrestrict_mega_debrid(client, key, raw_url).await.map(Some),
         DebridProvider::Deepbrid => unrestrict_deepbrid(client, key, raw_url).await.map(Some),
@@ -279,8 +281,10 @@ pub async fn test_connection(client: &Client, cfg: &DebridConfig) -> Result<Stri
             if ep.is_empty() {
                 return Err(anyhow!("Inserisci l'Endpoint URL del tuo servizio Debrid"));
             }
-            if !ep.starts_with("http://") && !ep.starts_with("https://") {
-                return Err(anyhow!("L'Endpoint deve iniziare con https:// o http://"));
+            if !ep.starts_with("https://") {
+                return Err(anyhow!(
+                    "Per sicurezza l'Endpoint Debrid Custom deve usare https://"
+                ));
             }
             Ok(format!(
                 "Custom Debrid configurato ({} {})",
@@ -320,7 +324,10 @@ async fn unrestrict_real_debrid(
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("Real-Debrid response missing 'download' URL"))?
         .to_string();
-    let filename = val.get("filename").and_then(|v| v.as_str()).map(String::from);
+    let filename = val
+        .get("filename")
+        .and_then(|v| v.as_str())
+        .map(String::from);
     let filesize = val.get("filesize").and_then(|v| v.as_u64());
 
     Ok(DebridUnlocked {
@@ -337,7 +344,11 @@ async fn unrestrict_all_debrid(
 ) -> Result<DebridUnlocked> {
     let resp = client
         .get("https://api.alldebrid.com/v4/link/unlock")
-        .query(&[("agent", "cachyall"), ("apikey", api_key), ("link", raw_url)])
+        .query(&[
+            ("agent", "cachyall"),
+            ("apikey", api_key),
+            ("link", raw_url),
+        ])
         .send()
         .await
         .context("AllDebrid unlock request failed")?;
@@ -397,7 +408,10 @@ async fn unrestrict_premiumize(
         .or_else(|| val.pointer("/content/0/link").and_then(|v| v.as_str()))
         .ok_or_else(|| anyhow!("Premiumize response missing download URL"))?
         .to_string();
-    let filename = val.get("filename").and_then(|v| v.as_str()).map(String::from);
+    let filename = val
+        .get("filename")
+        .and_then(|v| v.as_str())
+        .map(String::from);
     let filesize = val.get("filesize").and_then(|v| v.as_u64());
 
     Ok(DebridUnlocked {
@@ -522,7 +536,10 @@ async fn unrestrict_offcloud(
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("Offcloud response missing 'url'"))?
         .to_string();
-    let filename = val.get("fileName").and_then(|v| v.as_str()).map(String::from);
+    let filename = val
+        .get("fileName")
+        .and_then(|v| v.as_str())
+        .map(String::from);
     let filesize = val.get("fileSize").and_then(|v| v.as_u64());
 
     Ok(DebridUnlocked {
@@ -631,7 +648,10 @@ async fn unrestrict_mega_debrid(
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("Mega-Debrid response missing 'debridLink'"))?
         .to_string();
-    let filename = val.get("filename").and_then(|v| v.as_str()).map(String::from);
+    let filename = val
+        .get("filename")
+        .and_then(|v| v.as_str())
+        .map(String::from);
     let filesize = val.get("size").and_then(|v| v.as_u64());
 
     Ok(DebridUnlocked {
@@ -662,7 +682,10 @@ async fn unrestrict_deepbrid(
         .or_else(|| extract_json_string(&val, "download"))
         .or_else(|| extract_json_string(&val, "data.link"))
         .ok_or_else(|| anyhow!("Deepbrid response missing download URL"))?;
-    let filename = val.get("filename").and_then(|v| v.as_str()).map(String::from);
+    let filename = val
+        .get("filename")
+        .and_then(|v| v.as_str())
+        .map(String::from);
     let filesize = val.get("filesize").and_then(|v| v.as_u64());
 
     Ok(DebridUnlocked {
@@ -680,6 +703,9 @@ async fn unrestrict_custom(
     let ep = cfg.custom_endpoint.trim();
     if ep.is_empty() {
         return Err(anyhow!("Custom Debrid endpoint is empty"));
+    }
+    if !ep.starts_with("https://") {
+        return Err(anyhow!("Custom Debrid endpoint must use https://"));
     }
 
     let key = cfg.api_key.trim();

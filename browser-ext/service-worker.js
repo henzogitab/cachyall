@@ -160,7 +160,7 @@ async function inspectHlsManifest(url) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3000);
     const resp = await fetch(url, {
-      credentials: "include",
+      credentials: "omit",
       signal: controller.signal
     });
     clearTimeout(timer);
@@ -343,12 +343,6 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
 
     const filename = item.filename ? item.filename.split(/[\\/]/).pop() : null;
     const totalBytes = item.totalBytes > 0 ? item.totalBytes : null;
-
-    try {
-      await chrome.downloads.cancel(item.id);
-      await chrome.downloads.erase({ id: item.id });
-    } catch {}
-
     const cookie = await getCookieHeader(url);
 
     try {
@@ -362,8 +356,14 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
         user_agent: navigator.userAgent || null,
         cookie
       });
+      // Cancel browser's native download only AFTER CachyAll confirmed receipt
+      try {
+        await chrome.downloads.cancel(item.id);
+        await chrome.downloads.erase({ id: item.id });
+      } catch {}
     } catch (err) {
-      console.error("CachyAll native messaging failed:", err);
+      console.error("CachyAll native messaging failed, falling back to browser:", err);
+      suggest();
     }
   })();
 

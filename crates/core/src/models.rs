@@ -4,6 +4,58 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum PrivacyMode {
+    #[default]
+    Off,
+    /// A1: Mask names/URLs in UI and notifications during download; restore real filename on completion.
+    Discreet,
+    /// A2: Like Discreet, plus completed files stay anonymized (`ca_<id>.dat`) until unlocked by user.
+    VaultNames,
+    /// B: Full AES-256-GCM content + filename encryption (`ca_<id>.cachyvault`) with Master or per-file password.
+    VaultEncrypted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PrivacyConfig {
+    pub mode: PrivacyMode,
+    #[serde(default)]
+    pub master_salt: Option<String>,
+    #[serde(default)]
+    pub master_verifier: Option<String>,
+    /// PBKDF2-HMAC-SHA256 iteration count (None = legacy 200k; new masters use OWASP 600k).
+    #[serde(default)]
+    pub pbkdf2_iterations: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultRecord {
+    pub id: Uuid,
+    pub vault_path: PathBuf,
+    pub dest_dir: PathBuf,
+    pub size_bytes: u64,
+    pub content_encrypted: bool,
+    pub uses_file_password: bool,
+    pub salt_hex: Option<String>,
+    pub nonce_hex: String,
+    pub meta_cipher_hex: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultSnapshot {
+    pub id: Uuid,
+    pub vault_filename: String,
+    pub dest_dir: PathBuf,
+    pub size_bytes: u64,
+    pub content_encrypted: bool,
+    pub uses_file_password: bool,
+    pub created_at: i64,
+    #[serde(default)]
+    pub decrypted_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DebridProvider {
     #[default]
     None,
@@ -20,7 +72,7 @@ pub enum DebridProvider {
     Custom,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DebridConfig {
     pub provider: DebridProvider,
     pub api_key: String,
@@ -36,6 +88,33 @@ pub struct DebridConfig {
     /// Dot-separated JSON field path for direct download URL (e.g. "data.link")
     #[serde(default)]
     pub custom_json_path: String,
+}
+
+impl std::fmt::Debug for DebridConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DebridConfig")
+            .field("provider", &self.provider)
+            .field(
+                "api_key",
+                &if self.api_key.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("custom_endpoint", &self.custom_endpoint)
+            .field("custom_method", &self.custom_method)
+            .field(
+                "custom_auth_header",
+                &if self.custom_auth_header.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("custom_json_path", &self.custom_json_path)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -119,6 +198,7 @@ impl DownloadKind {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "media" => Self::Media,
@@ -226,6 +306,7 @@ impl DownloadStatus {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "queued" => Self::Queued,
@@ -240,11 +321,21 @@ impl DownloadStatus {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct DownloadHeaders {
     pub cookie: Option<String>,
     pub referer: Option<String>,
     pub user_agent: Option<String>,
+}
+
+impl std::fmt::Debug for DownloadHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DownloadHeaders")
+            .field("cookie", &self.cookie.as_ref().map(|_| "[REDACTED]"))
+            .field("referer", &self.referer)
+            .field("user_agent", &self.user_agent)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -395,9 +486,11 @@ pub struct Settings {
     pub schedule: ScheduleConfig,
     #[serde(default)]
     pub debrid: DebridConfig,
+    #[serde(default)]
+    pub privacy: PrivacyConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AddDownloadParams {
     pub url: String,
     pub filename: Option<String>,
@@ -412,9 +505,27 @@ pub struct AddDownloadParams {
     pub media_options: Option<MediaOptions>,
     #[serde(default)]
     pub expected_checksum: Option<String>,
+    #[serde(default)]
+    pub file_password: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl std::fmt::Debug for AddDownloadParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddDownloadParams")
+            .field("url", &self.url)
+            .field("filename", &self.filename)
+            .field("dest_dir", &self.dest_dir)
+            .field("start_immediately", &self.start_immediately)
+            .field("kind", &self.kind)
+            .field(
+                "file_password",
+                &self.file_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcRequest {
     Ping,
@@ -471,11 +582,115 @@ pub enum IpcRequest {
     TestDebrid {
         config: DebridConfig,
     },
+    SetPrivacyMode {
+        mode: PrivacyMode,
+        passphrase: String,
+        #[serde(default)]
+        unlock_existing_vault: bool,
+    },
+    ChangeMasterPassphrase {
+        current_passphrase: String,
+        new_passphrase: String,
+    },
+    ResetMasterPassphrase {
+        current_passphrase: String,
+        #[serde(default)]
+        unlock_existing_vault: bool,
+    },
+    UnlockPrivacySession {
+        passphrase: String,
+    },
+    LockPrivacySession,
+    ListVault,
+    UnlockVaultItem {
+        id: Uuid,
+        #[serde(default)]
+        passphrase: Option<String>,
+    },
+    UnlockAllVault,
+    DeleteVaultItem {
+        id: Uuid,
+    },
     Shutdown,
+}
+
+impl std::fmt::Debug for IpcRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SetPrivacyMode {
+                mode,
+                unlock_existing_vault,
+                ..
+            } => f
+                .debug_struct("SetPrivacyMode")
+                .field("mode", mode)
+                .field("passphrase", &"[REDACTED]")
+                .field("unlock_existing_vault", unlock_existing_vault)
+                .finish(),
+            Self::ChangeMasterPassphrase { .. } => f
+                .debug_struct("ChangeMasterPassphrase")
+                .field("current_passphrase", &"[REDACTED]")
+                .field("new_passphrase", &"[REDACTED]")
+                .finish(),
+            Self::ResetMasterPassphrase {
+                unlock_existing_vault,
+                ..
+            } => f
+                .debug_struct("ResetMasterPassphrase")
+                .field("current_passphrase", &"[REDACTED]")
+                .field("unlock_existing_vault", unlock_existing_vault)
+                .finish(),
+            Self::UnlockPrivacySession { .. } => f
+                .debug_struct("UnlockPrivacySession")
+                .field("passphrase", &"[REDACTED]")
+                .finish(),
+            Self::UnlockVaultItem { id, .. } => f
+                .debug_struct("UnlockVaultItem")
+                .field("id", id)
+                .field("passphrase", &"[REDACTED]")
+                .finish(),
+            Self::TestDebrid { config } => f
+                .debug_struct("TestDebrid")
+                .field("config", config)
+                .finish(),
+            Self::AddDownload { params } => f
+                .debug_struct("AddDownload")
+                .field("params", params)
+                .finish(),
+            Self::Ping => write!(f, "Ping"),
+            Self::Subscribe => write!(f, "Subscribe"),
+            Self::GetState => write!(f, "GetState"),
+            Self::ProbeUrl { url, .. } => write!(f, "ProbeUrl({url})"),
+            Self::ProbeMedia { url, .. } => write!(f, "ProbeMedia({url})"),
+            Self::GrabLinks { urls, .. } => write!(f, "GrabLinks(count={})", urls.len()),
+            Self::InterceptFromBrowser { payload } => {
+                write!(f, "InterceptFromBrowser({})", payload.url)
+            }
+            Self::DismissConfirmation { request_id } => {
+                write!(f, "DismissConfirmation({request_id})")
+            }
+            Self::Pause { id } => write!(f, "Pause({id})"),
+            Self::Resume { id } => write!(f, "Resume({id})"),
+            Self::Cancel { id } => write!(f, "Cancel({id})"),
+            Self::PauseAll => write!(f, "PauseAll"),
+            Self::ResumeAll => write!(f, "ResumeAll"),
+            Self::RetryErrors => write!(f, "RetryErrors"),
+            Self::UpdateLink { id, .. } => write!(f, "UpdateLink({id})"),
+            Self::UpdateSettings { .. } => write!(f, "UpdateSettings(..)"),
+            Self::SetPriority { id, delta } => write!(f, "SetPriority({id}, {delta})"),
+            Self::SetPostQueueAction { action } => write!(f, "SetPostQueueAction({action:?})"),
+            Self::LockPrivacySession => write!(f, "LockPrivacySession"),
+            Self::ListVault => write!(f, "ListVault"),
+            Self::UnlockAllVault => write!(f, "UnlockAllVault"),
+            Self::DeleteVaultItem { id } => write!(f, "DeleteVaultItem({id})"),
+            Self::Shutdown => write!(f, "Shutdown"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum IpcResponse {
     Ok {
         message: Option<String>,
@@ -489,6 +704,14 @@ pub enum IpcResponse {
         pending_confirmations: Vec<PendingConfirmation>,
         #[serde(default)]
         post_queue_action: PostQueueAction,
+        #[serde(default)]
+        privacy_unlocked: bool,
+        #[serde(default)]
+        vault_items: Vec<VaultSnapshot>,
+    },
+    VaultList {
+        items: Vec<VaultSnapshot>,
+        privacy_unlocked: bool,
     },
     Probe {
         result: ProbeResult,
@@ -527,6 +750,10 @@ pub enum DaemonEvent {
     },
     PostQueueActionUpdated {
         action: PostQueueAction,
+    },
+    VaultUpdated {
+        items: Vec<VaultSnapshot>,
+        privacy_unlocked: bool,
     },
     ShuttingDown,
 }

@@ -1,27 +1,36 @@
+use crate::config::validate_http_url;
 use crate::engine::sanitize_filename;
-use crate::models::{DownloadHeaders, MediaMode, MediaOptions, MediaPlaylistEntry, MediaProbeResult};
+use crate::models::{
+    DownloadHeaders, MediaMode, MediaOptions, MediaPlaylistEntry, MediaProbeResult,
+};
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
-use url::Url;
+use uuid::Uuid;
 
-/// Returns true if the URL is a known media/streaming site or HLS/DASH manifest
-/// that should be handled via `yt-dlp` + `ffmpeg`.
+/// Returns true if the URL is a valid http(s) URL pointing to a known media/streaming site
+/// or an HLS/DASH manifest that should be handled via `yt-dlp` + `ffmpeg`.
 pub fn is_media_url(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains(".m3u8") || lower.contains(".mpd") {
+    let Ok(parsed) = validate_http_url(raw) else {
+        return false;
+    };
+    let path_lower = parsed.path().to_ascii_lowercase();
+    if path_lower.ends_with(".m3u8")
+        || path_lower.ends_with(".mpd")
+        || path_lower.contains(".m3u8/")
+        || path_lower.contains(".mpd/")
+    {
         return true;
     }
 
-    let Ok(parsed) = Url::parse(raw) else {
-        return false;
-    };
     let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
         return false;
     };
@@ -70,7 +79,13 @@ pub fn ffmpeg_version() -> Option<String> {
         .next()?
         .trim()
         .to_string();
-    Some(first.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+    Some(
+        first
+            .split_whitespace()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 pub fn ytdlp_version() -> Option<String> {
@@ -95,16 +110,86 @@ pub fn is_ytdlp_available() -> bool {
     ytdlp_version().is_some()
 }
 
-fn apply_ytdlp_headers(cmd: &mut Command, headers: &DownloadHeaders) {
-    if let Some(ua) = headers.user_agent.as_deref().filter(|s| !s.trim().is_empty()) {
+/// RAII guard for a private 0600 Netscape cookie file passed to yt-dlp via `--cookies`,
+/// avoiding cookie exposure in `/proc/<pid>/cmdline`.
+struct TempCookieFile {
+    path: PathBuf,
+}
+
+impl Drop for TempCookieFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn write_temp_cookie_file(url: &str, cookie_header: &str) -> Option<TempCookieFile> {
+    let parsed = validate_http_url(url).ok()?;
+    let host = parsed.host_str()?.to_string();
+    let secure = if parsed.scheme() == "https" {
+        "TRUE"
+    } else {
+        "FALSE"
+    };
+
+    let uid = unsafe { libc::geteuid() };
+    let base_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
+    let dir = if base_dir.exists() {
+        base_dir
+    } else {
+        std::env::temp_dir()
+    };
+    let path = dir.join(format!("cachyall-cookies-{}.txt", Uuid::new_v4()));
+
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .ok()?;
+
+    let _ = writeln!(file, "# Netscape HTTP Cookie File");
+    for pair in cookie_header.split(';') {
+        let trimmed = pair.trim();
+        if let Some((name, value)) = trimmed.split_once('=') {
+            let name = name.trim();
+            let value = value.trim();
+            if !name.is_empty()
+                && !name.contains(['\t', '\n', '\r'])
+                && !value.contains(['\t', '\n', '\r'])
+            {
+                let _ = writeln!(file, ".{host}\tTRUE\t/\t{secure}\t0\t{name}\t{value}");
+            }
+        }
+    }
+    let _ = file.flush();
+    Some(TempCookieFile { path })
+}
+
+fn apply_ytdlp_headers(
+    cmd: &mut Command,
+    url: &str,
+    headers: &DownloadHeaders,
+) -> Option<TempCookieFile> {
+    if let Some(ua) = headers
+        .user_agent
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         cmd.arg("--user-agent").arg(ua);
     }
     if let Some(referer) = headers.referer.as_deref().filter(|s| !s.trim().is_empty()) {
         cmd.arg("--referer").arg(referer);
     }
-    if let Some(cookie) = headers.cookie.as_deref().filter(|s| !s.trim().is_empty()) {
-        cmd.arg("--add-header").arg(format!("Cookie: {cookie}"));
+    if let Some(cookie) = headers.cookie.as_deref().filter(|s| !s.trim().is_empty())
+        && let Some(tf) = write_temp_cookie_file(url, cookie)
+    {
+        cmd.arg("--cookies").arg(&tf.path);
+        return Some(tf);
     }
+    None
 }
 
 pub async fn probe_media(
@@ -113,6 +198,7 @@ pub async fn probe_media(
     proxy_url: Option<&str>,
     cookies_browser: Option<&str>,
 ) -> Result<MediaProbeResult> {
+    validate_http_url(url)?;
     if !is_ytdlp_available() {
         return Err(anyhow!(
             "yt-dlp non installato. Installalo su CachyOS con: sudo pacman -S yt-dlp"
@@ -124,14 +210,15 @@ pub async fn probe_media(
         .arg("--flat-playlist")
         .arg("--no-warnings")
         .arg("--skip-download");
-    apply_ytdlp_headers(&mut cmd, headers);
+    let _cookie_guard = apply_ytdlp_headers(&mut cmd, url, headers);
     if let Some(browser) = cookies_browser.filter(|s| !s.trim().is_empty()) {
         cmd.arg("--cookies-from-browser").arg(browser);
     }
     if let Some(proxy) = proxy_url.filter(|s| !s.trim().is_empty()) {
         cmd.arg("--proxy").arg(proxy);
     }
-    cmd.arg(url)
+    cmd.arg("--")
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -174,38 +261,36 @@ pub async fn probe_media(
         .map(|d| d.max(0.0) as u64);
 
     let mut entries = Vec::new();
-    if is_playlist {
-        if let Some(arr) = val.get("entries").and_then(|v| v.as_array()) {
-            for item in arr {
-                let entry_url = item
-                    .get("webpage_url")
-                    .or_else(|| item.get("url"))
+    if is_playlist && let Some(arr) = val.get("entries").and_then(|v| v.as_array()) {
+        for item in arr {
+            let entry_url = item
+                .get("webpage_url")
+                .or_else(|| item.get("url"))
+                .and_then(|v| v.as_str())
+                .map(|u| {
+                    if u.starts_with("http") {
+                        u.to_string()
+                    } else if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                        format!("https://www.youtube.com/watch?v={id}")
+                    } else {
+                        u.to_string()
+                    }
+                });
+            if let Some(e_url) = entry_url {
+                let e_title = item
+                    .get("title")
                     .and_then(|v| v.as_str())
-                    .map(|u| {
-                        if u.starts_with("http") {
-                            u.to_string()
-                        } else if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                            format!("https://www.youtube.com/watch?v={id}")
-                        } else {
-                            u.to_string()
-                        }
-                    });
-                if let Some(e_url) = entry_url {
-                    let e_title = item
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("video")
-                        .to_string();
-                    let e_dur = item
-                        .get("duration")
-                        .and_then(|v| v.as_f64())
-                        .map(|d| d.max(0.0) as u64);
-                    entries.push(MediaPlaylistEntry {
-                        url: e_url,
-                        title: e_title,
-                        duration_secs: e_dur,
-                    });
-                }
+                    .unwrap_or("video")
+                    .to_string();
+                let e_dur = item
+                    .get("duration")
+                    .and_then(|v| v.as_f64())
+                    .map(|d| d.max(0.0) as u64);
+                entries.push(MediaPlaylistEntry {
+                    url: e_url,
+                    title: e_title,
+                    duration_secs: e_dur,
+                });
             }
         }
     }
@@ -214,12 +299,11 @@ pub async fn probe_media(
     if let Some(formats) = val.get("formats").and_then(|v| v.as_array()) {
         for f in formats {
             let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
-            if vcodec != "none" {
-                if let Some(h) = f.get("height").and_then(|v| v.as_u64()) {
-                    if h >= 144 {
-                        heights.insert(h as u32);
-                    }
-                }
+            if vcodec != "none"
+                && let Some(h) = f.get("height").and_then(|v| v.as_u64())
+                && h >= 144
+            {
+                heights.insert(h as u32);
             }
         }
     }
@@ -252,6 +336,7 @@ pub struct MediaDownloadOutput {
 /// Runs `yt-dlp` inside a dedicated temporary directory under `partials_dir/<id>/`,
 /// supports `--continue` resume, `--limit-rate`, separate `.srt` subtitles, and `ffmpeg` burned-in
 /// subtitles, returning the completed main file and any sidecar subtitle files.
+#[allow(clippy::too_many_arguments)]
 pub async fn download_media_to_partial_dir(
     url: &str,
     desired_base_name: &str,
@@ -263,6 +348,7 @@ pub async fn download_media_to_partial_dir(
     cookies_browser: Option<&str>,
     progress: MediaDownloadProgress<'_>,
 ) -> Result<Option<MediaDownloadOutput>> {
+    validate_http_url(url)?;
     if !is_ytdlp_available() {
         return Err(anyhow!(
             "yt-dlp non installato. Installalo su CachyOS con: sudo pacman -S yt-dlp"
@@ -290,7 +376,7 @@ pub async fn download_media_to_partial_dir(
         .arg("-o")
         .arg(&output_template);
 
-    apply_ytdlp_headers(&mut cmd, headers);
+    let _cookie_guard = apply_ytdlp_headers(&mut cmd, url, headers);
 
     if let Some(browser) = cookies_browser.filter(|s| !s.trim().is_empty()) {
         cmd.arg("--cookies-from-browser").arg(browser);
@@ -396,7 +482,8 @@ pub async fn download_media_to_partial_dir(
         }
     }
 
-    cmd.arg(url)
+    cmd.arg("--")
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -448,7 +535,9 @@ pub async fn download_media_to_partial_dir(
                         if let Some(dl) = parse_opt_u64(parts[0]) {
                             progress.downloaded.store(dl, Ordering::Relaxed);
                         }
-                        if let Some(tot) = parse_opt_u64(parts[1]).or_else(|| parse_opt_u64(parts[2])) {
+                        if let Some(tot) =
+                            parse_opt_u64(parts[1]).or_else(|| parse_opt_u64(parts[2]))
+                        {
                             progress.total.store(tot, Ordering::Relaxed);
                         }
                         if let Some(spd) = parse_opt_u64(parts[3]) {
@@ -520,14 +609,18 @@ pub async fn download_media_to_partial_dir(
         }));
     }
 
-    let (mut final_file, mut size) = best_file
-        .ok_or_else(|| anyhow!("yt-dlp finished but no output file was found"))?;
+    let (mut final_file, mut size) =
+        best_file.ok_or_else(|| anyhow!("yt-dlp finished but no output file was found"))?;
 
     let sidecar_files = match options.mode {
         MediaMode::VideoSubtitlesSeparate => sub_files,
         MediaMode::VideoSubtitlesBurned => {
-            if let Some(chosen_sub) = pick_preferred_subtitle(&sub_files, options.sub_lang.as_deref()) {
-                final_file = burn_subtitles_ffmpeg(work_dir, &final_file, &chosen_sub, &options.format).await?;
+            if let Some(chosen_sub) =
+                pick_preferred_subtitle(&sub_files, options.sub_lang.as_deref())
+            {
+                final_file =
+                    burn_subtitles_ffmpeg(work_dir, &final_file, &chosen_sub, &options.format)
+                        .await?;
                 size = tokio::fs::metadata(&final_file)
                     .await
                     .map(|m| m.len())
@@ -554,17 +647,17 @@ fn pick_preferred_subtitle(subs: &[PathBuf], preferred_lang: Option<&str>) -> Op
         .map(|s| s.to_ascii_lowercase().contains("it"))
         .unwrap_or(true);
 
-    if want_it {
-        if let Some(it) = subs.iter().find(|p| {
+    if want_it
+        && let Some(it) = subs.iter().find(|p| {
             let n = p
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
             n.contains(".it.") || n.contains(".it-")
-        }) {
-            return Some(it.clone());
-        }
+        })
+    {
+        return Some(it.clone());
     }
     if let Some(en) = subs.iter().find(|p| {
         let n = p
@@ -648,7 +741,10 @@ async fn burn_subtitles_ffmpeg(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let err_line = stderr.lines().last().unwrap_or("ffmpeg subtitle burn-in failed");
+        let err_line = stderr
+            .lines()
+            .last()
+            .unwrap_or("ffmpeg subtitle burn-in failed");
         return Err(anyhow!("ffmpeg: {err_line}"));
     }
 
@@ -672,12 +768,10 @@ fn strip_known_ext(name: &str) -> String {
         if matches!(
             lower.as_str(),
             "mp4" | "mkv" | "webm" | "mp3" | "opus" | "m4a" | "flac" | "m3u8" | "mpd"
-        ) {
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                if !stem.trim().is_empty() {
-                    return stem.to_string();
-                }
-            }
+        ) && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+            && !stem.trim().is_empty()
+        {
+            return stem.to_string();
         }
     }
     name.to_string()

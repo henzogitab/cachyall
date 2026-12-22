@@ -1,12 +1,14 @@
-use crate::config::AppPaths;
+use crate::config::{AppPaths, validate_http_url};
 use crate::db::Database;
 use crate::debrid;
 use crate::models::{
     AddDownloadParams, ChunkState, ConflictPolicy, DaemonEvent, DebridConfig, DebridProvider,
     DownloadHeaders, DownloadKind, DownloadRecord, DownloadSnapshot, DownloadStatus, GrabbedLink,
-    MediaOptions, PostQueueAction, ProbeResult, ScheduleConfig, Settings,
+    PostQueueAction, PrivacyMode, ProbeResult, ScheduleConfig, Settings, VaultRecord,
+    VaultSnapshot,
 };
 use crate::throttle::BandwidthLimiter;
+use crate::vault;
 use crate::ytdlp;
 use anyhow::{Context, Result, anyhow};
 use chrono::{Local, Timelike, Utc};
@@ -28,8 +30,7 @@ use tracing::{error, info, warn};
 use url::Url;
 use uuid::Uuid;
 
-const DEFAULT_USER_AGENT: &str =
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MIN_MULTI_CONN_SIZE: u64 = 512 * 1024; // 512 KiB
 const MIN_STEAL_BYTES: u64 = 512 * 1024; // Steal half of a chunk if >= 512 KiB remains
 const MAX_RETRY_ATTEMPTS: usize = 3;
@@ -56,6 +57,8 @@ pub struct DownloadEngine {
     limiter: Arc<BandwidthLimiter>,
     settings: RwLock<Settings>,
     post_queue_action: RwLock<PostQueueAction>,
+    master_key: RwLock<Option<[u8; 32]>>,
+    file_passwords: Mutex<HashMap<Uuid, String>>,
     entries: Mutex<HashMap<Uuid, DownloadEntry>>,
     events_tx: broadcast::Sender<DaemonEvent>,
     schedule_notify: tokio::sync::Notify,
@@ -81,6 +84,47 @@ impl DownloadEngine {
         paths.ensure_dirs()?;
         let db = Arc::new(Database::open(&paths.db_path)?);
         db.recover_interrupted()?;
+
+        // Crash recovery for interrupted Master Passphrase rotation:
+        // 1. Complete ONLY renames recorded in `pending_vault_renames` (committed atomically with
+        //    the new Master credentials in SQLite).
+        if let Ok(pending_renames) = db.list_pending_vault_renames() {
+            for (src, dst) in pending_renames {
+                if src.exists() {
+                    if let Err(e) = std::fs::rename(&src, &dst) {
+                        warn!(
+                            "Failed to finalize committed vault rotation {}: {}",
+                            src.display(),
+                            e
+                        );
+                        continue;
+                    }
+                    if let Some(parent) = dst.parent()
+                        && let Ok(dir) = std::fs::File::open(parent)
+                    {
+                        let _ = dir.sync_all();
+                    }
+                    info!("Recovered committed vault rotation -> {}", dst.display());
+                }
+                let _ = db.remove_pending_vault_rename(&src);
+            }
+        }
+        // 2. Delete any other orphaned `.cachyvault.reenc` files (left by a crash in Phase 1
+        //    BEFORE the SQLite transaction committed) so original vault files are never overwritten!
+        if let Ok(vault_items) = db.list_vault_items() {
+            for item in vault_items {
+                if item.content_encrypted {
+                    let reenc_path = item.vault_path.with_extension("cachyvault.reenc");
+                    if reenc_path.exists() {
+                        warn!(
+                            "Removing uncommitted orphaned vault temp file {}",
+                            reenc_path.display()
+                        );
+                        let _ = std::fs::remove_file(&reenc_path);
+                    }
+                }
+            }
+        }
 
         let settings = db.load_settings(paths)?;
         std::fs::create_dir_all(&settings.partials_dir)?;
@@ -119,6 +163,8 @@ impl DownloadEngine {
             limiter,
             settings: RwLock::new(settings),
             post_queue_action: RwLock::new(PostQueueAction::None),
+            master_key: RwLock::new(None),
+            file_passwords: Mutex::new(HashMap::new()),
             entries: Mutex::new(map),
             events_tx,
             schedule_notify: tokio::sync::Notify::new(),
@@ -163,9 +209,11 @@ impl DownloadEngine {
         Ok(())
     }
 
-    pub async fn update_settings(&self, new_settings: Settings) -> Result<()> {
+    pub async fn update_settings(&self, mut new_settings: Settings) -> Result<()> {
         std::fs::create_dir_all(&new_settings.partials_dir)?;
         let new_client = build_http_client(new_settings.proxy_url.as_deref())?;
+        // Privacy config can only be mutated via set_privacy_mode (requires Master Passphrase)
+        new_settings.privacy = self.settings.read().await.privacy.clone();
         self.db.save_settings(&new_settings)?;
         self.limiter.set_limit(new_settings.speed_limit_bps);
         *self.client.write().await = new_client;
@@ -174,6 +222,509 @@ impl DownloadEngine {
             settings: new_settings,
         });
         Ok(())
+    }
+
+    pub async fn is_privacy_unlocked(&self) -> bool {
+        self.master_key.read().await.is_some()
+    }
+
+    pub async fn set_privacy_mode(
+        &self,
+        mode: PrivacyMode,
+        passphrase: String,
+        unlock_existing_vault: bool,
+    ) -> Result<()> {
+        let mut settings = self.settings.read().await.clone();
+        let has_master =
+            settings.privacy.master_salt.is_some() && settings.privacy.master_verifier.is_some();
+
+        if has_master {
+            let salt = settings.privacy.master_salt.as_deref().unwrap();
+            let verifier = settings.privacy.master_verifier.as_deref().unwrap();
+            let iters = settings
+                .privacy
+                .pbkdf2_iterations
+                .unwrap_or(vault::PBKDF2_ITERATIONS_LEGACY);
+            let key =
+                vault::verify_master_passphrase_with_iters(&passphrase, salt, verifier, iters)
+                    .map_err(|_| anyhow!("Master Passphrase non valida"))?;
+            *self.master_key.write().await = Some(key);
+        } else if mode != PrivacyMode::Off {
+            let (salt_hex, verifier_hex, key) = vault::init_master_passphrase(&passphrase)?;
+            settings.privacy.master_salt = Some(salt_hex);
+            settings.privacy.master_verifier = Some(verifier_hex);
+            settings.privacy.pbkdf2_iterations = Some(vault::PBKDF2_ITERATIONS_OWASP);
+            *self.master_key.write().await = Some(key);
+        }
+
+        settings.privacy.mode = mode;
+        self.db.save_settings(&settings)?;
+        *self.settings.write().await = settings.clone();
+        self.emit_event(DaemonEvent::SettingsUpdated { settings });
+
+        if mode == PrivacyMode::Off && unlock_existing_vault {
+            let _ = self.unlock_all_vault().await;
+        }
+
+        self.emit_vault_updated().await;
+        Ok(())
+    }
+
+    pub async fn change_master_passphrase(
+        &self,
+        current_passphrase: String,
+        new_passphrase: String,
+    ) -> Result<usize> {
+        if new_passphrase.trim().is_empty() {
+            return Err(anyhow!("La nuova Master Passphrase non può essere vuota"));
+        }
+
+        let mut settings = self.settings.read().await.clone();
+        let (old_salt, old_verifier) = match (
+            &settings.privacy.master_salt,
+            &settings.privacy.master_verifier,
+        ) {
+            (Some(s), Some(v)) => (s.as_str(), v.as_str()),
+            _ => return Err(anyhow!("Nessuna Master Passphrase configurata")),
+        };
+
+        let old_iters = settings
+            .privacy
+            .pbkdf2_iterations
+            .unwrap_or(vault::PBKDF2_ITERATIONS_LEGACY);
+        let old_key = vault::verify_master_passphrase_with_iters(
+            &current_passphrase,
+            old_salt,
+            old_verifier,
+            old_iters,
+        )
+        .map_err(|_| anyhow!("Master Passphrase attuale non valida"))?;
+
+        let (new_salt_hex, new_verifier_hex, new_key) =
+            vault::init_master_passphrase(&new_passphrase)?;
+
+        // Phase 1: Re-encrypt all Master-protected vault files to temporary files in RAM streaming
+        // (zero plaintext on disk) without modifying original files or SQLite yet.
+        let items = self.db.list_vault_items()?;
+        let mut staged_renames: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut updated_records: Vec<VaultRecord> = Vec::new();
+
+        for mut item in items {
+            if item.uses_file_password {
+                continue;
+            }
+            let meta = vault::decrypt_metadata(&old_key, &item.nonce_hex, &item.meta_cipher_hex)
+                .with_context(|| {
+                    format!(
+                        "Impossibile decifrare metadati Vault {}",
+                        item.vault_path.display()
+                    )
+                })?;
+
+            if item.content_encrypted && item.vault_path.exists() {
+                let tmp_enc = item.vault_path.with_extension("cachyvault.reenc");
+                let src = item.vault_path.clone();
+                let te = tmp_enc.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    vault::reencrypt_file_streaming(&src, &te, &old_key, &new_key)
+                })
+                .await
+                .map_err(|e| anyhow!("Re-encryption task failed: {e}"))?;
+
+                if let Err(e) = res {
+                    for (tmp, _) in &staged_renames {
+                        let _ = tokio::fs::remove_file(tmp).await;
+                    }
+                    let _ = tokio::fs::remove_file(&tmp_enc).await;
+                    return Err(e);
+                }
+                staged_renames.push((tmp_enc, item.vault_path.clone()));
+            }
+
+            let (new_nonce_hex, new_meta_cipher_hex) = vault::encrypt_metadata(&new_key, &meta)?;
+            item.nonce_hex = new_nonce_hex;
+            item.meta_cipher_hex = new_meta_cipher_hex;
+            updated_records.push(item);
+        }
+
+        let migrated = updated_records.len();
+        settings.privacy.master_salt = Some(new_salt_hex);
+        settings.privacy.master_verifier = Some(new_verifier_hex);
+        settings.privacy.pbkdf2_iterations = Some(vault::PBKDF2_ITERATIONS_OWASP);
+
+        // Phase 2: Commit new Master credentials + all Vault metadata + rename journal in one SQLite tx
+        if let Err(e) = self
+            .db
+            .commit_master_rotation(&settings, &updated_records, &staged_renames)
+        {
+            for (tmp, _) in &staged_renames {
+                let _ = tokio::fs::remove_file(tmp).await;
+            }
+            return Err(e);
+        }
+
+        // Phase 3: Atomically replace each .cachyvault file, sync parent dir, and clear journal entry
+        for (tmp, target) in staged_renames {
+            tokio::fs::rename(&tmp, &target).await?;
+            if let Some(parent) = target.parent()
+                && let Ok(dir) = std::fs::File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
+            let _ = self.db.remove_pending_vault_rename(&tmp);
+        }
+
+        *self.master_key.write().await = Some(new_key);
+        *self.settings.write().await = settings.clone();
+        self.emit_event(DaemonEvent::SettingsUpdated { settings });
+        self.emit_vault_updated().await;
+        Ok(migrated)
+    }
+
+    pub async fn reset_master_passphrase(
+        &self,
+        current_passphrase: String,
+        unlock_existing_vault: bool,
+    ) -> Result<usize> {
+        let mut settings = self.settings.read().await.clone();
+        let (salt, verifier) = match (
+            &settings.privacy.master_salt,
+            &settings.privacy.master_verifier,
+        ) {
+            (Some(s), Some(v)) => (s.as_str(), v.as_str()),
+            _ => return Err(anyhow!("Nessuna Master Passphrase configurata")),
+        };
+
+        let iters = settings
+            .privacy
+            .pbkdf2_iterations
+            .unwrap_or(vault::PBKDF2_ITERATIONS_LEGACY);
+        let key =
+            vault::verify_master_passphrase_with_iters(&current_passphrase, salt, verifier, iters)
+                .map_err(|_| anyhow!("Master Passphrase attuale non valida"))?;
+
+        // Put verified key in RAM briefly if we need to unlock existing master-protected items
+        *self.master_key.write().await = Some(key);
+
+        let master_items_count = self
+            .db
+            .list_vault_items()?
+            .iter()
+            .filter(|i| !i.uses_file_password)
+            .count();
+
+        let unlocked = if master_items_count > 0 {
+            if !unlock_existing_vault {
+                return Err(anyhow!(
+                    "Ci sono {master_items_count} elementi nel Vault protetti con la Master: sbloccali prima di eliminarla"
+                ));
+            }
+            self.unlock_all_vault().await?
+        } else {
+            0
+        };
+
+        // Zero key in RAM and wipe master credentials from settings
+        {
+            let mut guard = self.master_key.write().await;
+            if let Some(ref mut k) = *guard {
+                k.fill(0);
+            }
+            *guard = None;
+        }
+
+        settings.privacy.mode = PrivacyMode::Off;
+        settings.privacy.master_salt = None;
+        settings.privacy.master_verifier = None;
+        settings.privacy.pbkdf2_iterations = None;
+        self.db.save_settings(&settings)?;
+        *self.settings.write().await = settings.clone();
+        self.emit_event(DaemonEvent::SettingsUpdated { settings });
+        self.emit_vault_updated().await;
+        Ok(unlocked)
+    }
+
+    pub async fn unlock_privacy_session(&self, passphrase: String) -> Result<()> {
+        let privacy = self.settings.read().await.privacy.clone();
+        let (salt, verifier) = match (&privacy.master_salt, &privacy.master_verifier) {
+            (Some(s), Some(v)) => (s.as_str(), v.as_str()),
+            _ => return Err(anyhow!("Nessuna Master Passphrase configurata")),
+        };
+        let iters = privacy
+            .pbkdf2_iterations
+            .unwrap_or(vault::PBKDF2_ITERATIONS_LEGACY);
+        let key = vault::verify_master_passphrase_with_iters(&passphrase, salt, verifier, iters)
+            .map_err(|_| anyhow!("Master Passphrase non valida"))?;
+        *self.master_key.write().await = Some(key);
+        self.emit_vault_updated().await;
+        Ok(())
+    }
+
+    pub async fn lock_privacy_session(&self) {
+        let mut guard = self.master_key.write().await;
+        if let Some(ref mut k) = *guard {
+            k.fill(0);
+        }
+        *guard = None;
+        drop(guard);
+        self.emit_vault_updated().await;
+    }
+
+    pub async fn list_vault(&self) -> Result<Vec<VaultSnapshot>> {
+        let records = self.db.list_vault_items()?;
+        let master = *self.master_key.read().await;
+        let mut out = Vec::with_capacity(records.len());
+        for r in records {
+            let vault_filename = r
+                .vault_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("vault_item")
+                .to_string();
+            let decrypted_name = if !r.uses_file_password {
+                master.and_then(|k| {
+                    vault::decrypt_metadata(&k, &r.nonce_hex, &r.meta_cipher_hex)
+                        .ok()
+                        .map(|m| m.original_filename)
+                })
+            } else {
+                None
+            };
+            out.push(VaultSnapshot {
+                id: r.id,
+                vault_filename,
+                dest_dir: r.dest_dir,
+                size_bytes: r.size_bytes,
+                content_encrypted: r.content_encrypted,
+                uses_file_password: r.uses_file_password,
+                created_at: r.created_at,
+                decrypted_name,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn emit_vault_updated(&self) {
+        if let Ok(items) = self.list_vault().await {
+            let unlocked = self.is_privacy_unlocked().await;
+            self.emit_event(DaemonEvent::VaultUpdated {
+                items,
+                privacy_unlocked: unlocked,
+            });
+        }
+    }
+
+    pub async fn unlock_vault_item(&self, id: Uuid, passphrase: Option<String>) -> Result<PathBuf> {
+        let item = self
+            .db
+            .get_vault_item(id)?
+            .ok_or_else(|| anyhow!("Elemento Vault non trovato"))?;
+
+        let (key, meta) = if item.uses_file_password {
+            let pw = passphrase
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Inserisci la password dedicata di questo file"))?;
+            let salt_hex = item
+                .salt_hex
+                .as_deref()
+                .ok_or_else(|| anyhow!("Salt mancante per file cifrato"))?;
+            let salt_vec = vault::hex_decode(salt_hex)?;
+            if salt_vec.len() != 16 {
+                return Err(anyhow!("Salt non valido"));
+            }
+            let mut salt = [0u8; 16];
+            salt.copy_from_slice(&salt_vec);
+            // Try OWASP 600k first, then fallback to legacy 200k for older per-file vault items
+            let key_owasp =
+                vault::derive_key_with_iters(&pw, &salt, vault::PBKDF2_ITERATIONS_OWASP);
+            if let Ok(m) =
+                vault::decrypt_metadata(&key_owasp, &item.nonce_hex, &item.meta_cipher_hex)
+            {
+                (key_owasp, m)
+            } else {
+                let key_legacy =
+                    vault::derive_key_with_iters(&pw, &salt, vault::PBKDF2_ITERATIONS_LEGACY);
+                let m =
+                    vault::decrypt_metadata(&key_legacy, &item.nonce_hex, &item.meta_cipher_hex)
+                        .map_err(|_| anyhow!("Password errata o metadati danneggiati"))?;
+                (key_legacy, m)
+            }
+        } else {
+            let k = if let Some(k) = *self.master_key.read().await {
+                k
+            } else if let Some(pw) = passphrase.filter(|s| !s.is_empty()) {
+                self.unlock_privacy_session(pw).await?;
+                self.master_key
+                    .read()
+                    .await
+                    .ok_or_else(|| anyhow!("Sessione bloccata"))?
+            } else {
+                return Err(anyhow!(
+                    "Sessione Privacy bloccata: inserisci la Master Passphrase"
+                ));
+            };
+            let m = vault::decrypt_metadata(&k, &item.nonce_hex, &item.meta_cipher_hex)
+                .map_err(|_| anyhow!("Password errata o metadati danneggiati"))?;
+            (k, m)
+        };
+
+        let conflict_policy = self.settings.read().await.conflict_policy;
+        let final_path = if item.content_encrypted {
+            tokio::fs::create_dir_all(&item.dest_dir).await?;
+            let target =
+                resolve_dest_path(&item.dest_dir, &meta.original_filename, conflict_policy);
+            let src = item.vault_path.clone();
+            let dst = target.clone();
+            tokio::task::spawn_blocking(move || vault::decrypt_file_streaming(&src, &dst, &key))
+                .await
+                .map_err(|e| anyhow!("Decryption task failed: {e}"))??;
+            let _ = tokio::fs::remove_file(&item.vault_path).await;
+            target
+        } else {
+            finalize_part_file(
+                &item.vault_path,
+                &item.dest_dir,
+                &meta.original_filename,
+                conflict_policy,
+            )
+            .await?
+        };
+
+        // Zero-history: remove unlocked item from vault_items immediately
+        self.db.delete_vault_item(id)?;
+        self.emit_vault_updated().await;
+        info!("Unlocked vault item -> {}", final_path.display());
+        Ok(final_path)
+    }
+
+    pub async fn unlock_all_vault(&self) -> Result<usize> {
+        let items = self.db.list_vault_items()?;
+        let mut count = 0usize;
+        for item in items {
+            if !item.uses_file_password && self.unlock_vault_item(item.id, None).await.is_ok() {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub async fn delete_vault_item(&self, id: Uuid) -> Result<()> {
+        if let Some(item) = self.db.get_vault_item(id)? {
+            let _ = tokio::fs::remove_file(&item.vault_path).await;
+        }
+        self.db.delete_vault_item(id)?;
+        self.emit_vault_updated().await;
+        Ok(())
+    }
+
+    async fn finalize_with_privacy(
+        &self,
+        src_path: &Path,
+        dest_dir: &Path,
+        original_filename: &str,
+        download_id: Uuid,
+        conflict_policy: ConflictPolicy,
+    ) -> Result<(PathBuf, bool)> {
+        let privacy_mode = self.settings.read().await.privacy.mode;
+        let file_pw = self
+            .file_passwords
+            .lock()
+            .await
+            .remove(&download_id)
+            .filter(|s| !s.is_empty());
+
+        match privacy_mode {
+            PrivacyMode::Off | PrivacyMode::Discreet => {
+                let p = finalize_part_file(src_path, dest_dir, original_filename, conflict_policy)
+                    .await?;
+                Ok((p, false))
+            }
+            PrivacyMode::VaultNames => {
+                let key = self.master_key.read().await.ok_or_else(|| {
+                    anyhow!("Sessione Privacy bloccata: sblocca per salvare nel Vault")
+                })?;
+                let vault_id = Uuid::new_v4();
+                let short = &vault_id.to_string()[..8];
+                let anon_name = format!("ca_{short}.dat");
+                let vault_path =
+                    finalize_part_file(src_path, dest_dir, &anon_name, ConflictPolicy::Rename)
+                        .await?;
+                let size_bytes = tokio::fs::metadata(&vault_path)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let (nonce_hex, meta_cipher_hex) = vault::encrypt_metadata(
+                    &key,
+                    &vault::VaultMetadata {
+                        original_filename: original_filename.to_string(),
+                    },
+                )?;
+                let rec = VaultRecord {
+                    id: vault_id,
+                    vault_path: vault_path.clone(),
+                    dest_dir: dest_dir.to_path_buf(),
+                    size_bytes,
+                    content_encrypted: false,
+                    uses_file_password: false,
+                    salt_hex: None,
+                    nonce_hex,
+                    meta_cipher_hex,
+                    created_at: Utc::now().timestamp_millis(),
+                };
+                self.db.insert_vault_item(&rec)?;
+                self.emit_vault_updated().await;
+                Ok((vault_path, true))
+            }
+            PrivacyMode::VaultEncrypted => {
+                let (key, uses_file_password, salt, salt_hex) = if let Some(pw) = file_pw {
+                    let s: [u8; 16] = vault::random_bytes()?;
+                    let k = vault::derive_key(&pw, &s);
+                    (k, true, s, Some(vault::hex_encode(&s)))
+                } else {
+                    let k = self.master_key.read().await.ok_or_else(|| {
+                        anyhow!("Sessione Privacy bloccata: sblocca per cifrare nel Vault")
+                    })?;
+                    (k, false, [0u8; 16], None)
+                };
+
+                tokio::fs::create_dir_all(dest_dir).await?;
+                let vault_id = Uuid::new_v4();
+                let short = &vault_id.to_string()[..8];
+                let anon_name = format!("ca_{short}.cachyvault");
+                let vault_path = resolve_dest_path(dest_dir, &anon_name, ConflictPolicy::Rename);
+
+                let src = src_path.to_path_buf();
+                let dst = vault_path.clone();
+                let plain_bytes = tokio::task::spawn_blocking(move || {
+                    vault::encrypt_file_streaming(&src, &dst, &key, uses_file_password, &salt)
+                })
+                .await
+                .map_err(|e| anyhow!("Encryption task failed: {e}"))??;
+                let _ = tokio::fs::remove_file(src_path).await;
+
+                let (nonce_hex, meta_cipher_hex) = vault::encrypt_metadata(
+                    &key,
+                    &vault::VaultMetadata {
+                        original_filename: original_filename.to_string(),
+                    },
+                )?;
+                let rec = VaultRecord {
+                    id: vault_id,
+                    vault_path: vault_path.clone(),
+                    dest_dir: dest_dir.to_path_buf(),
+                    size_bytes: plain_bytes,
+                    content_encrypted: true,
+                    uses_file_password,
+                    salt_hex,
+                    nonce_hex,
+                    meta_cipher_hex,
+                    created_at: Utc::now().timestamp_millis(),
+                };
+                self.db.insert_vault_item(&rec)?;
+                self.emit_vault_updated().await;
+                Ok((vault_path, true))
+            }
+        }
     }
 
     async fn http_client(&self) -> Client {
@@ -230,6 +781,7 @@ impl DownloadEngine {
     }
 
     pub async fn probe_url(&self, url: &str, headers: &DownloadHeaders) -> Result<ProbeResult> {
+        validate_http_url(url)?;
         let client = self.http_client().await;
 
         // If a Debrid provider is configured and this is a supported filehoster, unlock it first!
@@ -264,7 +816,8 @@ impl DownloadEngine {
             Ok(r) if r.status().is_success() => {
                 let has_cd = r.headers().contains_key(CONTENT_DISPOSITION);
                 let has_len = r.headers().contains_key(CONTENT_LENGTH);
-                let looks_dynamic = is_dynamic_script_url(r.url().as_str()) || r.url().query().is_some();
+                let looks_dynamic =
+                    is_dynamic_script_url(r.url().as_str()) || r.url().query().is_some();
                 // Many PHP/dynamic download endpoints omit Content-Disposition or Content-Length on HEAD
                 !has_cd && (!has_len || looks_dynamic)
             }
@@ -327,12 +880,10 @@ impl DownloadEngine {
             if let Some(cr) = resp_headers
                 .get(CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
+                && let Some(total_str) = cr.rsplit('/').next()
+                && let Ok(parsed) = total_str.parse::<u64>()
             {
-                if let Some(total_str) = cr.rsplit('/').next() {
-                    if let Ok(parsed) = total_str.parse::<u64>() {
-                        total_size = Some(parsed);
-                    }
-                }
+                total_size = Some(parsed);
             }
         }
 
@@ -368,6 +919,7 @@ impl DownloadEngine {
     }
 
     pub async fn add_download(self: &Arc<Self>, params: AddDownloadParams) -> Result<Uuid> {
+        validate_http_url(&params.url)?;
         let settings = self.settings.read().await.clone();
         std::fs::create_dir_all(&settings.partials_dir)?;
 
@@ -449,6 +1001,10 @@ impl DownloadEngine {
             cancel_tx: tx,
         });
 
+        if let Some(pw) = params.file_password.filter(|s| !s.is_empty()) {
+            self.file_passwords.lock().await.insert(id, pw);
+        }
+
         self.entries
             .lock()
             .await
@@ -479,22 +1035,22 @@ impl DownloadEngine {
     pub async fn resume(self: &Arc<Self>, id: Uuid) -> Result<()> {
         {
             let mut entries = self.entries.lock().await;
-            if let Some(entry) = entries.get_mut(&id) {
-                if matches!(
+            if let Some(entry) = entries.get_mut(&id)
+                && matches!(
                     entry.record.status,
                     DownloadStatus::Paused | DownloadStatus::Error | DownloadStatus::LinkExpired
-                ) {
-                    entry.record.status = DownloadStatus::Queued;
-                    entry.record.error_message = None;
-                    entry.metrics.cancel_flag.store(false, Ordering::SeqCst);
-                    let _ = entry.metrics.cancel_tx.send(false);
-                    self.db.update_download_progress(
-                        id,
-                        entry.metrics.downloaded.load(Ordering::Relaxed),
-                        DownloadStatus::Queued,
-                        None,
-                    )?;
-                }
+                )
+            {
+                entry.record.status = DownloadStatus::Queued;
+                entry.record.error_message = None;
+                entry.metrics.cancel_flag.store(false, Ordering::SeqCst);
+                let _ = entry.metrics.cancel_tx.send(false);
+                self.db.update_download_progress(
+                    id,
+                    entry.metrics.downloaded.load(Ordering::Relaxed),
+                    DownloadStatus::Queued,
+                    None,
+                )?;
             }
         }
         self.schedule_next().await;
@@ -515,6 +1071,7 @@ impl DownloadEngine {
         };
 
         // Zero-history policy: remove immediately from SQLite and delete .part file/dir
+        self.file_passwords.lock().await.remove(&id);
         self.db.delete_download(id)?;
         if let Some(part_path) = removed {
             if part_path.is_dir() {
@@ -589,6 +1146,7 @@ impl DownloadEngine {
         new_url: String,
         headers: Option<DownloadHeaders>,
     ) -> Result<()> {
+        validate_http_url(&new_url)?;
         {
             let mut entries = self.entries.lock().await;
             let entry = entries
@@ -609,6 +1167,8 @@ impl DownloadEngine {
     }
 
     pub async fn shutdown(&self) {
+        self.lock_privacy_session().await;
+        self.file_passwords.lock().await.clear();
         let _ = self.pause_all().await;
         // Brief grace window for active workers to flush their chunk progress to SQLite
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -692,11 +1252,9 @@ impl DownloadEngine {
                 {
                     sleep_inhibitor = Some(child);
                 }
-            } else if !has_active {
-                if let Some(mut child) = sleep_inhibitor.take() {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                }
+            } else if !has_active && let Some(mut child) = sleep_inhibitor.take() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
             }
 
             self.emit_event(DaemonEvent::Snapshot {
@@ -783,7 +1341,11 @@ impl DownloadEngine {
         }
     }
 
-    pub async fn grab_links(&self, urls: Vec<String>, headers: DownloadHeaders) -> Vec<GrabbedLink> {
+    pub async fn grab_links(
+        &self,
+        urls: Vec<String>,
+        headers: DownloadHeaders,
+    ) -> Vec<GrabbedLink> {
         let (proxy_url, cookies_browser) = {
             let s = self.settings.read().await;
             (s.proxy_url.clone(), s.ytdlp_cookies_browser.clone())
@@ -1002,25 +1564,40 @@ impl DownloadEngine {
                     None
                 };
 
-                let conflict_policy = self.settings.read().await.conflict_policy;
-                match finalize_part_file(
-                    &record.part_path,
-                    &record.dest_dir,
-                    &record.filename,
-                    conflict_policy,
-                )
-                .await
+                let (conflict_policy, privacy_mode) = {
+                    let s = self.settings.read().await;
+                    (s.conflict_policy, s.privacy.mode)
+                };
+                match self
+                    .finalize_with_privacy(
+                        &record.part_path,
+                        &record.dest_dir,
+                        &record.filename,
+                        id,
+                        conflict_policy,
+                    )
+                    .await
                 {
-                    Ok(final_path) => {
+                    Ok((final_path, _in_vault)) => {
                         let total = metrics.downloaded.load(Ordering::Relaxed);
                         // Zero-history policy: delete from SQLite and active map immediately!
                         let _ = self.db.delete_download(id);
                         self.entries.lock().await.remove(&id);
 
-                        info!("Completed download {} -> {}", record.filename, final_path.display());
+                        let notif_name = if privacy_mode == PrivacyMode::Off {
+                            info!(
+                                "Completed download {} -> {}",
+                                record.filename,
+                                final_path.display()
+                            );
+                            record.filename.clone()
+                        } else {
+                            info!("Completed protected download -> {}", final_path.display());
+                            "File protetto".into()
+                        };
                         self.emit_event(DaemonEvent::DownloadCompleted {
                             id,
-                            filename: record.filename.clone(),
+                            filename: notif_name,
                             dest_path: final_path,
                             total_bytes: total,
                             checksum_verified,
@@ -1071,7 +1648,7 @@ impl DownloadEngine {
                 s.conflict_policy,
             )
         };
-        let options = record.media_options.clone().unwrap_or_else(MediaOptions::default);
+        let options = record.media_options.clone().unwrap_or_default();
         let mut cancel_rx = metrics.cancel_tx.subscribe();
         metrics.active_chunks.store(1, Ordering::Relaxed);
 
@@ -1124,25 +1701,30 @@ impl DownloadEngine {
                     .and_then(|n| n.to_str())
                     .unwrap_or(&record.filename)
                     .to_string();
-                match finalize_part_file(
-                    &output.main_file,
-                    &record.dest_dir,
-                    &final_name,
-                    conflict_policy,
-                )
-                .await
+                let privacy_mode = self.settings.read().await.privacy.mode;
+                match self
+                    .finalize_with_privacy(
+                        &output.main_file,
+                        &record.dest_dir,
+                        &final_name,
+                        id,
+                        conflict_policy,
+                    )
+                    .await
                 {
-                    Ok(final_path) => {
+                    Ok((final_path, in_vault)) => {
                         // Also move any sidecar subtitle files (.srt/.vtt) right beside the video
-                        for sidecar in &output.sidecar_files {
-                            if let Some(sname) = sidecar.file_name().and_then(|n| n.to_str()) {
-                                let _ = finalize_part_file(
-                                    sidecar,
-                                    &record.dest_dir,
-                                    sname,
-                                    conflict_policy,
-                                )
-                                .await;
+                        if !in_vault {
+                            for sidecar in &output.sidecar_files {
+                                if let Some(sname) = sidecar.file_name().and_then(|n| n.to_str()) {
+                                    let _ = finalize_part_file(
+                                        sidecar,
+                                        &record.dest_dir,
+                                        sname,
+                                        conflict_policy,
+                                    )
+                                    .await;
+                                }
                             }
                         }
                         let _ = tokio::fs::remove_dir_all(&record.part_path).await;
@@ -1150,14 +1732,20 @@ impl DownloadEngine {
                         let _ = self.db.delete_download(id);
                         self.entries.lock().await.remove(&id);
 
-                        info!(
-                            "Completed media download {} -> {}",
-                            final_name,
-                            final_path.display()
-                        );
+                        let notif_name = if privacy_mode == PrivacyMode::Off {
+                            info!(
+                                "Completed media download {} -> {}",
+                                final_name,
+                                final_path.display()
+                            );
+                            final_name
+                        } else {
+                            info!("Completed protected media -> {}", final_path.display());
+                            "File protetto".into()
+                        };
                         self.emit_event(DaemonEvent::DownloadCompleted {
                             id,
-                            filename: final_name,
+                            filename: notif_name,
                             dest_path: final_path,
                             total_bytes: total,
                             checksum_verified: None,
@@ -1231,9 +1819,7 @@ impl DownloadEngine {
             e.record.status = status;
             e.record.error_message = Some(msg.clone());
             let dl = e.metrics.downloaded.load(Ordering::Relaxed);
-            let _ = self
-                .db
-                .update_download_progress(id, dl, status, Some(&msg));
+            let _ = self.db.update_download_progress(id, dl, status, Some(&msg));
         }
     }
 
@@ -1249,9 +1835,10 @@ impl DownloadEngine {
                 .map_err(|e| DownloadFailure::Other(format!("Cannot create partials dir: {e}")))?;
         }
 
-        // Open and pre-allocate .part file
+        // Open and pre-allocate .part file (keep existing bytes for resume!)
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&record.part_path)
@@ -1290,7 +1877,9 @@ impl DownloadEngine {
 
         // Sync initial downloaded byte counter from persisted chunks
         let already_downloaded: u64 = chunks.iter().map(|c| c.downloaded()).sum();
-        metrics.downloaded.store(already_downloaded, Ordering::Relaxed);
+        metrics
+            .downloaded
+            .store(already_downloaded, Ordering::Relaxed);
 
         // Build shared work-stealing chunk pool
         let active_chunks: Vec<Arc<ActiveChunk>> = chunks
@@ -1332,13 +1921,7 @@ impl DownloadEngine {
 
                 while let Some(chunk) = current_task {
                     match download_chunk_with_retry(
-                        &client,
-                        &db,
-                        &limiter,
-                        &file,
-                        &metrics,
-                        &rec,
-                        &chunk,
+                        &client, &db, &limiter, &file, &metrics, &rec, &chunk,
                     )
                     .await
                     {
@@ -1379,14 +1962,26 @@ impl DownloadEngine {
         }
 
         // Persist latest chunk state on pause/exit
-        {
+        let all_chunks_complete = {
             let guard = pool.lock().await;
             let snapshot: Vec<ChunkState> = guard.iter().map(|c| c.to_state()).collect();
             let _ = self.db.save_chunks(record.id, &snapshot);
-        }
+            let total_dl: u64 = snapshot.iter().map(|c| c.downloaded()).sum();
+            snapshot
+                .iter()
+                .all(|c| c.done && c.current_byte > c.end_byte)
+                && total_dl == total_size
+        };
 
         if let Some(err) = first_err {
             return Err(err);
+        }
+
+        if !metrics.cancel_flag.load(Ordering::SeqCst) && !all_chunks_complete {
+            return Err(DownloadFailure::Other(
+                "Download incompleto: alcuni blocchi non hanno raggiunto la dimensione attesa"
+                    .into(),
+            ));
         }
 
         Ok(())
@@ -1402,7 +1997,8 @@ impl DownloadEngine {
             match self.download_single_stream_once(record, metrics).await {
                 Ok(()) => return Ok(()),
                 Err(DownloadFailure::Transient(msg))
-                    if attempt < MAX_RETRY_ATTEMPTS && !metrics.cancel_flag.load(Ordering::SeqCst) =>
+                    if attempt < MAX_RETRY_ATTEMPTS
+                        && !metrics.cancel_flag.load(Ordering::SeqCst) =>
                 {
                     let delay = RETRY_BACKOFF_SECS[attempt.min(RETRY_BACKOFF_SECS.len() - 1)];
                     attempt += 1;
@@ -1538,6 +2134,21 @@ impl DownloadEngine {
                 }
                 None => break,
             }
+        }
+
+        if !metrics.cancel_flag.load(Ordering::SeqCst)
+            && let Some(expected_total) = record.total_size
+            && offset != expected_total
+        {
+            let _ = self.db.update_download_progress(
+                record.id,
+                offset,
+                DownloadStatus::Downloading,
+                None,
+            );
+            return Err(DownloadFailure::Transient(format!(
+                "Stream interrotto prematuramente ({offset} / {expected_total} byte)"
+            )));
         }
 
         Ok(())
@@ -1721,10 +2332,9 @@ async fn download_single_chunk(
         req = req.header(IF_RANGE, lm.as_str());
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| DownloadFailure::Transient(format!("Chunk {} request failed: {e}", chunk.chunk_index)))?;
+    let resp = req.send().await.map_err(|e| {
+        DownloadFailure::Transient(format!("Chunk {} request failed: {e}", chunk.chunk_index))
+    })?;
 
     let status = resp.status();
     if matches!(
@@ -1743,12 +2353,31 @@ async fn download_single_chunk(
             status.as_u16()
         )));
     }
-    if status != StatusCode::PARTIAL_CONTENT && !status.is_success() {
+    if status != StatusCode::PARTIAL_CONTENT {
+        if status == StatusCode::OK {
+            return Err(DownloadFailure::Other(format!(
+                "Chunk {} rifiutato: il server ha risposto HTTP 200 invece di 206 Partial Content (file modificato o Range non supportato)",
+                chunk.chunk_index
+            )));
+        }
         return Err(DownloadFailure::Other(format!(
             "Chunk {} returned HTTP {}",
             chunk.chunk_index,
             status.as_u16()
         )));
+    }
+    if let Some(cr) = resp
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let expected_prefix = format!("bytes {cur_start}-");
+        if !cr.trim().starts_with(&expected_prefix) {
+            return Err(DownloadFailure::Other(format!(
+                "Chunk {} Content-Range inatteso: {}",
+                chunk.chunk_index, cr
+            )));
+        }
     }
 
     let mut stream = resp.bytes_stream();
@@ -1813,47 +2442,77 @@ async fn download_single_chunk(
         }
     }
 
-    if chunk.current_byte.load(Ordering::Relaxed) > chunk.end_byte.load(Ordering::Relaxed) {
+    let cur = chunk.current_byte.load(Ordering::Relaxed);
+    let end = chunk.end_byte.load(Ordering::Relaxed);
+    if cur > end {
         chunk.done.store(true, Ordering::Relaxed);
+        let _ = db.update_chunk(record.id, &chunk.to_state());
+        Ok(())
+    } else if metrics.cancel_flag.load(Ordering::SeqCst) {
+        let _ = db.update_chunk(record.id, &chunk.to_state());
+        Ok(())
+    } else {
+        let _ = db.update_chunk(record.id, &chunk.to_state());
+        Err(DownloadFailure::Transient(format!(
+            "Chunk {} chiuso prematuramente (EOF a {cur}/{end})",
+            chunk.chunk_index
+        )))
     }
-    let _ = db.update_chunk(record.id, &chunk.to_state());
-    Ok(())
 }
 
 /// Verifies a downloaded file against an expected SHA256 or MD5 checksum.
-/// Accepts `"sha256:<hex>"`, `"md5:<hex>"`, or raw 64-char (SHA256) / 32-char (MD5) hex strings.
+/// Uses native `ring::digest::SHA256` for SHA256 (zero external process) and `md5sum` for MD5.
 async fn verify_file_checksum(path: &Path, expected_raw: &str) -> Result<()> {
     let trimmed = expected_raw.trim().to_ascii_lowercase();
-    let (tool, expected_hex) = if let Some(rest) = trimmed.strip_prefix("sha256:") {
-        ("sha256sum", rest.trim())
+    let (is_sha256, expected_hex) = if let Some(rest) = trimmed.strip_prefix("sha256:") {
+        (true, rest.trim().to_string())
     } else if let Some(rest) = trimmed.strip_prefix("md5:") {
-        ("md5sum", rest.trim())
+        (false, rest.trim().to_string())
     } else if trimmed.len() == 64 {
-        ("sha256sum", trimmed.as_str())
+        (true, trimmed)
     } else if trimmed.len() == 32 {
-        ("md5sum", trimmed.as_str())
+        (false, trimmed)
     } else {
         return Err(anyhow!(
             "Formato checksum non valido (usa 64 caratteri hex per SHA256 o 32 per MD5)"
         ));
     };
 
-    let output = tokio::process::Command::new(tool)
-        .arg(path)
-        .output()
+    let actual_hex = if is_sha256 {
+        let p = path.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            use std::io::Read;
+            let mut file = std::fs::File::open(&p)?;
+            let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                ctx.update(&buf[..n]);
+            }
+            let digest = ctx.finish();
+            Ok(vault::hex_encode(digest.as_ref()))
+        })
         .await
-        .with_context(|| format!("Failed to run {tool}"))?;
-
-    if !output.status.success() {
-        return Err(anyhow!("{tool} failed to compute checksum"));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let actual_hex = stdout
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+        .map_err(|e| anyhow!("SHA256 task failed: {e}"))??
+    } else {
+        let output = tokio::process::Command::new("md5sum")
+            .arg("--")
+            .arg(path)
+            .output()
+            .await
+            .context("Failed to run md5sum")?;
+        if !output.status.success() {
+            return Err(anyhow!("md5sum failed to compute checksum"));
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
 
     if actual_hex != expected_hex {
         return Err(anyhow!(
@@ -1948,6 +2607,15 @@ fn unique_dest_path(dest_dir: &Path, filename: &str) -> PathBuf {
     dest_dir.join(format!("{}-{}", Uuid::new_v4(), clean))
 }
 
+fn resolve_dest_path(dest_dir: &Path, filename: &str, policy: ConflictPolicy) -> PathBuf {
+    let clean = sanitize_filename(filename);
+    let direct_path = dest_dir.join(&clean);
+    match policy {
+        ConflictPolicy::Rename => unique_dest_path(dest_dir, &clean),
+        ConflictPolicy::Overwrite | ConflictPolicy::Skip => direct_path,
+    }
+}
+
 pub fn extract_filename(headers: &reqwest::header::HeaderMap, final_url: &str) -> String {
     if let Some(cd) = headers
         .get(CONTENT_DISPOSITION)
@@ -1956,19 +2624,28 @@ pub fn extract_filename(headers: &reqwest::header::HeaderMap, final_url: &str) -
         // Try RFC 5987 filename*=UTF-8''...
         if let Some(idx) = cd.to_ascii_lowercase().find("filename*=") {
             let rest = &cd[idx + 10..];
-            let part = rest.split(';').next().unwrap_or("").trim().trim_matches('"');
-            if let Some((_, encoded)) = part.split_once("''") {
-                if let Ok(decoded) = percent_decode(encoded) {
-                    if !decoded.trim().is_empty() {
-                        return sanitize_filename(&decoded);
-                    }
-                }
+            let part = rest
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"');
+            if let Some((_, encoded)) = part.split_once("''")
+                && let Ok(decoded) = percent_decode(encoded)
+                && !decoded.trim().is_empty()
+            {
+                return sanitize_filename(&decoded);
             }
         }
         // Try standard filename="..."
         if let Some(idx) = cd.to_ascii_lowercase().find("filename=") {
             let rest = &cd[idx + 9..];
-            let name = rest.split(';').next().unwrap_or("").trim().trim_matches('"');
+            let name = rest
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"');
             if !name.is_empty() {
                 return sanitize_filename(name);
             }
@@ -1986,10 +2663,10 @@ pub fn is_dynamic_script_name(name: &str) -> bool {
 }
 
 fn is_dynamic_script_url(raw_url: &str) -> bool {
-    if let Ok(parsed) = Url::parse(raw_url) {
-        if let Some(seg) = parsed.path_segments().and_then(|s| s.last()) {
-            return is_dynamic_script_name(seg);
-        }
+    if let Ok(parsed) = Url::parse(raw_url)
+        && let Some(seg) = parsed.path_segments().and_then(|mut s| s.next_back())
+    {
+        return is_dynamic_script_name(seg);
     }
     false
 }
@@ -1997,7 +2674,7 @@ fn is_dynamic_script_url(raw_url: &str) -> bool {
 pub fn filename_from_url(raw_url: &str) -> String {
     if let Ok(parsed) = Url::parse(raw_url) {
         // First check if the path segment itself is a real filename (not a dynamic script)
-        if let Some(seg) = parsed.path_segments().and_then(|s| s.last()) {
+        if let Some(seg) = parsed.path_segments().and_then(|mut s| s.next_back()) {
             let decoded = percent_decode(seg).unwrap_or_else(|_| seg.to_string());
             if !decoded.trim().is_empty() && decoded != "/" && !is_dynamic_script_name(&decoded) {
                 return decoded;
@@ -2016,7 +2693,7 @@ pub fn filename_from_url(raw_url: &str) -> String {
                 }
             }
         }
-        if let Some(seg) = parsed.path_segments().and_then(|s| s.last()) {
+        if let Some(seg) = parsed.path_segments().and_then(|mut s| s.next_back()) {
             let decoded = percent_decode(seg).unwrap_or_else(|_| seg.to_string());
             if !decoded.trim().is_empty() && decoded != "/" {
                 return decoded;
@@ -2050,14 +2727,14 @@ fn percent_decode(input: &str) -> Result<String> {
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;

@@ -114,12 +114,12 @@ fn send_ipc_request(mut stream: UnixStream, req: &IpcRequest) -> Result<IpcRespo
 }
 
 fn find_sibling_binary(name: &str) -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(name);
-            if candidate.exists() {
-                return candidate;
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join(name);
+        if candidate.exists() {
+            return candidate;
         }
     }
     PathBuf::from(name)
