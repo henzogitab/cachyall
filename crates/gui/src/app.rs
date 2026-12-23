@@ -3,10 +3,10 @@ use crate::ipc_client::{run_event_stream, send_request};
 use crate::tray::{CachyAllTray, TrayCommand, spawn_kde_tray};
 use cachyall_core::{
     AddDownloadParams, AppPaths, ConflictPolicy, DaemonEvent, DebridConfig, DebridProvider,
-    DownloadHeaders, DownloadKind, DownloadSnapshot, DownloadStatus, GrabbedLink, IpcRequest,
-    IpcResponse, Language, MediaMode, MediaOptions, MediaProbeResult, PendingConfirmation,
-    PostQueueAction, PrivacyConfig, PrivacyMode, ProbeResult, ScheduleConfig, Settings, ThemeMode,
-    VaultSnapshot,
+    DownloadHeaders, DownloadKind, DownloadSnapshot, DownloadStatus, Follow, FollowKind,
+    GrabbedLink, GuiAction, IpcRequest, IpcResponse, Language, MediaMode, MediaOptions,
+    MediaProbeResult, NewFollow, PendingConfirmation, PostQueueAction, PrivacyConfig, PrivacyMode,
+    ProbeResult, ScheduleConfig, Settings, ThemeMode, VaultSnapshot,
 };
 use iced::widget::{
     Space, button, checkbox, column, container, horizontal_rule, pick_list, progress_bar, row,
@@ -24,10 +24,25 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActiveTab {
+pub enum Screen {
     Downloads,
     LinkGrabber,
+    Follows,
     Vault,
+    AddUrl,
+    Confirm,
+    UpdateLink,
+    Settings,
+}
+
+impl Screen {
+    /// Screens that are done with once their action is completed: closing them goes back.
+    fn is_temporary(self) -> bool {
+        matches!(
+            self,
+            Self::AddUrl | Self::Confirm | Self::UpdateLink | Self::Settings
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +98,8 @@ impl std::fmt::Display for PrivacyChoice {
         }
     }
 }
+
+const ADD_URL_INPUT_ID: &str = "add-url";
 
 const PRIVACY_CHOICES: &[PrivacyChoice] = &[
     PrivacyChoice::Off,
@@ -319,6 +336,30 @@ const MEDIA_MODES: &[MediaModeChoice] = &[
 ];
 const VIDEO_FORMATS: &[&str] = &["mp4", "mkv", "webm"];
 const AUDIO_FORMATS: &[&str] = &["mp3", "opus", "m4a", "flac"];
+
+/// Minutes between two checks of a followed link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntervalChoice(pub u32);
+
+const INTERVALS: &[IntervalChoice] = &[
+    IntervalChoice(15),
+    IntervalChoice(30),
+    IntervalChoice(60),
+    IntervalChoice(180),
+    IntervalChoice(360),
+    IntervalChoice(720),
+    IntervalChoice(1440),
+];
+
+impl std::fmt::Display for IntervalChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            1440 => write!(f, "24 h"),
+            m if m % 60 == 0 => write!(f, "{} h", m / 60),
+            m => write!(f, "{m} min"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostQueueChoice {
@@ -624,10 +665,61 @@ struct UpdateLinkDraft {
     new_url: String,
 }
 
+fn is_web_page(item: &GrabbedLink) -> bool {
+    item.probe
+        .as_ref()
+        .and_then(|p| p.content_type.as_deref())
+        .is_some_and(|t| t.starts_with("text/html"))
+}
+
+struct MediaMessages {
+    mode: fn(MediaModeChoice) -> Message,
+    quality: fn(QualityPreset) -> Message,
+    format: fn(String) -> Message,
+    sub_lang: fn(SubLangPreset) -> Message,
+}
+
+/// Row with what to download from a video: only the choices that apply are shown.
+fn media_choices<'a>(
+    mode: MediaModeChoice,
+    quality: &QualityPreset,
+    format: &str,
+    sub_lang: SubLangPreset,
+    on: MediaMessages,
+) -> iced::widget::Row<'a, Message> {
+    let mut bar = row![
+        text("Media:").size(13),
+        pick_list(MEDIA_MODES, Some(mode), on.mode).padding([5, 8]),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if mode.is_video() {
+        bar = bar.push(
+            pick_list(default_quality_presets(), Some(quality.clone()), on.quality).padding([5, 8]),
+        );
+    }
+    if mode.needs_format() {
+        let formats: Vec<String> = if mode.is_video() {
+            VIDEO_FORMATS
+        } else {
+            AUDIO_FORMATS
+        }
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        bar = bar.push(pick_list(formats, Some(format.to_string()), on.format).padding([5, 8]));
+    }
+    if mode.has_subtitles() {
+        bar = bar.push(pick_list(SUB_LANG_PRESETS, Some(sub_lang), on.sub_lang).padding([5, 8]));
+    }
+    bar
+}
+
 #[derive(Debug, Clone)]
 pub enum FolderPickTarget {
     ConfirmDest,
     GrabberDest,
+    FollowDest,
     SettingsDefaultDest,
     SettingsPartials,
     SettingsCategory(usize),
@@ -666,7 +758,7 @@ pub enum Message {
     IpcActionDone(Result<(), String>),
 
     // Navigation & Toolbar
-    SelectTab(ActiveTab),
+    SelectTab(Screen),
     OpenAddUrlModal,
     CloseAddUrlModal,
     AddUrlInputChanged(String),
@@ -681,6 +773,7 @@ pub enum Message {
     ClipboardTick,
     ClipboardRead(Option<String>),
     ToggleSettings,
+    OpenPrivacySettings,
     QuitApp,
 
     // Confirmation dialog
@@ -699,7 +792,9 @@ pub enum Message {
     ConfirmSendPlaylistToGrabber,
     BrowseFolder(FolderPickTarget),
     FolderPicked(FolderPickTarget, Option<PathBuf>),
-    ConfirmSubmit { start_immediately: bool },
+    ConfirmSubmit {
+        start_immediately: bool,
+    },
     ConfirmCancel,
 
     // LinkGrabber tab
@@ -707,7 +802,12 @@ pub enum Message {
     GrabberImportTxt,
     GrabberTxtPicked(Option<PathBuf>),
     GrabberAnalyze,
-    GrabberAnalyzeDone(Result<Vec<GrabbedLink>, String>),
+    GrabberAnalyzed {
+        batch: u32,
+        order: usize,
+        result: Result<Vec<GrabbedLink>, String>,
+    },
+    GrabberStop,
     GrabberToggleItem(Uuid, bool),
     GrabberFilterChanged(String),
     GrabberSelectAll(bool),
@@ -720,13 +820,37 @@ pub enum Message {
     GrabberEmbedMetadataToggled(bool),
     GrabberSponsorBlockToggled(bool),
     GrabberPrefixSelected(PrefixChoice),
-    GrabberStartSelected { start_immediately: bool },
+    GrabberStartSelected {
+        start_immediately: bool,
+    },
     GrabberClear,
+
+    // Followed links
+    FollowUrlChanged(String),
+    FollowIntervalChanged(IntervalChoice),
+    FollowDestChanged(String),
+    FollowMediaModeChanged(MediaModeChoice),
+    FollowQualityChanged(QualityPreset),
+    FollowFormatChanged(String),
+    FollowSubLangChanged(SubLangPreset),
+    FollowAutoToggled(bool),
+    /// Opens the screen with the link and choices made in the LinkGrabber.
+    FollowFromGrabber,
+    FollowSubmit,
+    FollowAdded(Result<(), String>),
+    FollowUpdate(Uuid, IntervalChoice, bool, bool),
+    FollowCheck(Uuid),
+    FollowRemove(Uuid),
 
     // Per-download actions
     PauseDownload(Uuid),
     ResumeDownload(Uuid),
     ReleaseVault(PathBuf),
+    KeepDespiteChecksum(Uuid),
+    AutoVerifyToggled(bool),
+    VpnOnlyToggled(bool),
+    VpnInterfaceSelected(String),
+    PauseOnMeteredToggled(bool),
     CancelDownload(Uuid),
     CopyDownloadUrl(String),
     ChangePriority(Uuid, i32),
@@ -775,7 +899,9 @@ pub enum Message {
     PrivacyPickKeyfile(KeyfileTarget),
     PrivacyKeyfilePicked(KeyfileTarget, Option<PathBuf>),
     PrivacyApplyMode,
-    PrivacyConfirmDisable { unlock_all: bool },
+    PrivacyConfirmDisable {
+        unlock_all: bool,
+    },
     PrivacyCancelDisable,
     PrivacyToggleChangeMaster,
     PrivacyChangeCurrentChanged(String),
@@ -783,7 +909,9 @@ pub enum Message {
     PrivacyChangeConfirmChanged(String),
     PrivacySubmitChangeMaster,
     PrivacyRequestResetMaster,
-    PrivacyConfirmResetMaster { unlock_all: bool },
+    PrivacyConfirmResetMaster {
+        unlock_all: bool,
+    },
     PrivacyCancelResetMaster,
     PrivacyUnlockSession,
     PrivacyLockSession,
@@ -800,7 +928,10 @@ pub enum Message {
 
 pub struct CachyAllApp {
     paths: AppPaths,
-    active_tab: ActiveTab,
+    /// The only view shown in the central area.
+    screen: Screen,
+    /// Where to go when a temporary screen is closed.
+    return_to: Screen,
     downloads: Vec<DownloadSnapshot>,
     session_completed: Vec<SessionCompleted>,
     total_speed_bps: u64,
@@ -810,7 +941,6 @@ pub struct CachyAllApp {
     window_id: Option<window::Id>,
 
     // Modals / views
-    show_settings: bool,
     settings_tab: SettingsTab,
     settings_max_concurrent_input: String,
     settings_conns_input: String,
@@ -858,7 +988,6 @@ pub struct CachyAllApp {
     last_kde_progress_pct: Option<i32>,
     taskbar_progress: std::sync::mpsc::Sender<Option<i32>>,
 
-    show_add_url: bool,
     add_url_input: String,
     probing_manual: bool,
 
@@ -868,8 +997,17 @@ pub struct CachyAllApp {
 
     // LinkGrabber state
     grabber_input: String,
-    grabber_busy: bool,
+    /// Links still to analyse, each with its position.
+    grabber_queue: VecDeque<(usize, String)>,
+    grabber_running: usize,
+    grabber_done: usize,
+    grabber_total: usize,
+    /// Changes when the analysis is stopped: late answers are ignored.
+    grabber_batch: u32,
+    grabber_next_order: usize,
     grabber_items: Vec<GrabbedLink>,
+    /// Position of the link that each item comes from, in the same order as `grabber_items`.
+    grabber_order: Vec<usize>,
     grabber_filter: String,
     grabber_playlist_subfolder: bool,
     grabber_dest_dir: String,
@@ -880,6 +1018,18 @@ pub struct CachyAllApp {
     grabber_embed_metadata: bool,
     grabber_sponsorblock: bool,
     grabber_prefix: PrefixChoice,
+
+    // Followed links
+    follows: Vec<Follow>,
+    follow_url: String,
+    follow_interval: IntervalChoice,
+    follow_dest: String,
+    follow_media_mode: MediaModeChoice,
+    follow_quality: QualityPreset,
+    follow_format: String,
+    follow_sub_lang: SubLangPreset,
+    follow_auto: bool,
+    follow_busy: bool,
 
     // Channels & tray handle
     daemon_rx: Arc<tokio::sync::Mutex<Option<UnboundedReceiver<DaemonEvent>>>>,
@@ -932,6 +1082,10 @@ impl CachyAllApp {
             privacy: PrivacyConfig::default(),
             vault_auto_lock_minutes: 0,
             vault_lock_with_screen: false,
+            auto_verify_checksum: true,
+            vpn_only: false,
+            vpn_interface: None,
+            pause_on_metered: false,
         };
 
         let sock_for_init = paths.socket_path.clone();
@@ -974,7 +1128,8 @@ impl CachyAllApp {
 
         let app = Self {
             paths,
-            active_tab: ActiveTab::Downloads,
+            screen: Screen::Downloads,
+            return_to: Screen::Downloads,
             downloads: Vec::new(),
             session_completed: Vec::new(),
             total_speed_bps: 0,
@@ -1037,20 +1192,24 @@ impl CachyAllApp {
             post_queue_action: PostQueueAction::None,
             status_banner: None,
             window_id: Some(open_id),
-            show_settings: false,
             settings_tab: SettingsTab::Folders,
-            show_add_url: false,
             add_url_input: String::new(),
             probing_manual: false,
             confirm_queue: VecDeque::new(),
             active_confirm: None,
             update_link_draft: None,
             grabber_input: String::new(),
-            grabber_busy: false,
+            grabber_queue: VecDeque::new(),
+            grabber_running: 0,
+            grabber_done: 0,
+            grabber_total: 0,
+            grabber_batch: 0,
+            grabber_next_order: 0,
             grabber_items: Vec::new(),
+            grabber_order: Vec::new(),
             grabber_filter: String::new(),
             grabber_playlist_subfolder: true,
-            grabber_dest_dir: default_dest_str,
+            grabber_dest_dir: default_dest_str.clone(),
             grabber_media_mode: MediaModeChoice::VideoAudio,
             grabber_quality: best_quality_preset(),
             grabber_format: "mp4".into(),
@@ -1058,6 +1217,16 @@ impl CachyAllApp {
             grabber_embed_metadata: true,
             grabber_sponsorblock: false,
             grabber_prefix: PrefixChoice::None,
+            follows: Vec::new(),
+            follow_url: String::new(),
+            follow_interval: IntervalChoice(60),
+            follow_dest: default_dest_str,
+            follow_media_mode: MediaModeChoice::VideoAudio,
+            follow_quality: best_quality_preset(),
+            follow_format: "mp4".into(),
+            follow_sub_lang: SUB_LANG_PRESETS[0],
+            follow_auto: true,
+            follow_busy: false,
             daemon_rx: Arc::new(tokio::sync::Mutex::new(Some(daemon_rx))),
             tray_rx: Arc::new(tokio::sync::Mutex::new(Some(tray_rx))),
             tray_handle,
@@ -1129,6 +1298,7 @@ impl CachyAllApp {
                 self.apply_settings_to_inputs(&settings);
                 self.grabber_dest_dir =
                     settings.default_download_dir.to_string_lossy().into_owned();
+                self.follow_dest = self.grabber_dest_dir.clone();
                 self.settings = settings;
                 self.post_queue_action = post_action;
                 self.privacy_unlocked = privacy_unlocked;
@@ -1205,7 +1375,10 @@ impl CachyAllApp {
                     Task::none()
                 }
                 DaemonEvent::SettingsUpdated { settings } => {
-                    self.apply_settings_to_inputs(&settings);
+                    // Do not throw away what is being typed in the settings screen
+                    if self.screen != Screen::Settings {
+                        self.apply_settings_to_inputs(&settings);
+                    }
                     self.settings = settings;
                     Task::none()
                 }
@@ -1223,6 +1396,27 @@ impl CachyAllApp {
                         self.privacy_reveal_names = false;
                     }
                     Task::none()
+                }
+                DaemonEvent::FollowsUpdated { items } => {
+                    self.follows = items;
+                    Task::none()
+                }
+                // Announced by the daemon, which may be running on its own
+                DaemonEvent::FollowNews { .. } => Task::none(),
+                DaemonEvent::GuiActionRequested { action } => {
+                    self.status_banner = None;
+                    let analyze = match action {
+                        GuiAction::Follow { url } => {
+                            self.follow_url = url;
+                            self.go_to(Screen::Follows);
+                            Task::none()
+                        }
+                        GuiAction::Grab { urls } => {
+                            self.go_to(Screen::LinkGrabber);
+                            self.analyze_links(urls)
+                        }
+                    };
+                    Task::batch([self.ensure_window_open(), analyze])
                 }
                 DaemonEvent::ShuttingDown => iced::exit(),
             },
@@ -1271,19 +1465,21 @@ impl CachyAllApp {
 
             // Navigation & Toolbar
             Message::SelectTab(tab) => {
-                self.active_tab = tab;
-                self.show_settings = false;
+                self.status_banner = None;
+                self.go_to(tab);
                 Task::none()
             }
             Message::OpenAddUrlModal => {
-                self.show_add_url = true;
-                self.add_url_input.clear();
                 self.status_banner = None;
-                Task::none()
+                if self.screen != Screen::AddUrl && !self.probing_manual {
+                    self.add_url_input.clear();
+                }
+                self.go_to(Screen::AddUrl);
+                iced::widget::text_input::focus(ADD_URL_INPUT_ID)
             }
             Message::CloseAddUrlModal => {
-                self.show_add_url = false;
                 self.probing_manual = false;
+                self.go_back();
                 Task::none()
             }
             Message::AddUrlInputChanged(s) => {
@@ -1323,8 +1519,10 @@ impl CachyAllApp {
                 )
             }
             Message::ManualProbeCompleted(res) => {
-                self.probing_manual = false;
-                self.show_add_url = false;
+                // Closed in the meantime: the user is no longer interested
+                if !std::mem::take(&mut self.probing_manual) {
+                    return Task::none();
+                }
                 let raw_url = self.add_url_input.trim().to_string();
 
                 match res {
@@ -1431,6 +1629,7 @@ impl CachyAllApp {
                         });
                     }
                 }
+                self.show_confirmation();
                 Task::none()
             }
             Message::PauseAll => self.send_ipc(IpcRequest::PauseAll),
@@ -1480,35 +1679,24 @@ impl CachyAllApp {
                         "Link catturato dagli appunti → LinkGrabber: {}",
                         truncate_url(&trimmed, 72)
                     ));
-                    let sock = self.paths.socket_path.clone();
-                    return Task::perform(
-                        async move {
-                            match send_request(
-                                &sock,
-                                &IpcRequest::GrabLinks {
-                                    urls: vec![trimmed],
-                                    headers: DownloadHeaders::default(),
-                                },
-                            )
-                            .await
-                            {
-                                Ok(IpcResponse::Grabbed { items }) => Ok(items),
-                                Ok(IpcResponse::Error { message }) => Err(message),
-                                Ok(_) => Err("Risposta inattesa dal daemon".into()),
-                                Err(e) => Err(e.to_string()),
-                            }
-                        },
-                        Message::GrabberAnalyzeDone,
-                    );
+                    return self.analyze_links(vec![trimmed]);
                 }
                 Task::none()
             }
             Message::ClipboardRead(None) => Task::none(),
             Message::ToggleSettings => {
-                self.show_settings = !self.show_settings;
-                if self.show_settings {
-                    self.apply_settings_to_inputs(&self.settings.clone());
+                if self.screen == Screen::Settings {
+                    return self.update(Message::CloseSettings);
                 }
+                self.status_banner = None;
+                self.apply_settings_to_inputs(&self.settings.clone());
+                self.go_to(Screen::Settings);
+                Task::none()
+            }
+            Message::OpenPrivacySettings => {
+                self.settings_tab = SettingsTab::Privacy;
+                self.apply_settings_to_inputs(&self.settings.clone());
+                self.go_to(Screen::Settings);
                 Task::none()
             }
             Message::QuitApp => self.quit_app(),
@@ -1604,6 +1792,8 @@ impl CachyAllApp {
                     if let Some(mp) = draft.media_probe {
                         let pl_name = cachyall_core::engine::sanitize_filename(&mp.title);
                         for entry in mp.entries {
+                            self.grabber_order.push(self.grabber_next_order);
+                            self.grabber_next_order += 1;
                             self.grabber_items.push(GrabbedLink {
                                 id: Uuid::new_v4(),
                                 url: entry.url,
@@ -1619,8 +1809,8 @@ impl CachyAllApp {
                             });
                         }
                     }
-                    self.active_tab = ActiveTab::LinkGrabber;
                     self.pop_next_confirmation();
+                    self.screen = Screen::LinkGrabber;
                     if let Some(req_id) = draft.request_id {
                         return self
                             .send_ipc(IpcRequest::DismissConfirmation { request_id: req_id });
@@ -1636,6 +1826,7 @@ impl CachyAllApp {
                         .map(|d| PathBuf::from(&d.dest_dir))
                         .unwrap_or_else(|| self.settings.default_download_dir.clone()),
                     FolderPickTarget::GrabberDest => PathBuf::from(&self.grabber_dest_dir),
+                    FolderPickTarget::FollowDest => PathBuf::from(&self.follow_dest),
                     FolderPickTarget::SettingsDefaultDest => {
                         PathBuf::from(&self.settings_default_dest_input)
                     }
@@ -1668,6 +1859,7 @@ impl CachyAllApp {
                         }
                     }
                     FolderPickTarget::GrabberDest => self.grabber_dest_dir = s,
+                    FolderPickTarget::FollowDest => self.follow_dest = s,
                     FolderPickTarget::SettingsDefaultDest => self.settings_default_dest_input = s,
                     FolderPickTarget::SettingsPartials => self.settings_partials_input = s,
                     FolderPickTarget::SettingsCategory(idx) => {
@@ -1731,7 +1923,8 @@ impl CachyAllApp {
                             }
                         },
                     };
-                    self.active_tab = ActiveTab::Downloads;
+                    self.return_to = Screen::Downloads;
+                    self.show_confirmation();
                     return self.send_ipc(IpcRequest::AddDownload { params });
                 }
                 Task::none()
@@ -1739,6 +1932,7 @@ impl CachyAllApp {
             Message::ConfirmCancel => {
                 if let Some(draft) = self.active_confirm.take() {
                     self.pop_next_confirmation();
+                    self.show_confirmation();
                     if let Some(req_id) = draft.request_id {
                         return self
                             .send_ipc(IpcRequest::DismissConfirmation { request_id: req_id });
@@ -1781,27 +1975,7 @@ impl CachyAllApp {
                         );
                         return Task::none();
                     }
-                    self.grabber_busy = true;
-                    let sock = self.paths.socket_path.clone();
-                    Task::perform(
-                        async move {
-                            match send_request(
-                                &sock,
-                                &IpcRequest::GrabLinks {
-                                    urls,
-                                    headers: DownloadHeaders::default(),
-                                },
-                            )
-                            .await
-                            {
-                                Ok(IpcResponse::Grabbed { items }) => Ok(items),
-                                Ok(IpcResponse::Error { message }) => Err(message),
-                                Ok(_) => Err("Unexpected daemon response".into()),
-                                Err(e) => Err(e.to_string()),
-                            }
-                        },
-                        Message::GrabberAnalyzeDone,
-                    )
+                    self.analyze_links(urls)
                 }
                 Err(e) => {
                     self.status_banner = Some(format!("Errore lettura file: {e}"));
@@ -1819,38 +1993,42 @@ impl CachyAllApp {
                 if urls.is_empty() {
                     return Task::none();
                 }
-                self.grabber_busy = true;
-                self.status_banner = None;
-                let sock = self.paths.socket_path.clone();
-                Task::perform(
-                    async move {
-                        match send_request(
-                            &sock,
-                            &IpcRequest::GrabLinks {
-                                urls,
-                                headers: DownloadHeaders::default(),
-                            },
-                        )
-                        .await
-                        {
-                            Ok(IpcResponse::Grabbed { items }) => Ok(items),
-                            Ok(IpcResponse::Error { message }) => Err(message),
-                            Ok(_) => Err("Risposta inattesa dal daemon".into()),
-                            Err(e) => Err(e.to_string()),
-                        }
-                    },
-                    Message::GrabberAnalyzeDone,
-                )
-            }
-            Message::GrabberAnalyzeDone(Ok(items)) => {
-                self.grabber_busy = false;
                 self.grabber_input.clear();
-                self.grabber_items.extend(items);
-                Task::none()
+                self.status_banner = None;
+                self.analyze_links(urls)
             }
-            Message::GrabberAnalyzeDone(Err(e)) => {
-                self.grabber_busy = false;
-                self.status_banner = Some(format!("Errore LinkGrabber: {e}"));
+            Message::GrabberAnalyzed {
+                batch,
+                order,
+                result,
+            } => {
+                if batch != self.grabber_batch {
+                    return Task::none(); // Stopped meanwhile
+                }
+                self.grabber_running -= 1;
+                self.grabber_done += 1;
+                match result {
+                    Ok(mut items) => {
+                        // A web page among many links is rarely something to download
+                        if self.grabber_total > 1 {
+                            for item in &mut items {
+                                item.selected = !is_web_page(item);
+                            }
+                        }
+                        // Answers come in any order: put each one where its link was
+                        let at = self.grabber_order.partition_point(|o| *o <= order);
+                        self.grabber_order
+                            .splice(at..at, std::iter::repeat_n(order, items.len()));
+                        self.grabber_items.splice(at..at, items);
+                    }
+                    Err(e) => self.status_banner = Some(format!("Errore LinkGrabber: {e}")),
+                }
+                self.analyze_next()
+            }
+            Message::GrabberStop => {
+                self.grabber_batch += 1;
+                self.grabber_queue.clear();
+                self.grabber_running = 0;
                 Task::none()
             }
             Message::GrabberToggleItem(id, checked) => {
@@ -1926,8 +2104,8 @@ impl CachyAllApp {
                 if selected.is_empty() {
                     return Task::none();
                 }
-                self.grabber_items.retain(|i| !i.selected);
-                self.active_tab = ActiveTab::Downloads;
+                self.retain_grabbed(|i| !i.selected);
+                self.go_to(Screen::Downloads);
 
                 let dest_dir = PathBuf::from(&self.grabber_dest_dir);
                 let use_pl_subfolder = self.grabber_playlist_subfolder;
@@ -1998,12 +2176,134 @@ impl CachyAllApp {
                 )
             }
             Message::GrabberClear => {
-                self.grabber_items.clear();
+                self.retain_grabbed(|_| false);
                 Task::none()
             }
 
+            // Followed links
+            Message::FollowUrlChanged(s) => {
+                self.follow_url = s;
+                Task::none()
+            }
+            Message::FollowIntervalChanged(i) => {
+                self.follow_interval = i;
+                Task::none()
+            }
+            Message::FollowDestChanged(s) => {
+                self.follow_dest = s;
+                Task::none()
+            }
+            Message::FollowMediaModeChanged(mode) => {
+                self.follow_media_mode = mode;
+                self.follow_format = if mode.is_video() { "mp4" } else { "mp3" }.into();
+                Task::none()
+            }
+            Message::FollowQualityChanged(q) => {
+                self.follow_quality = q;
+                Task::none()
+            }
+            Message::FollowFormatChanged(f) => {
+                self.follow_format = f;
+                Task::none()
+            }
+            Message::FollowSubLangChanged(lang) => {
+                self.follow_sub_lang = lang;
+                Task::none()
+            }
+            Message::FollowAutoToggled(v) => {
+                self.follow_auto = v;
+                Task::none()
+            }
+            Message::FollowFromGrabber => {
+                if let Some(url) = self.grabber_input.split_whitespace().next() {
+                    self.follow_url = url.to_string();
+                }
+                self.follow_dest = self.grabber_dest_dir.clone();
+                self.follow_media_mode = self.grabber_media_mode;
+                self.follow_quality = self.grabber_quality.clone();
+                self.follow_format = self.grabber_format.clone();
+                self.follow_sub_lang = self.grabber_sub_lang;
+                self.go_to(Screen::Follows);
+                Task::none()
+            }
+            Message::FollowSubmit => {
+                let url = self.follow_url.trim().to_string();
+                if url.is_empty() || self.follow_busy {
+                    return Task::none();
+                }
+                self.follow_busy = true;
+                self.status_banner = None;
+                let follow = NewFollow {
+                    url,
+                    interval_minutes: self.follow_interval.0,
+                    dest_dir: PathBuf::from(&self.follow_dest),
+                    media_options: Some(MediaOptions {
+                        mode: self.follow_media_mode.to_core(),
+                        max_height: self.follow_quality.max_height,
+                        format: self.follow_format.clone(),
+                        sub_lang: self
+                            .follow_media_mode
+                            .has_subtitles()
+                            .then(|| self.follow_sub_lang.value.to_string()),
+                        embed_metadata: true,
+                        sponsorblock_remove: false,
+                        clip_range: None,
+                        prefix_upload_date: false,
+                    }),
+                    auto_download: self.follow_auto,
+                };
+                let sock = self.paths.socket_path.clone();
+                Task::perform(
+                    async move {
+                        match send_request(&sock, &IpcRequest::AddFollow { follow }).await {
+                            Ok(IpcResponse::Error { message }) => Err(message),
+                            Ok(_) => Ok(()),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    },
+                    Message::FollowAdded,
+                )
+            }
+            Message::FollowAdded(result) => {
+                self.follow_busy = false;
+                match result {
+                    Ok(()) => self.follow_url.clear(),
+                    Err(e) => self.status_banner = Some(e),
+                }
+                Task::none()
+            }
+            Message::FollowUpdate(id, interval, auto_download, paused) => {
+                self.send_ipc(IpcRequest::UpdateFollow {
+                    id,
+                    interval_minutes: interval.0,
+                    auto_download,
+                    paused,
+                })
+            }
+            Message::FollowCheck(id) => self.send_ipc(IpcRequest::CheckFollow { id }),
+            Message::FollowRemove(id) => self.send_ipc(IpcRequest::RemoveFollow { id }),
+
             // Per-download actions
             Message::PauseDownload(id) => self.send_ipc(IpcRequest::Pause { id }),
+            Message::KeepDespiteChecksum(id) => {
+                self.send_ipc(IpcRequest::KeepDespiteChecksum { id })
+            }
+            Message::AutoVerifyToggled(enabled) => {
+                self.settings.auto_verify_checksum = enabled;
+                self.save_current_settings()
+            }
+            Message::VpnOnlyToggled(enabled) => {
+                self.settings.vpn_only = enabled;
+                self.save_current_settings()
+            }
+            Message::VpnInterfaceSelected(name) => {
+                self.settings.vpn_interface = (name != self.vpn_auto_label()).then_some(name);
+                self.save_current_settings()
+            }
+            Message::PauseOnMeteredToggled(enabled) => {
+                self.settings.pause_on_metered = enabled;
+                self.save_current_settings()
+            }
             Message::ReleaseVault(mount) => self.send_ipc(IpcRequest::ReleaseVault { mount }),
             Message::ResumeDownload(id) => self.send_ipc(IpcRequest::Resume { id }),
             Message::CancelDownload(id) => self.send_ipc(IpcRequest::Cancel { id }),
@@ -2024,6 +2324,7 @@ impl CachyAllApp {
                     filename,
                     new_url: String::new(),
                 });
+                self.go_to(Screen::UpdateLink);
                 Task::none()
             }
             Message::UpdateLinkInputChanged(s) => {
@@ -2033,6 +2334,7 @@ impl CachyAllApp {
                 Task::none()
             }
             Message::SubmitUpdateLink => {
+                self.go_back();
                 if let Some(draft) = self.update_link_draft.take() {
                     let url = draft.new_url.trim().to_string();
                     if !url.is_empty() {
@@ -2047,6 +2349,7 @@ impl CachyAllApp {
             }
             Message::CloseUpdateLinkModal => {
                 self.update_link_draft = None;
+                self.go_back();
                 Task::none()
             }
 
@@ -2067,8 +2370,8 @@ impl CachyAllApp {
                 Task::none()
             }
             Message::CloseSettings => {
-                self.show_settings = false;
                 self.apply_settings_to_inputs(&self.settings.clone());
+                self.go_back();
                 Task::none()
             }
             Message::SettingsMaxConcurrentChanged(s) => {
@@ -2271,7 +2574,7 @@ impl CachyAllApp {
                     custom_json_path: self.settings_debrid_json_path.trim().to_string(),
                 };
                 self.settings = next.clone();
-                self.show_settings = false;
+                self.go_back();
                 self.send_ipc(IpcRequest::UpdateSettings { settings: next })
             }
 
@@ -2491,15 +2794,11 @@ impl CachyAllApp {
             }
             Message::VaultAutoLockSelected(preset) => {
                 self.settings.vault_auto_lock_minutes = preset.0;
-                self.send_ipc(IpcRequest::UpdateSettings {
-                    settings: self.settings.clone(),
-                })
+                self.save_current_settings()
             }
             Message::VaultLockWithScreenToggled(enabled) => {
                 self.settings.vault_lock_with_screen = enabled;
-                self.send_ipc(IpcRequest::UpdateSettings {
-                    settings: self.settings.clone(),
-                })
+                self.save_current_settings()
             }
             Message::PrivacyToggleReveal => {
                 if self.privacy_unlocked {
@@ -2593,65 +2892,71 @@ impl CachyAllApp {
             format!("LinkGrabber ({})", self.grabber_items.len())
         };
 
+        let follow_tab_label = match self.follows.len() {
+            0 => l.t("Seguiti", "Followed").to_string(),
+            n => format!("{} ({n})", l.t("Seguiti", "Followed")),
+        };
+
+        // Navigation: each button shows its own screen, and only that one
+        let nav = |label: String, target: Screen, message: Message| {
+            button(text(label).size(14))
+                .on_press(message)
+                .padding([7, 12])
+                .style(if self.screen == target {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+        };
+        let tab = |label: String, target: Screen| nav(label, target, Message::SelectTab(target));
+
         let mut toolbar = row![
-            button(text(dl_tab_label).size(14))
-                .on_press(Message::SelectTab(ActiveTab::Downloads))
-                .padding([7, 14]),
-            button(text(grab_tab_label).size(14))
-                .on_press(Message::SelectTab(ActiveTab::LinkGrabber))
-                .padding([7, 14]),
+            tab(dl_tab_label, Screen::Downloads),
+            tab(grab_tab_label, Screen::LinkGrabber),
+            tab(follow_tab_label, Screen::Follows),
         ]
         .spacing(7)
         .align_y(Alignment::Center);
 
-        if !self.vault_items.is_empty() || self.settings.privacy.mode != PrivacyMode::Off {
+        if !self.vault_items.is_empty()
+            || self.settings.privacy.mode != PrivacyMode::Off
+            || self.screen == Screen::Vault
+        {
             let vault_label = if self.vault_items.is_empty() {
                 "Vault".to_string()
             } else {
                 format!("Vault ({})", self.vault_items.len())
             };
-            toolbar = toolbar.push(
-                button(text(vault_label).size(14))
-                    .on_press(Message::SelectTab(ActiveTab::Vault))
-                    .padding([7, 12]),
+            toolbar = toolbar.push(tab(vault_label, Screen::Vault));
+        }
+
+        toolbar = toolbar.push(nav(
+            "+ URL".into(),
+            Screen::AddUrl,
+            Message::OpenAddUrlModal,
+        ));
+
+        if self.active_confirm.is_some() {
+            let label = format!(
+                "{} ({})",
+                l.t("Da confermare", "To confirm"),
+                self.confirm_queue.len() + 1
             );
+            toolbar = toolbar.push(tab(label, Screen::Confirm));
         }
 
         toolbar = toolbar
-            .push(
-                button(text("+ URL").size(14))
-                    .on_press(Message::OpenAddUrlModal)
-                    .padding([7, 12]),
-            )
-            .push(
-                button(text(l.t("Riprendi", "Resume")).size(13))
-                    .on_press(Message::ResumeAll)
-                    .padding([7, 10]),
-            )
-            .push(
-                button(text(l.t("Pausa", "Pause")).size(13))
-                    .on_press(Message::PauseAll)
-                    .padding([7, 10]),
-            )
             .push(Space::with_width(Length::Fill))
-            .push(text(l.t("Limite:", "Limit:")).size(13))
+            .push(nav(
+                l.t("Impostazioni", "Settings").into(),
+                Screen::Settings,
+                Message::ToggleSettings,
+            ))
             .push(
-                pick_list(
-                    SPEED_PRESETS,
-                    Some(current_preset),
-                    Message::SpeedPresetSelected,
-                )
-                .padding([5, 10]),
-            )
-            .push(
-                button(text(l.t("Impostazioni", "Settings")).size(13))
-                    .on_press(Message::ToggleSettings)
-                    .padding([7, 10]),
-            )
-            .push(
-                button(text(l.t("Esci", "Quit")).size(13))
+                button(text(l.t("Esci", "Quit")).size(14))
                     .on_press(Message::QuitApp)
-                    .padding([7, 10]),
+                    .padding([7, 12])
+                    .style(button::secondary),
             );
 
         let mut body = column![toolbar, horizontal_rule(1)].spacing(10);
@@ -2665,32 +2970,23 @@ impl CachyAllApp {
             );
         }
 
-        // Main central area: Settings takes the full area cleanly with its own internal scroll,
-        // so fields and labels are never vertically squished or clipped!
-        if self.show_settings {
-            body = body.push(self.view_settings_panel());
-        } else {
-            if let Some(draft) = &self.active_confirm {
-                body = body.push(self.view_confirm_dialog(draft));
-            } else if self.show_add_url {
-                body = body.push(self.view_add_url_panel());
-            } else if let Some(draft) = &self.update_link_draft {
-                body = body.push(self.view_update_link_panel(draft));
-            }
-
-            // Active Tab content
-            match self.active_tab {
-                ActiveTab::Downloads => {
-                    body = body.push(self.view_downloads_tab());
-                }
-                ActiveTab::LinkGrabber => {
-                    body = body.push(self.view_linkgrabber_tab());
-                }
-                ActiveTab::Vault => {
-                    body = body.push(self.view_vault_tab());
-                }
-            }
-        }
+        let content = match self.screen {
+            Screen::Downloads => self.view_downloads_tab(),
+            Screen::LinkGrabber => self.view_linkgrabber_tab(),
+            Screen::Follows => self.view_follows_tab(),
+            Screen::Vault => self.view_vault_tab(),
+            Screen::AddUrl => self.view_add_url_panel(),
+            Screen::Settings => self.view_settings_panel(),
+            Screen::Confirm => match &self.active_confirm {
+                Some(draft) => self.view_confirm_dialog(draft),
+                None => self.view_downloads_tab(),
+            },
+            Screen::UpdateLink => match &self.update_link_draft {
+                Some(draft) => self.view_update_link_panel(draft),
+                None => self.view_downloads_tab(),
+            },
+        };
+        body = body.push(container(content).height(Length::Fill));
 
         // Bottom status bar with live free disk space
         let post_choice = PostQueueChoice::from_core(self.post_queue_action);
@@ -2705,14 +3001,13 @@ impl CachyAllApp {
                 format_bytes(self.total_speed_bps)
             ))
             .size(13),
-            text("•").size(13),
-            text(format!(
-                "{}: {}",
-                l.t("Attivi", "Active"),
-                self.downloads.len()
-            ))
-            .size(13),
-            text("•").size(13),
+            text(l.t("Limite:", "Limit:")).size(13),
+            pick_list(
+                SPEED_PRESETS,
+                Some(current_preset),
+                Message::SpeedPresetSelected,
+            )
+            .padding([3, 8]),
             text(free_label)
                 .size(12)
                 .color(Color::from_rgb(0.6, 0.72, 0.76)),
@@ -2740,7 +3035,24 @@ impl CachyAllApp {
     }
 
     fn view_downloads_tab(&self) -> Element<'_, Message> {
+        let l = self.lang();
         let mut list_col = column![].spacing(8);
+        if !self.downloads.is_empty() {
+            list_col = list_col.push(
+                row![
+                    Space::with_width(Length::Fill),
+                    button(text(l.t("Riprendi tutti", "Resume all")).size(12))
+                        .on_press(Message::ResumeAll)
+                        .padding([5, 12])
+                        .style(button::secondary),
+                    button(text(l.t("Pausa a tutti", "Pause all")).size(12))
+                        .on_press(Message::PauseAll)
+                        .padding([5, 12])
+                        .style(button::secondary),
+                ]
+                .spacing(8),
+            );
+        }
         if self.settings.privacy.mode != PrivacyMode::Off {
             let mode_txt = match self.settings.privacy.mode {
                 PrivacyMode::Discreet => "Privacy A1 — Discreto",
@@ -2791,7 +3103,7 @@ impl CachyAllApp {
             } else {
                 pbar = pbar.push(
                     button(text("Sblocca nel Vault").size(11))
-                        .on_press(Message::SelectTab(ActiveTab::Vault))
+                        .on_press(Message::SelectTab(Screen::Vault))
                         .padding([4, 9]),
                 );
             }
@@ -2837,7 +3149,7 @@ impl CachyAllApp {
                 container(
                     column![
                         text("Nessun download attivo o parziale").size(18),
-                        text("Clicca '+ URL', usa 'LinkGrabber' per playlist/link multipli, oppure scarica da Brave.")
+                        text("Clicca '+ URL', usa 'LinkGrabber' per playlist/link multipli, oppure scarica dal browser.")
                             .size(13)
                             .color(Color::from_rgb(0.65, 0.68, 0.74)),
                     ]
@@ -2907,64 +3219,22 @@ impl CachyAllApp {
     }
 
     fn view_linkgrabber_tab(&self) -> Element<'_, Message> {
-        let analyze_btn = if self.grabber_busy {
-            button(text("Analisi...").size(14)).padding([7, 14])
-        } else {
-            button(text("Analizza link").size(14))
-                .on_press(Message::GrabberAnalyze)
-                .padding([7, 14])
-        };
+        let analyze_btn = button(text(self.lang().t("Analizza link", "Analyze links")).size(14))
+            .on_press(Message::GrabberAnalyze)
+            .padding([7, 14]);
 
-        let formats: Vec<String> = if self.grabber_media_mode.is_video() {
-            VIDEO_FORMATS.iter().map(|s| s.to_string()).collect()
-        } else {
-            AUDIO_FORMATS.iter().map(|s| s.to_string()).collect()
-        };
-
-        let mut media_bar = row![
-            text("Media:").size(13),
-            pick_list(
-                MEDIA_MODES,
-                Some(self.grabber_media_mode),
-                Message::GrabberMediaModeChanged
-            )
-            .padding([5, 8]),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        if self.grabber_media_mode.is_video() {
-            media_bar = media_bar.push(
-                pick_list(
-                    default_quality_presets(),
-                    Some(self.grabber_quality.clone()),
-                    Message::GrabberQualityChanged,
-                )
-                .padding([5, 8]),
-            );
-        }
-
-        if self.grabber_media_mode.needs_format() {
-            media_bar = media_bar.push(
-                pick_list(
-                    formats,
-                    Some(self.grabber_format.clone()),
-                    Message::GrabberFormatChanged,
-                )
-                .padding([5, 8]),
-            );
-        }
-
-        if self.grabber_media_mode.has_subtitles() {
-            media_bar = media_bar.push(
-                pick_list(
-                    SUB_LANG_PRESETS,
-                    Some(self.grabber_sub_lang),
-                    Message::GrabberSubLangChanged,
-                )
-                .padding([5, 8]),
-            );
-        }
+        let media_bar = media_choices(
+            self.grabber_media_mode,
+            &self.grabber_quality,
+            &self.grabber_format,
+            self.grabber_sub_lang,
+            MediaMessages {
+                mode: Message::GrabberMediaModeChanged,
+                quality: Message::GrabberQualityChanged,
+                format: Message::GrabberFormatChanged,
+                sub_lang: Message::GrabberSubLangChanged,
+            },
+        );
 
         let mut col = column![
             row![
@@ -2979,6 +3249,10 @@ impl CachyAllApp {
                 .on_submit(Message::GrabberAnalyze)
                 .padding(7),
                 analyze_btn,
+                button(text(self.lang().t("Segui", "Follow")).size(13))
+                    .on_press(Message::FollowFromGrabber)
+                    .padding([7, 12])
+                    .style(button::secondary),
                 button(text(self.lang().t("Importa .txt", "Import .txt")).size(13))
                     .on_press(Message::GrabberImportTxt)
                     .padding([7, 12]),
@@ -3053,6 +3327,28 @@ impl CachyAllApp {
         ]
         .spacing(8);
 
+        if self.is_analyzing() {
+            col = col.push(
+                row![
+                    text(format!(
+                        "{} {} / {}",
+                        self.lang().t("Analisi:", "Analyzing:"),
+                        self.grabber_done,
+                        self.grabber_total
+                    ))
+                    .size(13),
+                    progress_bar(0.0..=self.grabber_total as f32, self.grabber_done as f32)
+                        .height(8),
+                    button(text(self.lang().t("Interrompi", "Stop")).size(12))
+                        .on_press(Message::GrabberStop)
+                        .padding([5, 10])
+                        .style(button::secondary),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+
         let filter_q = self.grabber_filter.trim().to_ascii_lowercase();
         let mut items_col = column![].spacing(6);
         if self.grabber_items.is_empty() {
@@ -3078,7 +3374,9 @@ impl CachyAllApp {
                 } else {
                     "[HTTP]"
                 };
-                let meta = if let Some(sz) = item.total_size {
+                let meta = if is_web_page(item) {
+                    self.lang().t("Pagina web", "Web page").into()
+                } else if let Some(sz) = item.total_size {
                     format_bytes(sz)
                 } else if let Some(dur) = item.duration_secs {
                     format!("Durata {}", format_duration(dur))
@@ -3116,8 +3414,199 @@ impl CachyAllApp {
             }
         }
 
-        col = col.push(scrollable(items_col).height(Length::Fill));
+        col = col.push(
+            scrollable(items_col.padding(iced::Padding::ZERO.right(14))).height(Length::Fill),
+        );
         col.height(Length::Fill).into()
+    }
+
+    fn view_follows_tab(&self) -> Element<'_, Message> {
+        let l = self.lang();
+        let muted = Color::from_rgb(0.65, 0.68, 0.74);
+        let submit = if self.follow_busy {
+            button(text(l.t("Controllo...", "Checking...")).size(14)).padding([7, 14])
+        } else {
+            button(text(l.t("Segui", "Follow")).size(14))
+                .on_press(Message::FollowSubmit)
+                .padding([7, 14])
+        };
+        let mut col = column![
+            row![
+                text_input(
+                    l.t(
+                        "Indirizzo di un canale, di una playlist o di un file...",
+                        "Address of a channel, a playlist or a file...",
+                    ),
+                    &self.follow_url
+                )
+                .on_input(Message::FollowUrlChanged)
+                .on_submit(Message::FollowSubmit)
+                .padding(7),
+                text(l.t("ogni", "every")).size(13),
+                pick_list(
+                    INTERVALS,
+                    Some(self.follow_interval),
+                    Message::FollowIntervalChanged
+                )
+                .padding([5, 8]),
+                submit,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text(l.t("Destinazione:", "Destination:")).size(13),
+                text_input("", &self.follow_dest)
+                    .on_input(Message::FollowDestChanged)
+                    .padding(6),
+                button(text(l.t("Sfoglia...", "Browse...")).size(13))
+                    .on_press(Message::BrowseFolder(FolderPickTarget::FollowDest))
+                    .padding([6, 12]),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            media_choices(
+                self.follow_media_mode,
+                &self.follow_quality,
+                &self.follow_format,
+                self.follow_sub_lang,
+                MediaMessages {
+                    mode: Message::FollowMediaModeChanged,
+                    quality: Message::FollowQualityChanged,
+                    format: Message::FollowFormatChanged,
+                    sub_lang: Message::FollowSubLangChanged,
+                },
+            ),
+            checkbox(
+                l.t(
+                    "Scarica subito le novità (altrimenti restano in pausa e ricevi solo un avviso)",
+                    "Download news right away (otherwise they stay paused and you only get a notice)"
+                ),
+                self.follow_auto
+            )
+            .size(16)
+            .text_size(13)
+            .on_toggle(Message::FollowAutoToggled),
+            horizontal_rule(1),
+        ]
+        .spacing(8);
+
+        let mut list = column![].spacing(8);
+        if self.follows.is_empty() {
+            list = list.push(
+                container(
+                    column![
+                        text(l.t("Non segui ancora nulla", "You are not following anything yet"))
+                            .size(18),
+                        text(l.t(
+                            "Quello che c'è già non viene scaricato: solo le novità da adesso in poi.",
+                            "What is already there is not downloaded: only news from now on."
+                        ))
+                        .size(13)
+                        .color(muted),
+                    ]
+                    .spacing(6)
+                    .align_x(Alignment::Center),
+                )
+                .padding(30)
+                .center_x(Length::Fill),
+            );
+        }
+        let hide = self.settings.privacy.mode != PrivacyMode::Off && !self.privacy_reveal_names;
+        for f in &self.follows {
+            list = list.push(self.view_follow_card(f, hide));
+        }
+        col = col.push(scrollable(list).height(Length::Fill));
+        col.into()
+    }
+
+    fn view_follow_card<'a>(&'a self, f: &'a Follow, hide: bool) -> Element<'a, Message> {
+        let l = self.lang();
+        let id = f.id;
+        let interval = IntervalChoice(f.interval_minutes);
+        let (auto, paused) = (f.auto_download, f.paused);
+        let kind = match f.kind {
+            FollowKind::Media => l.t("canale o playlist", "channel or playlist"),
+            FollowKind::File => "file",
+        };
+        let when = match f.minutes_since_check() {
+            _ if paused => l.t("in pausa", "paused").to_string(),
+            None => l.t("controllo in corso", "checking").to_string(),
+            Some(minutes) => match minutes {
+                0 => l.t("controllato ora", "checked just now").to_string(),
+                1..=59 => format!(
+                    "{} {minutes} min {}",
+                    l.t("controllato", "checked"),
+                    l.t("fa", "ago")
+                ),
+                _ => format!(
+                    "{} {} h {}",
+                    l.t("controllato", "checked"),
+                    minutes / 60,
+                    l.t("fa", "ago")
+                ),
+            },
+        };
+        let title = if hide {
+            l.t("Link seguito", "Followed link")
+        } else {
+            f.title.as_str()
+        };
+        let small = |label: &'a str, message: Message| {
+            button(text(label).size(12))
+                .on_press(message)
+                .padding([5, 10])
+                .style(button::secondary)
+        };
+        let mut info = column![
+            text(title).size(15),
+            text(format!("{kind}  •  {when}  •  {}", f.dest_dir.display()))
+                .size(12)
+                .color(Color::from_rgb(0.65, 0.7, 0.75)),
+        ]
+        .spacing(3);
+        if let Some(e) = &f.last_error {
+            info = info.push(
+                text(format!(
+                    "{}: {e}",
+                    l.t("Ultimo controllo fallito", "Last check failed")
+                ))
+                .size(12)
+                .color(Color::from_rgb(1.0, 0.62, 0.52)),
+            );
+        }
+        let controls = row![
+            text(l.t("ogni", "every")).size(12),
+            pick_list(INTERVALS, Some(interval), move |i| Message::FollowUpdate(
+                id, i, auto, paused
+            ))
+            .text_size(12)
+            .padding([3, 8]),
+            checkbox(l.t("Scarica subito", "Download right away"), auto)
+                .size(15)
+                .text_size(12)
+                .on_toggle(move |v| Message::FollowUpdate(id, interval, v, paused)),
+            Space::with_width(Length::Fill),
+            small(l.t("Controlla ora", "Check now"), Message::FollowCheck(id)),
+            small(
+                if paused {
+                    l.t("Riprendi", "Resume")
+                } else {
+                    l.t("Pausa", "Pause")
+                },
+                Message::FollowUpdate(id, interval, auto, !paused),
+            ),
+            small(
+                l.t("Smetti di seguire", "Unfollow"),
+                Message::FollowRemove(id),
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        container(column![info, controls].spacing(8))
+            .padding(10)
+            .width(Length::Fill)
+            .style(card_style)
+            .into()
     }
 
     fn view_vault_tab(&self) -> Element<'_, Message> {
@@ -3152,7 +3641,7 @@ impl CachyAllApp {
                         .color(Color::from_rgb(0.75, 0.78, 0.85)),
                     Space::with_width(Length::Fill),
                     button(text("Apri Privacy").size(12))
-                        .on_press(Message::ToggleSettings)
+                        .on_press(Message::OpenPrivacySettings)
                         .padding([5, 10]),
                 ]
                 .spacing(8)
@@ -3540,7 +4029,6 @@ impl CachyAllApp {
         container(scrollable(content.padding(4)))
             .padding(12)
             .width(Length::Fill)
-            .max_height(360)
             .style(modal_style)
             .into()
     }
@@ -3559,6 +4047,7 @@ impl CachyAllApp {
                 text("Aggiungi nuovo URL (file diretto o video YouTube/HLS)").size(16),
                 row![
                     text_input("https://...", &self.add_url_input)
+                        .id(ADD_URL_INPUT_ID)
                         .on_input(Message::AddUrlInputChanged)
                         .on_submit(Message::ProbeManualUrl)
                         .padding(7),
@@ -3764,6 +4253,18 @@ impl CachyAllApp {
             SettingsTab::Network => {
                 let browsers: Vec<String> = COOKIE_BROWSERS.iter().map(|s| s.to_string()).collect();
                 tab_body = tab_body
+                    .push(
+                        checkbox(
+                            self.lang().t(
+                                "Verifica automaticamente i file se il sito pubblica un checksum",
+                                "Verify files automatically when the site publishes a checksum",
+                            ),
+                            self.settings.auto_verify_checksum,
+                        )
+                        .size(15)
+                        .on_toggle(Message::AutoVerifyToggled),
+                    )
+                    .push(self.view_network_rules())
                     .push(
                         row![
                             text(self.lang().t("Download simultanei:", "Max concurrent:"))
@@ -4449,6 +4950,7 @@ impl CachyAllApp {
             DownloadStatus::Error => "Errore",
             DownloadStatus::LinkExpired => "Link scaduto",
             DownloadStatus::WaitingVault => "In attesa del vault",
+            DownloadStatus::WaitingNetwork => "In attesa della rete",
         };
 
         let size_str = match dl.total_size {
@@ -4519,12 +5021,27 @@ impl CachyAllApp {
                     );
                 }
             }
-            DownloadStatus::Paused | DownloadStatus::Error | DownloadStatus::WaitingVault => {
+            DownloadStatus::Paused
+            | DownloadStatus::Error
+            | DownloadStatus::WaitingVault
+            | DownloadStatus::WaitingNetwork => {
+                let label = if dl.checksum_failed {
+                    self.lang().t("Scarica di nuovo", "Download again")
+                } else {
+                    "Riprendi"
+                };
                 actions = actions.push(
-                    button(text("Riprendi").size(12))
+                    button(text(label).size(12))
                         .on_press(Message::ResumeDownload(dl.id))
                         .padding([5, 10]),
                 );
+                if dl.checksum_failed {
+                    actions = actions.push(
+                        button(text(self.lang().t("Tieni comunque", "Keep anyway")).size(12))
+                            .on_press(Message::KeepDespiteChecksum(dl.id))
+                            .padding([5, 10]),
+                    );
+                }
             }
             DownloadStatus::LinkExpired => {
                 actions = actions.push(
@@ -4639,6 +5156,165 @@ impl CachyAllApp {
             .into()
     }
 
+    fn save_current_settings(&self) -> Task<Message> {
+        self.send_ipc(IpcRequest::UpdateSettings {
+            settings: self.settings.clone(),
+        })
+    }
+
+    fn vpn_auto_label(&self) -> String {
+        self.lang().t("Automatica", "Automatic").to_string()
+    }
+
+    /// Network rules, saved as soon as they are changed.
+    fn view_network_rules(&self) -> Element<'_, Message> {
+        let l = self.lang();
+        let mut rules = column![
+            checkbox(
+                l.t(
+                    "Metti in attesa i download se la connessione è a consumo (hotspot, rete mobile)",
+                    "Hold downloads while the connection is metered (hotspot, mobile data)",
+                ),
+                self.settings.pause_on_metered,
+            )
+            .size(15)
+            .on_toggle(Message::PauseOnMeteredToggled),
+            checkbox(
+                l.t(
+                    "Scarica solo con la VPN attiva",
+                    "Download only while a VPN is active"
+                ),
+                self.settings.vpn_only,
+            )
+            .size(15)
+            .on_toggle(Message::VpnOnlyToggled),
+        ]
+        .spacing(9);
+
+        if self.settings.vpn_only {
+            let auto = self.vpn_auto_label();
+            let chosen = self.settings.vpn_interface.clone();
+            let mut choices = vec![auto.clone()];
+            choices.extend(cachyall_core::network::interface_names());
+            if let Some(name) = &chosen
+                && !choices.contains(name)
+            {
+                choices.push(name.clone());
+            }
+            let (status, color) = match cachyall_core::network::active_vpn(chosen.as_deref()) {
+                Some(t) => (
+                    format!("{} {}", l.t("VPN attiva:", "VPN active:"), t.interface),
+                    Color::from_rgb(0.45, 0.9, 0.7),
+                ),
+                None => (
+                    l.t(
+                        "Nessuna VPN attiva: i download aspettano",
+                        "No active VPN: downloads are on hold",
+                    )
+                    .to_string(),
+                    Color::from_rgb(1.0, 0.72, 0.42),
+                ),
+            };
+            rules = rules.push(
+                row![
+                    text(l.t("Interfaccia VPN:", "VPN interface:"))
+                        .size(13)
+                        .width(Length::Fixed(190.0)),
+                    pick_list(
+                        choices,
+                        Some(chosen.unwrap_or(auto)),
+                        Message::VpnInterfaceSelected
+                    )
+                    .padding([5, 10]),
+                    text(status).size(12).color(color),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+        rules.into()
+    }
+
+    /// Adds links to the ones being analysed.
+    fn analyze_links(&mut self, urls: Vec<String>) -> Task<Message> {
+        if !self.is_analyzing() {
+            (self.grabber_done, self.grabber_total) = (0, 0);
+        }
+        self.grabber_total += urls.len();
+        for url in urls {
+            self.grabber_queue.push_back((self.grabber_next_order, url));
+            self.grabber_next_order += 1;
+        }
+        self.analyze_next()
+    }
+
+    fn is_analyzing(&self) -> bool {
+        self.grabber_running > 0 || !self.grabber_queue.is_empty()
+    }
+
+    /// Keeps a few analyses going at once, one link each: results show up as they come.
+    fn analyze_next(&mut self) -> Task<Message> {
+        const PARALLEL: usize = 8;
+        let mut tasks = Vec::new();
+        while self.grabber_running < PARALLEL
+            && let Some((order, url)) = self.grabber_queue.pop_front()
+        {
+            self.grabber_running += 1;
+            let sock = self.paths.socket_path.clone();
+            let batch = self.grabber_batch;
+            tasks.push(Task::perform(
+                async move {
+                    let request = IpcRequest::GrabLinks {
+                        urls: vec![url],
+                        headers: DownloadHeaders::default(),
+                    };
+                    match send_request(&sock, &request).await {
+                        Ok(IpcResponse::Grabbed { items }) => Ok(items),
+                        Ok(IpcResponse::Error { message }) => Err(message),
+                        Ok(_) => Err("Risposta inattesa dal daemon".into()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                },
+                move |result| Message::GrabberAnalyzed {
+                    batch,
+                    order,
+                    result,
+                },
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Keeps only some of the grabbed links.
+    fn retain_grabbed(&mut self, keep: impl Fn(&GrabbedLink) -> bool) {
+        let mut kept = self.grabber_items.iter().map(&keep);
+        self.grabber_order.retain(|_| kept.next().unwrap_or(false));
+        self.grabber_items.retain(|i| keep(i));
+    }
+
+    fn go_to(&mut self, screen: Screen) {
+        if !self.screen.is_temporary() {
+            self.return_to = self.screen;
+        }
+        if screen != Screen::UpdateLink {
+            self.update_link_draft = None;
+        }
+        self.screen = screen;
+    }
+
+    fn go_back(&mut self) {
+        self.screen = self.return_to;
+    }
+
+    /// Shows the download waiting to be confirmed, or goes back if there is none left.
+    fn show_confirmation(&mut self) {
+        if self.active_confirm.is_some() {
+            self.go_to(Screen::Confirm);
+        } else if self.screen.is_temporary() {
+            self.go_back();
+        }
+    }
+
     fn enqueue_confirmation(&mut self, conf: PendingConfirmation) {
         if self.active_confirm.is_none() {
             let q_opts = quality_presets_from_probe(conf.media_probe.as_ref());
@@ -4663,6 +5339,10 @@ impl CachyAllApp {
                 prefix_upload_date: false,
                 file_password: String::new(),
             });
+            // Settings may have unsaved changes: the toolbar button is enough there
+            if self.screen != Screen::Settings {
+                self.go_to(Screen::Confirm);
+            }
         } else {
             let already = self.active_confirm.as_ref().and_then(|d| d.request_id)
                 == Some(conf.request_id)

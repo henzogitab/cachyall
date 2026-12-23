@@ -1,8 +1,11 @@
 {
   "manifest_version": 3,
-  "name": "CachyAll Download Interceptor",
-  "version": "1.1.0",
-  "description": "Intercepts Brave/Chromium downloads and sniffs video/audio streams (HLS/DASH/MP4) for CachyAll.",
+  "name": "CachyAll",
+  "version": "1.2.1",
+  "description": "__MSG_description__",
+  "default_locale": "en",
+  "minimum_chrome_version": "116",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwOIWGkn8h9L2CnhxU5OnuhSrZXNwDxzbOEheOK4jC9UlLxk60HEjfbnOwAliwQcRQLSwZ5Cueht5QSHcs6H3DDs3mqY6gFRdi2u3CNdCCQq7EhU+wPEMF7nzXzDM2u36vj/a9L6ekR4Jn/JkkclWIn++lPUM+pO5QaQFifqF+eYQTIel+8ZvbxgZU9uaV1AH26j1HlyD2YJujCo3sx2BcEor11gkq+MspeKO1fI4sXBKLZJaPkzGoW1kPZoY7+8ICOfZuAINfbjbYuzVTXnREXniLl/ek+l6yrKn18GowO3/AjsI7ZP7nTgnXqAoYLe0nE15Zke4gz9M+cmOO3Q3FwIDAQAB",
   "icons": {
     "16": "icons/icon-16.png",
     "48": "icons/icon-48.png",
@@ -15,7 +18,8 @@
     "storage",
     "contextMenus",
     "tabs",
-    "webRequest"
+    "webRequest",
+    "scripting"
   ],
   "host_permissions": [
     "http://*/*",
@@ -31,6 +35,14 @@
       "16": "icons/icon-16.png",
       "48": "icons/icon-48.png",
       "128": "icons/icon-128.png"
+    }
+  },
+  "commands": {
+    "send-page": {
+      "suggested_key": {
+        "default": "Alt+Shift+D"
+      },
+      "description": "__MSG_commandSendPage__"
     }
   }
 }

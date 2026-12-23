@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow};
-use cachyall_core::{AppPaths, BrowserInterceptPayload, IpcRequest, IpcResponse};
+use cachyall_core::config::validate_http_url;
+use cachyall_core::{AppPaths, BrowserInterceptPayload, GuiAction, IpcRequest, IpcResponse};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -12,6 +13,10 @@ use std::time::{Duration, Instant};
 struct NativeIncoming {
     action: String,
     payload: Option<BrowserInterceptPayload>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    urls: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -20,6 +25,8 @@ struct NativeOutgoing {
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
 }
+
+const MAX_GRABBED_LINKS: usize = 1000;
 
 fn main() {
     let res = run();
@@ -41,30 +48,64 @@ fn run() -> Result<Option<String>> {
     let paths = AppPaths::discover();
 
     match msg.action.as_str() {
-        "ping" => Ok(Some("cachyall-host ready".into())),
+        // The version tells the extension what it can ask for
+        "ping" => Ok(Some(format!(
+            "cachyall-host ready {}",
+            env!("CARGO_PKG_VERSION")
+        ))),
+        "follow" => {
+            let url = msg.url.ok_or_else(|| anyhow!("Missing url"))?;
+            validate_http_url(&url)?;
+            send_to_daemon(
+                &paths,
+                &IpcRequest::OpenInGui {
+                    action: GuiAction::Follow { url },
+                },
+            )
+        }
+        "grab" => {
+            let mut urls = msg.urls;
+            urls.retain(|u| validate_http_url(u).is_ok());
+            urls.truncate(MAX_GRABBED_LINKS);
+            if urls.is_empty() {
+                return Err(anyhow!("Nessun link valido"));
+            }
+            send_to_daemon(
+                &paths,
+                &IpcRequest::OpenInGui {
+                    action: GuiAction::Grab { urls },
+                },
+            )
+        }
         "intercept" => {
             let payload = msg
                 .payload
                 .ok_or_else(|| anyhow!("Missing payload for intercept action"))?;
 
-            // Connect to cachyalld; if not running, launch cachyall (GUI + daemon) detached from Brave!
-            let stream = match UnixStream::connect(&paths.socket_path) {
-                Ok(s) => s,
-                Err(_) => {
-                    spawn_cachyall_detached()?;
-                    wait_for_socket(&paths.socket_path, Duration::from_secs(6))?
-                }
-            };
-
-            let req = IpcRequest::InterceptFromBrowser { payload };
-            let resp = send_ipc_request(stream, &req)?;
-            match resp {
-                IpcResponse::Ok { message } => Ok(message),
-                IpcResponse::Error { message } => Err(anyhow!(message)),
-                _ => Ok(Some("sent".into())),
-            }
+            send_to_daemon(&paths, &IpcRequest::InterceptFromBrowser { payload })
         }
         other => Err(anyhow!("Unknown action: {other}")),
+    }
+}
+
+/// Sends a request, opening CachyAll (detached from the browser) if it is closed.
+fn send_to_daemon(paths: &AppPaths, req: &IpcRequest) -> Result<Option<String>> {
+    let stream = match UnixStream::connect(&paths.socket_path) {
+        Ok(s) => s,
+        Err(_) => {
+            spawn_cachyall_detached()?;
+            wait_for_socket(&paths.socket_path, Duration::from_secs(6))?
+        }
+    };
+    match send_ipc_request(stream, req)? {
+        // The daemon is running without an interface, for example to check the followed links
+        IpcResponse::Ok { message } if message.as_deref() == Some("gui_closed") => {
+            spawn_cachyall_detached()?;
+            Ok(Some("sent".into()))
+        }
+        IpcResponse::Ok { message } => Ok(message),
+        IpcResponse::Error { message } => Err(anyhow!(message)),
+        _ => Ok(Some("sent".into())),
     }
 }
 
@@ -97,7 +138,7 @@ fn write_native_message<T: Serialize>(val: &T) -> Result<()> {
 }
 
 fn send_ipc_request(mut stream: UnixStream, req: &IpcRequest) -> Result<IpcResponse> {
-    stream.set_read_timeout(Some(Duration::from_secs(12)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(40)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
     let mut json = serde_json::to_string(req)?;

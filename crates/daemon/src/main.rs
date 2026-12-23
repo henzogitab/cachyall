@@ -1,13 +1,17 @@
+mod follow_timer;
+mod metered;
+
 use anyhow::{Context, Result};
 use cachyall_core::config::validate_http_url;
 use cachyall_core::{
-    AppPaths, DaemonEvent, DownloadEngine, DownloadHeaders, IpcRequest, IpcResponse,
-    PendingConfirmation,
+    AppPaths, DaemonEvent, DownloadEngine, DownloadHeaders, GuiAction, IpcRequest, IpcResponse,
+    PendingConfirmation, PrivacyMode,
 };
 use std::collections::VecDeque;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify};
@@ -21,7 +25,31 @@ struct DaemonState {
     engine: Arc<DownloadEngine>,
     pending_confirmations: Mutex<VecDeque<PendingConfirmation>>,
     shutdown_notify: Notify,
+    /// Interfaces currently connected.
+    gui_count: AtomicUsize,
+    /// Requests from the browser to show in the first interface that connects.
+    pending_actions: Mutex<Vec<GuiAction>>,
+    /// Last time an interface was expected to open by itself.
+    gui_expected: std::sync::Mutex<Option<Instant>>,
 }
+
+impl DaemonState {
+    /// True if whoever is asking should open the interface. Not repeated while one is starting.
+    fn needs_gui(&self) -> bool {
+        if self.gui_count.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        let mut expected = self.gui_expected.lock().unwrap();
+        if expected.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+            return false;
+        }
+        *expected = Some(Instant::now());
+        true
+    }
+}
+
+/// Reply that tells the native host to open the interface.
+const GUI_CLOSED: &str = "gui_closed";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -31,6 +59,9 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| "cachyalld=info,cachyall_core=info".into()),
         )
         .init();
+
+    // Started by the timer: check the followed links, finish the downloads and exit
+    let once = std::env::args().any(|a| a == "--once");
 
     let paths = AppPaths::discover();
     paths.ensure_dirs()?;
@@ -47,7 +78,7 @@ async fn main() -> Result<()> {
         let _ = std::fs::remove_file(&paths.socket_path);
     }
 
-    let engine = DownloadEngine::new(&paths)?;
+    let engine = DownloadEngine::open(&paths, once)?;
     let listener = UnixListener::bind(&paths.socket_path)
         .with_context(|| format!("Failed to bind Unix socket {}", paths.socket_path.display()))?;
     let _ = std::fs::set_permissions(&paths.socket_path, std::fs::Permissions::from_mode(0o600));
@@ -58,7 +89,18 @@ async fn main() -> Result<()> {
         engine,
         pending_confirmations: Mutex::new(VecDeque::new()),
         shutdown_notify: Notify::new(),
+        gui_count: AtomicUsize::new(0),
+        pending_actions: Mutex::new(Vec::new()),
+        // Normally the daemon is started by an interface that is about to connect
+        gui_expected: std::sync::Mutex::new((!once).then(Instant::now)),
     });
+
+    tokio::spawn(follow_events(Arc::clone(&state.engine)));
+    if once {
+        tokio::spawn(exit_when_idle(Arc::clone(&state)));
+    }
+
+    tokio::spawn(watch_metered(Arc::clone(&state.engine)));
 
     // Listen for SIGINT / SIGTERM
     let state_sig = Arc::clone(&state);
@@ -73,7 +115,7 @@ async fn main() -> Result<()> {
             _ = term.recv() => {},
         }
         info!("Received termination signal, shutting down cachyalld...");
-        state_sig.shutdown_notify.notify_waiters();
+        state_sig.shutdown_notify.notify_one();
     });
 
     loop {
@@ -117,6 +159,160 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Keeps the system timer aligned with the followed links, and announces the news.
+async fn follow_events(engine: Arc<DownloadEngine>) {
+    let mut events = engine.subscribe();
+    let mut follows = engine.list_follows().ok();
+    loop {
+        if let Some(items) = follows.take() {
+            let minutes = items
+                .iter()
+                .filter(|f| !f.paused)
+                .map(|f| f.interval_minutes)
+                .min();
+            match tokio::task::spawn_blocking(move || follow_timer::sync(minutes)).await {
+                Ok(Err(e)) => warn!("Checks will only run while the app is open: {e:#}"),
+                Ok(Ok(())) => {}
+                Err(e) => warn!("Timer task failed: {e}"),
+            }
+        }
+        match events.recv().await {
+            Ok(DaemonEvent::FollowsUpdated { items }) => follows = Some(items),
+            Ok(DaemonEvent::FollowNews {
+                source,
+                titles,
+                started,
+            }) => {
+                let private = engine.get_settings().await.privacy.mode != PrivacyMode::Off;
+                let (summary, body) = news_text(&source, &titles, started, private);
+                std::thread::spawn(move || notify(&summary, &body));
+            }
+            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+fn news_text(source: &str, titles: &[String], started: bool, private: bool) -> (String, String) {
+    let n = titles.len();
+    let what = if n == 1 {
+        "1 novità".to_string()
+    } else {
+        format!("{n} novità")
+    };
+    let then = if started {
+        "Download avviato"
+    } else {
+        "In pausa: apri CachyAll e premi Riprendi per scaricare"
+    };
+    if private {
+        return (format!("CachyAll: {what}"), then.into());
+    }
+    let mut lines: Vec<&str> = titles.iter().take(3).map(String::as_str).collect();
+    if n > 3 {
+        lines.push("…");
+    }
+    (
+        format!("{source}: {what}"),
+        format!("{}\n{then}", lines.join("\n")),
+    )
+}
+
+fn notify(summary: &str, body: &str) {
+    let Ok(conn) = dbus::blocking::Connection::new_session() else {
+        return;
+    };
+    // Notifications accept some markup
+    let body = body
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let proxy = conn.with_proxy(
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        Duration::from_secs(3),
+    );
+    let _: Result<(u32,), _> = proxy.method_call(
+        "org.freedesktop.Notifications",
+        "Notify",
+        (
+            "CachyAll",
+            0u32,
+            "org.cachyall.CachyAll",
+            summary,
+            body,
+            Vec::<String>::new(),
+            dbus::arg::PropMap::new(),
+            -1i32,
+        ),
+    );
+}
+
+/// Ends a daemon started by the timer once there is nothing left to do, unless an interface has
+/// connected in the meantime.
+async fn exit_when_idle(state: Arc<DaemonState>) {
+    let mut idle_checks = 0;
+    while idle_checks < 5 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if state.gui_count.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        let waiting_for_user = !state.pending_confirmations.lock().await.is_empty()
+            || !state.pending_actions.lock().await.is_empty();
+        if waiting_for_user || state.engine.has_pending_work().await {
+            idle_checks = 0;
+        } else {
+            idle_checks += 1;
+        }
+    }
+    info!("Followed links checked, nothing left to do");
+    state.shutdown_notify.notify_one();
+}
+
+/// Starts listening to NetworkManager the first time the metered rule is turned on.
+async fn watch_metered(engine: Arc<DownloadEngine>) {
+    let mut events = engine.subscribe();
+    while !engine.get_settings().await.pause_on_metered {
+        if let Err(tokio::sync::broadcast::error::RecvError::Closed) = events.recv().await {
+            return;
+        }
+    }
+    std::thread::spawn(move || metered::watch(|m| engine.set_metered(m)));
+}
+
+/// Counts the connected interfaces, however the connection ends.
+struct ConnectedGui(Arc<DaemonState>);
+
+impl ConnectedGui {
+    fn new(state: &Arc<DaemonState>) -> Self {
+        state.gui_count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(state))
+    }
+}
+
+impl Drop for ConnectedGui {
+    fn drop(&mut self) {
+        self.0.gui_count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// `sent` if an interface is open, otherwise a request to open it.
+fn browser_reply(state: &DaemonState, sent: &str) -> IpcResponse {
+    let message = if state.needs_gui() { GUI_CLOSED } else { sent };
+    IpcResponse::Ok {
+        message: Some(message.into()),
+    }
+}
+
+fn unit_reply(result: Result<()>) -> IpcResponse {
+    match result {
+        Ok(()) => IpcResponse::Ok { message: None },
+        Err(e) => IpcResponse::Error {
+            message: e.to_string(),
+        },
+    }
+}
+
 async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -156,6 +352,8 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
 
         if matches!(req, IpcRequest::Subscribe) {
             let mut rx = state.engine.subscribe();
+            let _connected = ConnectedGui::new(&state);
+            state.engine.release_queue();
             write_json_line(
                 &mut write_half,
                 &IpcResponse::Ok {
@@ -173,6 +371,14 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
                     };
                     write_json_line(&mut write_half, &ev).await?;
                 }
+            }
+
+            if let Ok(items) = state.engine.list_follows() {
+                write_json_line(&mut write_half, &DaemonEvent::FollowsUpdated { items }).await?;
+            }
+            for action in state.pending_actions.lock().await.drain(..) {
+                write_json_line(&mut write_half, &DaemonEvent::GuiActionRequested { action })
+                    .await?;
             }
 
             loop {
@@ -234,15 +440,9 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                 };
             }
             if cachyall_core::ytdlp::is_media_url(&url) {
-                let s = state.engine.get_settings().await;
                 match tokio::time::timeout(
                     Duration::from_secs(20),
-                    cachyall_core::ytdlp::probe_media(
-                        &url,
-                        &headers,
-                        s.proxy_url.as_deref(),
-                        s.ytdlp_cookies_browser.as_deref(),
-                    ),
+                    state.engine.probe_media(&url, &headers),
                 )
                 .await
                 {
@@ -280,15 +480,9 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                     message: e.to_string(),
                 };
             }
-            let s = state.engine.get_settings().await;
             match tokio::time::timeout(
                 Duration::from_secs(20),
-                cachyall_core::ytdlp::probe_media(
-                    &url,
-                    &headers,
-                    s.proxy_url.as_deref(),
-                    s.ytdlp_cookies_browser.as_deref(),
-                ),
+                state.engine.probe_media(&url, &headers),
             )
             .await
             {
@@ -328,12 +522,7 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
             if is_media {
                 let media_probe = tokio::time::timeout(
                     Duration::from_secs(15),
-                    cachyall_core::ytdlp::probe_media(
-                        &payload.url,
-                        &headers,
-                        settings.proxy_url.as_deref(),
-                        settings.ytdlp_cookies_browser.as_deref(),
-                    ),
+                    state.engine.probe_media(&payload.url, &headers),
                 )
                 .await
                 .ok()
@@ -390,9 +579,7 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                     .engine
                     .emit_event(DaemonEvent::ConfirmRequested { confirmation });
 
-                return IpcResponse::Ok {
-                    message: Some("queued_for_media_confirmation".into()),
-                };
+                return browser_reply(state, "queued_for_media_confirmation");
             }
 
             let probe = tokio::time::timeout(
@@ -419,7 +606,7 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                 .unwrap_or_else(|| cachyall_core::engine::filename_from_url(&payload.url));
 
             // If probe failed or missed total_size, preserve total_bytes reported by Brave
-            let probe = match (probe, payload.total_bytes) {
+            let mut probe = match (probe, payload.total_bytes) {
                 (Some(mut p), Some(tb)) => {
                     if p.total_size.is_none() {
                         p.total_size = Some(tb);
@@ -439,6 +626,12 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                 }),
                 (None, None) => None,
             };
+            // Keep the link before redirects: a published checksum is next to that one
+            if let (Some(p), Some(original)) = (&mut probe, payload.original_url)
+                && validate_http_url(&original).is_ok()
+            {
+                p.url = original;
+            }
 
             let clean_name = cachyall_core::engine::sanitize_filename(&suggested_filename);
             let dest_dir =
@@ -468,9 +661,7 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                 .engine
                 .emit_event(DaemonEvent::ConfirmRequested { confirmation });
 
-            IpcResponse::Ok {
-                message: Some("queued_for_confirmation".into()),
-            }
+            browser_reply(state, "queued_for_confirmation")
         }
         IpcRequest::DismissConfirmation { request_id } => {
             state
@@ -537,6 +728,14 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                 message: e.to_string(),
             },
         },
+        IpcRequest::KeepDespiteChecksum { id } => {
+            match state.engine.keep_despite_checksum(id).await {
+                Ok(()) => IpcResponse::Ok { message: None },
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
         IpcRequest::SetFilePassword { id, password } => {
             match state.engine.set_file_password(id, password).await {
                 Ok(()) => IpcResponse::Ok { message: None },
@@ -647,6 +846,40 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
             state.engine.screen_locked().await;
             IpcResponse::Ok { message: None }
         }
+        IpcRequest::ListFollows => match state.engine.list_follows() {
+            Ok(items) => IpcResponse::Follows { items },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::AddFollow { follow } => {
+            unit_reply(state.engine.add_follow(follow).await.map(|_| ()))
+        }
+        IpcRequest::UpdateFollow {
+            id,
+            interval_minutes,
+            auto_download,
+            paused,
+        } => unit_reply(
+            state
+                .engine
+                .update_follow(id, interval_minutes, auto_download, paused),
+        ),
+        IpcRequest::RemoveFollow { id } => unit_reply(state.engine.remove_follow(id)),
+        IpcRequest::CheckFollow { id } => unit_reply(state.engine.check_follow_now(id)),
+        IpcRequest::OpenInGui { action } => {
+            if state.gui_count.load(Ordering::SeqCst) > 0 {
+                state
+                    .engine
+                    .emit_event(DaemonEvent::GuiActionRequested { action });
+            } else {
+                let mut pending = state.pending_actions.lock().await;
+                if pending.len() < MAX_PENDING_CONFIRMATIONS {
+                    pending.push(action);
+                }
+            }
+            browser_reply(state, "sent")
+        }
         IpcRequest::ListVault => match state.engine.list_vault().await {
             Ok(items) => IpcResponse::VaultList {
                 items,
@@ -681,7 +914,7 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
             },
         },
         IpcRequest::Shutdown => {
-            state.shutdown_notify.notify_waiters();
+            state.shutdown_notify.notify_one();
             IpcResponse::Ok {
                 message: Some("shutting_down".into()),
             }
@@ -729,4 +962,19 @@ async fn write_json_line<T: serde::Serialize>(
     writer.write_all(data.as_bytes()).await?;
     writer.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::news_text;
+
+    #[test]
+    fn notifications_respect_privacy() {
+        let titles: Vec<String> = (1..=5).map(|i| format!("Video {i}")).collect();
+        let (summary, body) = news_text("Canale", &titles, true, false);
+        assert_eq!(summary, "Canale: 5 novità");
+        assert!(body.contains("Video 3") && !body.contains("Video 4"));
+        let (summary, body) = news_text("Canale", &titles[..1], false, true);
+        assert!(!summary.contains("Canale") && !body.contains("Video"));
+    }
 }

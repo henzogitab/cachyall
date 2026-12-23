@@ -1,245 +1,218 @@
-const enabledEl = document.getElementById("enabled");
-const minSizeEl = document.getElementById("minSizeMb");
-const pause5Btn = document.getElementById("pause5Btn");
-const toggleSiteBtn = document.getElementById("toggleSiteBtn");
-const testBtn = document.getElementById("testBtn");
-const statusEl = document.getElementById("status");
-const extIdHint = document.getElementById("extIdHint");
-const downloadPageMediaBtn = document.getElementById("downloadPageMediaBtn");
-const mediaSection = document.getElementById("mediaSection");
-const mediaListEl = document.getElementById("mediaList");
+const $ = (id) => document.getElementById(id);
+const t = (key, ...args) => chrome.i18n.getMessage(key, args.map(String)) || key;
 
-const KNOWN_VIDEO_HOSTS = [
-  "youtube.com",
-  "youtu.be",
-  "music.youtube.com",
-  "twitch.tv",
-  "vimeo.com",
-  "dailymotion.com",
-  "soundcloud.com",
-  "bandcamp.com",
-  "tiktok.com",
-  "instagram.com",
-  "x.com",
-  "twitter.com",
-  "reddit.com",
-  "rumble.com",
-  "odysee.com"
+const PAUSE_MS = 5 * 60 * 1000;
+const VIDEO_HOSTS = [
+  "youtube.com", "youtu.be", "twitch.tv", "vimeo.com", "dailymotion.com", "soundcloud.com",
+  "bandcamp.com", "tiktok.com", "instagram.com", "x.com", "twitter.com", "reddit.com",
+  "rumble.com", "odysee.com"
 ];
+const FILE_LINK =
+  /\.(zip|7z|rar|tar|t?gz|t?bz2|t?xz|zst|iso|img|deb|rpm|appimage|flatpak|exe|msi|dmg|apk|pdf|epub|docx?|xlsx?|pptx?|od[tsp]|mp3|flac|m4a|ogg|opus|wav|mp4|mkv|webm|avi|mov|torrent|metalink|meta4)$/i;
 
-let currentTab = null;
-let currentHost = null;
-let excludedDomains = [];
-let pausedUntil = 0;
+let tab = null;
+let host = null;
+let config = null;
 
-function renderPauseButton() {
-  const remainingMs = pausedUntil - Date.now();
-  if (remainingMs > 0) {
-    const mins = Math.floor(remainingMs / 60000);
-    const secs = Math.floor((remainingMs % 60000) / 1000);
-    pause5Btn.textContent = `Riprendi ora (in pausa ${mins}m ${String(secs).padStart(2, "0")}s)`;
-    pause5Btn.className = "excluded";
-  } else {
-    pause5Btn.textContent = "Pausa intercettazione 5 min";
-    pause5Btn.className = "secondary";
+function hostMatches(name, domain) {
+  return name === domain || name.endsWith(`.${domain}`);
+}
+
+/** What can be done with a page: { video, follow } hold the label of each button. */
+function pageActions(url) {
+  if (!VIDEO_HOSTS.some((d) => hostMatches(host, d))) return {};
+  if (!hostMatches(host, "youtube.com")) {
+    return { video: "downloadPage", follow: "followPage" };
   }
-}
-
-function isKnownVideoSite(host) {
-  if (!host) return false;
-  return KNOWN_VIDEO_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
-}
-
-function formatBytes(b) {
-  if (!b || b <= 0) return "";
-  if (b >= 1024 * 1024) return ` (${(b / (1024 * 1024)).toFixed(1)} MB)`;
-  return ` (${(b / 1024).toFixed(0)} KB)`;
-}
-
-function renderSiteButton() {
-  if (!currentHost) {
-    toggleSiteBtn.style.display = "none";
-    return;
+  const path = url.pathname;
+  if (/^\/(watch$|shorts\/|live\/)/.test(path)) {
+    return { video: "downloadVideo", follow: "followChannel" };
   }
-  toggleSiteBtn.style.display = "block";
-  const isExcluded = excludedDomains.includes(currentHost);
-  if (isExcluded) {
-    toggleSiteBtn.textContent = `Riattiva su ${currentHost}`;
-    toggleSiteBtn.className = "excluded";
-  } else {
-    toggleSiteBtn.textContent = `Escludi ${currentHost} (usa Brave)`;
-    toggleSiteBtn.className = "secondary";
-  }
+  if (path === "/playlist") return { video: "downloadPage", follow: "followPlaylist" };
+  if (/^\/(@|channel\/|c\/|user\/)/.test(path)) return { follow: "followChannel" };
+  return {}; // Home page, search results...
 }
 
-async function sendMediaItem(url, size) {
-  statusEl.textContent = "Invio a CachyAll in corso...";
-  statusEl.className = "status";
-  try {
-    const resp = await chrome.runtime.sendMessage({
-      type: "send_media",
-      url,
-      size: size || null,
-      pageTitle: currentTab?.title || null,
-      referer: currentTab?.url || null
-    });
-    if (resp?.ok) {
-      statusEl.textContent = "Inviato a CachyAll! Scegli qualità o Solo Audio nella finestra.";
-      statusEl.className = "status ok";
-    } else {
-      statusEl.textContent = `Errore: ${resp?.message || "host non raggiungibile"}`;
-      statusEl.className = "status err";
+function showMessage(text, bad = false) {
+  const el = $("message");
+  el.textContent = text;
+  el.classList.toggle("bad", bad);
+  el.hidden = !text;
+}
+
+async function ask(type, extra = {}) {
+  const resp = await chrome.runtime.sendMessage({ type, tab, ...extra });
+  if (!resp?.ok) throw new Error(resp?.message || t("unknownError"));
+  return resp.value;
+}
+
+/** Runs the action of a button and shows how it went. */
+function onPress(button, type, extra) {
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    showMessage(t("sending"));
+    try {
+      showMessage(await ask(type, extra));
+    } catch (err) {
+      showMessage(err.message, true);
     }
-  } catch (err) {
-    statusEl.textContent = `Errore: ${err?.message || String(err)}`;
-    statusEl.className = "status err";
+    button.disabled = false;
+  });
+}
+
+function showButton(id, label, type, extra) {
+  const button = $(id);
+  button.textContent = label;
+  button.hidden = false;
+  onPress(button, type, extra);
+}
+
+function renderConfig() {
+  const left = Math.ceil((config.pausedUntil - Date.now()) / 60000);
+  const paused = left > 0;
+  const siteOff = host && config.excludedDomains.some((d) => hostMatches(host, d));
+  $("enabled").checked = config.enabled;
+  $("interceptState").textContent = !config.enabled
+    ? t("interceptOff")
+    : paused
+      ? t("interceptPaused", left)
+      : siteOff
+        ? t("interceptSiteOff")
+        : t("interceptOn");
+  $("pause").textContent = paused ? t("resume") : t("pause");
+  $("site").hidden = !host;
+  if (host) $("site").textContent = siteOff ? t("includeSite", host) : t("excludeSite", host);
+}
+
+async function save(changes) {
+  Object.assign(config, changes);
+  await chrome.storage.local.set(changes);
+  renderConfig();
+}
+
+function formatSize(bytes) {
+  if (!bytes) return "";
+  return bytes >= 1024 * 1024
+    ? ` · ${(bytes / (1024 * 1024)).toFixed(1)} MB`
+    : ` · ${Math.round(bytes / 1024)} KB`;
+}
+
+function renderMedia(items) {
+  $("media").hidden = items.length === 0;
+  for (const item of items) {
+    const row = document.createElement("li");
+    const info = document.createElement("div");
+    const name = document.createElement("span");
+    name.textContent = item.label;
+    name.title = item.url;
+    const detail = document.createElement("span");
+    detail.className = "detail";
+    detail.textContent = item.kind + formatSize(item.size);
+    info.append(name, detail);
+    const button = document.createElement("button");
+    button.textContent = t("download");
+    onPress(button, "media", { url: item.url, size: item.size });
+    row.append(info, button);
+    $("mediaList").append(row);
   }
 }
 
-function renderMediaList(items) {
-  mediaListEl.textContent = "";
-  if (!items || items.length === 0) {
-    mediaSection.style.display = "none";
+function browserName() {
+  if (/Firefox/.test(navigator.userAgent)) return "firefox";
+  if (navigator.brave) return "brave";
+  if (/Vivaldi/.test(navigator.userAgent)) return "vivaldi";
+  const brands = navigator.userAgentData?.brands || [];
+  return brands.some((b) => b.brand === "Google Chrome") ? "chrome" : "chromium";
+}
+
+async function checkConnection() {
+  $("connection").textContent = t("checking");
+  try {
+    await ask("ping");
+    $("connection").textContent = `${t("connected")} · ${chrome.runtime.id}`;
+  } catch (err) {
+    $("connection").textContent = `${t("notConnected")} · ${chrome.runtime.id}`;
+    $("setupCommand").textContent = `cachyall setup-${browserName()}`;
+    $("setupError").textContent = err.message;
+    $("setup").hidden = false;
+    showMessage("");
+  }
+}
+
+async function renderPage() {
+  if (!host) return;
+  const { video, follow } = pageActions(new URL(tab.url));
+  if (video) showButton("downloadPage", t(video), "media", { url: tab.url });
+  if (follow) showButton("followPage", t(follow), "follow");
+  $("page").hidden = !(video || follow);
+
+  const { media, links } = await ask("tab_info");
+  renderMedia(media);
+  if (hostMatches(host, "youtube.com")) {
+    // The other links are menus and channels, each with thousands of videos
+    const here = new URL(tab.url).searchParams.get("v");
+    const videos = links.filter((link) => {
+      const u = new URL(link);
+      if (!hostMatches(u.hostname, "youtube.com")) return false;
+      const id = u.pathname === "/watch" && u.searchParams.get("v");
+      return id ? id !== here : /^\/shorts\/./.test(u.pathname);
+    });
+    if (videos.length > 0) {
+      showButton("grabAll", t("grabVideos", videos.length), "grab", { urls: videos });
+      $("page").hidden = false;
+    }
     return;
   }
-  mediaSection.style.display = "block";
-
-  for (const item of items) {
-    const row = document.createElement("div");
-    row.className = "media-item";
-
-    const info = document.createElement("div");
-    info.className = "media-info";
-
-    const tag = document.createElement("span");
-    tag.className = "media-tag";
-    tag.textContent = item.kind;
-
-    const label = document.createElement("div");
-    label.className = "media-label";
-    label.title = item.url;
-    label.appendChild(tag);
-    label.appendChild(document.createTextNode(`${item.label}${formatBytes(item.size)}`));
-
-    info.appendChild(label);
-
-    const btn = document.createElement("button");
-    btn.className = "media-dl-btn";
-    btn.textContent = "Scarica";
-    btn.addEventListener("click", () => sendMediaItem(item.url, item.size));
-
-    row.appendChild(info);
-    row.appendChild(btn);
-    mediaListEl.appendChild(row);
+  const files = links.filter((u) => FILE_LINK.test(new URL(u).pathname));
+  if (files.length > 0) {
+    showButton("grabFiles", t("grabFiles", files.length), "grab", { urls: files });
   }
+  if (links.length > files.length) {
+    showButton("grabAll", t("grabAll", links.length), "grab", { urls: links });
+  }
+  if (links.length > 0) $("page").hidden = false;
 }
+
+$("enabled").addEventListener("change", () => save({ enabled: $("enabled").checked }));
+$("minSizeMb").addEventListener("change", () =>
+  save({ minSizeMb: Math.max(0, Number($("minSizeMb").value) || 0) })
+);
+$("pause").addEventListener("click", () =>
+  save({ pausedUntil: config.pausedUntil > Date.now() ? 0 : Date.now() + PAUSE_MS })
+);
+$("site").addEventListener("click", () => {
+  const without = config.excludedDomains.filter((d) => !hostMatches(host, d));
+  const isOff = without.length < config.excludedDomains.length;
+  save({ excludedDomains: isOff ? without : [...config.excludedDomains, host] });
+});
 
 async function init() {
-  const data = await chrome.storage.local.get({
+  document.documentElement.lang = chrome.i18n.getUILanguage();
+  for (const el of document.querySelectorAll("[data-i18n]")) {
+    el.textContent = t(el.dataset.i18n);
+  }
+  config = await chrome.storage.local.get({
     enabled: true,
     pausedUntil: 0,
     minSizeMb: 0,
     excludedDomains: [],
-    lastStatus: "",
     lastError: ""
   });
-
-  enabledEl.checked = Boolean(data.enabled);
-  pausedUntil = Number(data.pausedUntil) || 0;
-  minSizeEl.value = String(data.minSizeMb ?? 0);
-  excludedDomains = Array.isArray(data.excludedDomains) ? data.excludedDomains : [];
-  renderPauseButton();
-
-  try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    currentTab = tab || null;
-    if (tab?.url && (tab.url.startsWith("http://") || tab.url.startsWith("https://"))) {
-      currentHost = new URL(tab.url).hostname.toLowerCase();
-    }
-  } catch {
-    currentTab = null;
-    currentHost = null;
+  $("minSizeMb").value = config.minSizeMb;
+  const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (active && /^https?:/.test(active.url || "")) {
+    const { id, url, title, incognito, cookieStoreId } = active;
+    tab = { id, url, title, incognito, cookieStoreId };
+    host = new URL(url).hostname.toLowerCase();
   }
-
-  renderSiteButton();
-
-  if (currentTab?.url && isKnownVideoSite(currentHost)) {
-    downloadPageMediaBtn.style.display = "block";
+  renderConfig();
+  if (config.lastError) {
+    showMessage(t("lastError", config.lastError), true);
+    // Seen: it does not have to stay on the icon
+    chrome.storage.local.remove("lastError");
+    chrome.action.setBadgeText({ text: "" });
   }
-
-  if (currentTab?.id != null) {
-    try {
-      const resp = await chrome.runtime.sendMessage({
-        type: "get_tab_media",
-        tabId: currentTab.id
-      });
-      renderMediaList(resp?.items || []);
-    } catch {}
-  }
-
-  if (data.lastStatus === "error" && data.lastError) {
-    statusEl.textContent = `Ultimo errore: ${data.lastError}`;
-    statusEl.className = "status err";
-  } else if (data.lastStatus === "ok") {
-    statusEl.textContent = "Ultimo invio a CachyAll riuscito.";
-    statusEl.className = "status ok";
-  }
-
-  extIdHint.textContent = `Extension ID: ${chrome.runtime.id}`;
+  await Promise.all([checkConnection(), renderPage()]);
 }
-
-downloadPageMediaBtn.addEventListener("click", () => {
-  if (currentTab?.url) {
-    sendMediaItem(currentTab.url, null);
-  }
-});
-
-enabledEl.addEventListener("change", async () => {
-  await chrome.storage.local.set({ enabled: enabledEl.checked });
-});
-
-minSizeEl.addEventListener("change", async () => {
-  const val = Math.max(0, Number(minSizeEl.value) || 0);
-  await chrome.storage.local.set({ minSizeMb: val });
-});
-
-pause5Btn.addEventListener("click", async () => {
-  if (pausedUntil > Date.now()) {
-    pausedUntil = 0;
-  } else {
-    pausedUntil = Date.now() + 5 * 60 * 1000;
-  }
-  await chrome.storage.local.set({ pausedUntil });
-  renderPauseButton();
-});
-
-toggleSiteBtn.addEventListener("click", async () => {
-  if (!currentHost) return;
-  if (excludedDomains.includes(currentHost)) {
-    excludedDomains = excludedDomains.filter((d) => d !== currentHost);
-  } else {
-    excludedDomains.push(currentHost);
-  }
-  await chrome.storage.local.set({ excludedDomains });
-  renderSiteButton();
-});
-
-testBtn.addEventListener("click", async () => {
-  statusEl.textContent = "Connessione a cachyall-host...";
-  statusEl.className = "status";
-  try {
-    const resp = await chrome.runtime.sendMessage({ type: "ping_host" });
-    if (resp?.ok) {
-      statusEl.textContent = `Host OK: ${resp.message}`;
-      statusEl.className = "status ok";
-    } else {
-      statusEl.textContent = `Host non raggiungibile: ${resp?.message || "esegui cachyall setup-brave"}`;
-      statusEl.className = "status err";
-    }
-  } catch (err) {
-    statusEl.textContent = `Errore: ${err?.message || String(err)}`;
-    statusEl.className = "status err";
-  }
-});
 
 init();

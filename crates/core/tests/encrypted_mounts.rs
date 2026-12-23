@@ -15,6 +15,15 @@ fn content() -> Vec<u8> {
     (0..SIZE).map(|i| (i * 7 + i / 4096) as u8).collect()
 }
 
+/// The slowest path to get right: MD5 is computed by another program.
+fn md5() -> String {
+    let file = std::env::temp_dir().join(format!("cachyall-md5-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&file, content()).unwrap();
+    let out = Command::new("md5sum").arg(&file).output().unwrap();
+    let _ = std::fs::remove_file(&file);
+    String::from_utf8_lossy(&out.stdout)[..32].to_string()
+}
+
 fn run(cmd: &mut Command) -> bool {
     cmd.stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -171,7 +180,7 @@ async fn add(e: &Arc<DownloadEngine>, url: &str, dest: &Path) -> uuid::Uuid {
         confirmation_id: None,
         kind: DownloadKind::Http,
         media_options: None,
-        expected_checksum: None,
+        expected_checksum: Some(md5()),
         file_password: None,
     })
     .await

@@ -1,0 +1,179 @@
+{
+  "description": {
+    "message": "Passa a CachyAll download, video e canali da seguire."
+  },
+  "commandSendPage": {
+    "message": "Scarica il video di questa pagina"
+  },
+  "menuLink": {
+    "message": "Scarica il link"
+  },
+  "menuMedia": {
+    "message": "Scarica questo contenuto"
+  },
+  "menuFollowLink": {
+    "message": "Segui il link"
+  },
+  "menuPageVideo": {
+    "message": "Scarica il video di questa pagina"
+  },
+  "menuFollowPage": {
+    "message": "Segui questo canale o playlist"
+  },
+  "menuGrabSelection": {
+    "message": "Invia i link selezionati al LinkGrabber"
+  },
+  "connected": {
+    "message": "Collegata a CachyAll"
+  },
+  "notConnected": {
+    "message": "Non collegata a CachyAll"
+  },
+  "checking": {
+    "message": "Verifica del collegamento…"
+  },
+  "howToConnect": {
+    "message": "Apri un terminale ed esegui questo comando, poi riapri questo pannello:"
+  },
+  "interceptOn": {
+    "message": "I download passano a CachyAll"
+  },
+  "interceptOff": {
+    "message": "I download restano al browser"
+  },
+  "interceptPaused": {
+    "message": "In pausa per $P1$ min",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "interceptSiteOff": {
+    "message": "Su questo sito scarica il browser"
+  },
+  "thisPage": {
+    "message": "Questa pagina"
+  },
+  "downloadVideo": {
+    "message": "Scarica questo video"
+  },
+  "downloadPage": {
+    "message": "Scarica video o audio"
+  },
+  "followChannel": {
+    "message": "Segui questo canale"
+  },
+  "followPlaylist": {
+    "message": "Segui questa playlist"
+  },
+  "followPage": {
+    "message": "Segui questa pagina"
+  },
+  "grabFiles": {
+    "message": "Invia i file collegati ($P1$)",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "grabAll": {
+    "message": "Invia tutti i link ($P1$)",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "mediaFound": {
+    "message": "Video e audio trovati"
+  },
+  "download": {
+    "message": "Scarica"
+  },
+  "options": {
+    "message": "Opzioni"
+  },
+  "minSize": {
+    "message": "Ignora i file sotto (MB)"
+  },
+  "pause": {
+    "message": "Pausa 5 minuti"
+  },
+  "resume": {
+    "message": "Riprendi ora"
+  },
+  "excludeSite": {
+    "message": "Non usare CachyAll su $P1$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "includeSite": {
+    "message": "Usa CachyAll su $P1$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "sending": {
+    "message": "Invio…"
+  },
+  "sentMedia": {
+    "message": "Inviato: scegli la qualità nella finestra di CachyAll."
+  },
+  "sentFollow": {
+    "message": "Inviato: scegli ogni quanto controllare nella finestra di CachyAll."
+  },
+  "sentLinks": {
+    "message": "$P1$ link inviati al LinkGrabber.",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "sentLinksCut": {
+    "message": "Inviati i primi $P1$ link su $P2$.",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      },
+      "p2": {
+        "content": "$2"
+      }
+    }
+  },
+  "lastError": {
+    "message": "L'ultimo invio non è riuscito: $P1$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "noChannel": {
+    "message": "Canale non trovato: apri la pagina del canale e riprova."
+  },
+  "noLinks": {
+    "message": "Nessun link trovato."
+  },
+  "updateApp": {
+    "message": "Questa versione di CachyAll è vecchia: aggiornala."
+  },
+  "unknownError": {
+    "message": "Errore sconosciuto"
+  },
+  "grabVideos": {
+    "message": "Invia i video della pagina ($P1$)",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  }
+}

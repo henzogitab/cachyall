@@ -1,7 +1,7 @@
 use crate::config::AppPaths;
 use crate::models::{
-    ChunkState, DownloadHeaders, DownloadKind, DownloadRecord, DownloadStatus, MediaOptions,
-    Settings, VaultRecord,
+    ChunkState, DownloadHeaders, DownloadKind, DownloadRecord, DownloadStatus, Follow, FollowKind,
+    MediaOptions, Settings, VaultRecord,
 };
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -144,6 +144,37 @@ impl Database {
             )?;
             conn.pragma_update(None, "user_version", 3i64)?;
         }
+        if current_version < 4 {
+            let existing_cols = table_columns(&conn, "downloads")?;
+            if !existing_cols.iter().any(|c| c == "checksum_url") {
+                conn.execute("ALTER TABLE downloads ADD COLUMN checksum_url TEXT", [])?;
+            }
+            conn.pragma_update(None, "user_version", 4i64)?;
+        }
+        if current_version < 5 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS follows (
+                     id TEXT PRIMARY KEY,
+                     url TEXT NOT NULL,
+                     title TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     interval_minutes INTEGER NOT NULL,
+                     dest_dir TEXT NOT NULL,
+                     media_options_json TEXT,
+                     auto_download INTEGER NOT NULL,
+                     paused INTEGER NOT NULL,
+                     last_check INTEGER,
+                     last_error TEXT,
+                     created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS follow_seen (
+                     follow_id TEXT NOT NULL REFERENCES follows(id) ON DELETE CASCADE,
+                     item_hash TEXT NOT NULL,
+                     PRIMARY KEY (follow_id, item_hash)
+                 ) WITHOUT ROWID;",
+            )?;
+            conn.pragma_update(None, "user_version", 5i64)?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -186,6 +217,10 @@ impl Database {
             privacy: crate::models::PrivacyConfig::default(),
             vault_auto_lock_minutes: 0,
             vault_lock_with_screen: false,
+            auto_verify_checksum: true,
+            vpn_only: false,
+            vpn_interface: None,
+            pause_on_metered: false,
         })
     }
 
@@ -225,8 +260,8 @@ impl Database {
                 total_size, downloaded_bytes, etag, last_modified,
                 supports_ranges, status, error_message, created_at,
                 kind, media_options_json, priority, expected_checksum, requires_file_password,
-                dest_mount, vault_mount
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                dest_mount, vault_mount, checksum_url
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
             ON CONFLICT(id) DO UPDATE SET
                 url = excluded.url,
                 filename = excluded.filename,
@@ -246,7 +281,8 @@ impl Database {
                 expected_checksum = excluded.expected_checksum,
                 requires_file_password = excluded.requires_file_password,
                 dest_mount = excluded.dest_mount,
-                vault_mount = excluded.vault_mount",
+                vault_mount = excluded.vault_mount,
+                checksum_url = excluded.checksum_url",
             params![
                 rec.id.to_string(),
                 rec.url,
@@ -269,6 +305,7 @@ impl Database {
                 if rec.requires_file_password { 1i64 } else { 0i64 },
                 rec.dest_mount.as_ref().map(|p| p.to_string_lossy()),
                 rec.vault_mount.as_ref().map(|p| p.to_string_lossy()),
+                rec.checksum_url,
             ],
         )?;
         Ok(())
@@ -312,7 +349,7 @@ impl Database {
                     total_size, downloaded_bytes, etag, last_modified,
                     supports_ranges, status, error_message, created_at,
                     kind, media_options_json, priority, expected_checksum,
-                    requires_file_password, dest_mount, vault_mount
+                    requires_file_password, dest_mount, vault_mount, checksum_url
              FROM downloads
              ORDER BY priority DESC, created_at ASC",
         )?;
@@ -353,6 +390,7 @@ impl Database {
                 requires_file_password: row.get::<_, i64>(18)? != 0,
                 dest_mount: row.get::<_, Option<String>>(19)?.map(PathBuf::from),
                 vault_mount: row.get::<_, Option<String>>(20)?.map(PathBuf::from),
+                checksum_url: row.get(21)?,
             })
         })?;
 
@@ -361,6 +399,107 @@ impl Database {
             list.push(r?);
         }
         Ok(list)
+    }
+
+    pub fn list_follows(&self) -> Result<Vec<Follow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, url, title, kind, interval_minutes, dest_dir, media_options_json,
+                    auto_download, paused, last_check, last_error, created_at
+             FROM follows ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let options: Option<String> = row.get(6)?;
+            Ok(Follow {
+                id: Uuid::parse_str(&row.get::<_, String>(0)?).unwrap_or_default(),
+                url: row.get(1)?,
+                title: row.get(2)?,
+                kind: if row.get::<_, String>(3)? == "file" {
+                    FollowKind::File
+                } else {
+                    FollowKind::Media
+                },
+                interval_minutes: row.get(4)?,
+                dest_dir: PathBuf::from(row.get::<_, String>(5)?),
+                media_options: options.and_then(|o| serde_json::from_str(&o).ok()),
+                auto_download: row.get(7)?,
+                paused: row.get(8)?,
+                last_check: row.get(9)?,
+                last_error: row.get(10)?,
+                created_at: row.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn upsert_follow(&self, f: &Follow) -> Result<()> {
+        let options = f
+            .media_options
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO follows (
+                id, url, title, kind, interval_minutes, dest_dir, media_options_json,
+                auto_download, paused, last_check, last_error, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                interval_minutes = excluded.interval_minutes,
+                dest_dir = excluded.dest_dir,
+                media_options_json = excluded.media_options_json,
+                auto_download = excluded.auto_download,
+                paused = excluded.paused,
+                last_check = excluded.last_check,
+                last_error = excluded.last_error",
+            params![
+                f.id.to_string(),
+                f.url,
+                f.title,
+                match f.kind {
+                    FollowKind::File => "file",
+                    FollowKind::Media => "media",
+                },
+                f.interval_minutes,
+                f.dest_dir.to_string_lossy().as_ref(),
+                options,
+                f.auto_download,
+                f.paused,
+                f.last_check,
+                f.last_error,
+                f.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Also forgets everything seen there.
+    pub fn delete_follow(&self, id: Uuid) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM follows WHERE id = ?1", params![id.to_string()])?;
+        Ok(())
+    }
+
+    pub fn follow_seen(&self, id: Uuid) -> Result<std::collections::HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT item_hash FROM follow_seen WHERE follow_id = ?1")?;
+        let rows = stmt.query_map(params![id.to_string()], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_follow_seen(&self, id: Uuid, hashes: &[String]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for hash in hashes {
+            tx.execute(
+                "INSERT OR IGNORE INTO follow_seen (follow_id, item_hash)
+                 SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM follows WHERE id = ?1)",
+                params![id.to_string(), hash],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Bytes of a download inside an encrypted mount that are known to be safely stored.

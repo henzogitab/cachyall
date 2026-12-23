@@ -4,9 +4,12 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 pub const NATIVE_HOST_NAME: &str = "org.cachyall.host";
+/// Set by the `key` in browser-ext/manifest.json, whatever folder it is loaded from.
+pub const CHROMIUM_EXT_ID: &str = "fekcabliiaehblgpeaniohhglididggo";
 pub const FIREFOX_EXT_ID: &str = "cachyall@cachyall.org";
 
-pub fn setup_chromium_family(browser: &str, ext_id: &str) -> Result<PathBuf> {
+/// `extra_id`: a copy of the extension with another identifier.
+pub fn setup_chromium_family(browser: &str, extra_id: Option<&str>) -> Result<PathBuf> {
     let base = BaseDirs::new().context("Cannot determine home directory")?;
     let host_dir = match browser {
         "brave" => base
@@ -28,6 +31,10 @@ pub fn setup_chromium_family(browser: &str, ext_id: &str) -> Result<PathBuf> {
             .join("NativeMessagingHosts"),
         other => anyhow::bail!("Browser non supportato: {other}"),
     };
+    let allowed_origins: Vec<String> = std::iter::once(CHROMIUM_EXT_ID)
+        .chain(extra_id.map(str::trim).filter(|id| *id != CHROMIUM_EXT_ID))
+        .map(|id| format!("chrome-extension://{id}/"))
+        .collect();
     std::fs::create_dir_all(&host_dir)?;
 
     let host_bin = resolve_host_binary()?;
@@ -38,9 +45,7 @@ pub fn setup_chromium_family(browser: &str, ext_id: &str) -> Result<PathBuf> {
         "description": "CachyAll Download Manager Native Messaging Host",
         "path": host_bin.to_string_lossy(),
         "type": "stdio",
-        "allowed_origins": [
-            format!("chrome-extension://{}/", ext_id.trim())
-        ]
+        "allowed_origins": allowed_origins
     });
 
     std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;

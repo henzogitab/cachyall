@@ -37,10 +37,6 @@ fn main() -> Result<()> {
                             .filter(|s| !s.starts_with('-'))
                     });
 
-                let Some(ext_id) = ext_id else {
-                    eprintln!("Uso: cachyall {cmd} --ext-id <EXTENSION_ID>");
-                    std::process::exit(1);
-                };
                 let manifest = setup::setup_chromium_family(browser, ext_id)?;
                 println!(
                     "Native Messaging Host registrato per {browser} in:\n{}",
@@ -115,10 +111,10 @@ fn print_help() {
         "  cachyall mcp                                Avvia il server MCP via stdio (per AI)"
     );
     println!("  cachyall install-desktop                    Installa binari, icona e voce KDE");
-    println!("  cachyall setup-brave --ext-id <ID>          Collega l'estensione Brave");
-    println!("  cachyall setup-chrome --ext-id <ID>         Collega l'estensione Chrome");
-    println!("  cachyall setup-chromium --ext-id <ID>       Collega l'estensione Chromium");
-    println!("  cachyall setup-vivaldi --ext-id <ID>        Collega l'estensione Vivaldi");
+    println!("  cachyall setup-brave                        Collega l'estensione Brave");
+    println!("  cachyall setup-chrome                       Collega l'estensione Chrome");
+    println!("  cachyall setup-chromium                     Collega l'estensione Chromium");
+    println!("  cachyall setup-vivaldi                      Collega l'estensione Vivaldi");
     println!("  cachyall setup-firefox                      Collega l'estensione Firefox / Zen");
 }
 

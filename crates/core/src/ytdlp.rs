@@ -192,12 +192,15 @@ fn apply_ytdlp_headers(
     None
 }
 
-pub async fn probe_media(
+/// Runs yt-dlp in listing mode and returns its JSON.
+async fn dump_json(
     url: &str,
     headers: &DownloadHeaders,
     proxy_url: Option<&str>,
     cookies_browser: Option<&str>,
-) -> Result<MediaProbeResult> {
+    source_address: Option<std::net::IpAddr>,
+    max_entries: Option<usize>,
+) -> Result<Value> {
     validate_http_url(url)?;
     if !is_ytdlp_available() {
         return Err(anyhow!(
@@ -210,6 +213,9 @@ pub async fn probe_media(
         .arg("--flat-playlist")
         .arg("--no-warnings")
         .arg("--skip-download");
+    if let Some(max) = max_entries {
+        cmd.arg("--playlist-end").arg(max.to_string());
+    }
     let _cookie_guard = apply_ytdlp_headers(&mut cmd, url, headers);
     if let Some(browser) = cookies_browser.filter(|s| !s.trim().is_empty()) {
         cmd.arg("--cookies-from-browser").arg(browser);
@@ -217,8 +223,12 @@ pub async fn probe_media(
     if let Some(proxy) = proxy_url.filter(|s| !s.trim().is_empty()) {
         cmd.arg("--proxy").arg(proxy);
     }
+    if let Some(address) = source_address {
+        cmd.arg("--source-address").arg(address.to_string());
+    }
     cmd.arg("--")
         .arg(url)
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -233,9 +243,101 @@ pub async fn probe_media(
         let msg = stderr.lines().last().unwrap_or("yt-dlp probe failed");
         return Err(anyhow!("yt-dlp: {msg}"));
     }
+    serde_json::from_slice(&output.stdout).context("Invalid JSON output from yt-dlp")
+}
 
-    let val: Value =
-        serde_json::from_slice(&output.stdout).context("Invalid JSON output from yt-dlp")?;
+pub struct FeedEntry {
+    /// Stable identifier within the site.
+    pub key: String,
+    pub url: String,
+    pub title: String,
+    /// False for announced, live or private entries.
+    pub available: bool,
+}
+
+pub struct Feed {
+    pub title: String,
+    pub entries: Vec<FeedEntry>,
+}
+
+fn collect_feed_entries(list: &Value, out: &mut Vec<FeedEntry>) {
+    for item in list
+        .get("entries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if item.get("entries").is_some() {
+            collect_feed_entries(item, out);
+            continue;
+        }
+        let text = |name: &str| item.get(name).and_then(Value::as_str);
+        let Some(url) = text("webpage_url")
+            .or_else(|| text("url"))
+            .filter(|u| validate_http_url(u).is_ok())
+        else {
+            continue;
+        };
+        let title = text("title").unwrap_or("video");
+        out.push(FeedEntry {
+            key: text("id").unwrap_or(url).to_string(),
+            url: url.to_string(),
+            title: title.to_string(),
+            available: !matches!(text("live_status"), Some("is_upcoming" | "is_live"))
+                && !matches!(title, "[Private video]" | "[Deleted video]"),
+        });
+    }
+}
+
+/// Lists the entries of a channel or playlist.
+pub async fn list_feed(
+    url: &str,
+    proxy_url: Option<&str>,
+    cookies_browser: Option<&str>,
+    source_address: Option<std::net::IpAddr>,
+    max_entries: Option<usize>,
+) -> Result<Feed> {
+    let val = dump_json(
+        url,
+        &DownloadHeaders::default(),
+        proxy_url,
+        cookies_browser,
+        source_address,
+        max_entries,
+    )
+    .await?;
+    let mut entries = Vec::new();
+    collect_feed_entries(&val, &mut entries);
+    let title = ["channel", "uploader", "title"]
+        .iter()
+        .filter_map(|n| val.get(*n).and_then(Value::as_str))
+        .find(|t| !t.trim().is_empty())
+        .unwrap_or("Canale")
+        .to_string();
+    // For a playlist its own name says more than the one of its author
+    let title = match val.get("title").and_then(Value::as_str) {
+        Some(t) if max_entries.is_none() && !t.trim().is_empty() => t.to_string(),
+        _ => title,
+    };
+    Ok(Feed { title, entries })
+}
+
+pub async fn probe_media(
+    url: &str,
+    headers: &DownloadHeaders,
+    proxy_url: Option<&str>,
+    cookies_browser: Option<&str>,
+    source_address: Option<std::net::IpAddr>,
+) -> Result<MediaProbeResult> {
+    let val = dump_json(
+        url,
+        headers,
+        proxy_url,
+        cookies_browser,
+        source_address,
+        None,
+    )
+    .await?;
 
     let is_playlist = val.get("_type").and_then(|v| v.as_str()) == Some("playlist")
         && val
@@ -346,6 +448,7 @@ pub async fn download_media_to_partial_dir(
     speed_limit_bps: Option<u64>,
     proxy_url: Option<&str>,
     cookies_browser: Option<&str>,
+    source_address: Option<std::net::IpAddr>,
     progress: MediaDownloadProgress<'_>,
 ) -> Result<Option<MediaDownloadOutput>> {
     validate_http_url(url)?;
@@ -387,6 +490,9 @@ pub async fn download_media_to_partial_dir(
 
     if let Some(proxy) = proxy_url.filter(|s| !s.trim().is_empty()) {
         cmd.arg("--proxy").arg(proxy);
+    }
+    if let Some(address) = source_address {
+        cmd.arg("--source-address").arg(address.to_string());
     }
 
     if let Some(limit) = speed_limit_bps.filter(|&v| v > 0) {

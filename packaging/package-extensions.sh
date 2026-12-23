@@ -7,20 +7,18 @@ DIST_DIR="${ROOT_DIR}/dist"
 
 mkdir -p "${DIST_DIR}"
 
-# 1. Chromium / Brave / Vivaldi package
-TMP_CR="$(mktemp -d)"
-cp "${EXT_DIR}/manifest.json" "${EXT_DIR}/service-worker.js" "${EXT_DIR}/popup.html" "${EXT_DIR}/popup.js" "${TMP_CR}/"
-cp -r "${EXT_DIR}/icons" "${TMP_CR}/"
-(cd "${TMP_CR}" && zip -q -r "${DIST_DIR}/cachyall-ext-chromium.zip" .)
-rm -rf "${TMP_CR}"
+# package <manifest> <output>: everything in browser-ext, with only that manifest
+package() {
+  local tmp
+  tmp="$(mktemp -d)"
+  cp -r "${EXT_DIR}"/{icons,_locales,service-worker.js,popup.html,popup.css,popup.js} "${tmp}/"
+  cp "${EXT_DIR}/$1" "${tmp}/manifest.json"
+  # -FS also drops files that are no longer there from an older package
+  (cd "${tmp}" && zip -q -r -FS "${DIST_DIR}/$2" .)
+}
 
-# 2. Firefox / Zen package
-TMP_FF="$(mktemp -d)"
-cp "${EXT_DIR}/manifest.firefox.json" "${TMP_FF}/manifest.json"
-cp "${EXT_DIR}/service-worker.js" "${EXT_DIR}/popup.html" "${EXT_DIR}/popup.js" "${TMP_FF}/"
-cp -r "${EXT_DIR}/icons" "${TMP_FF}/"
-(cd "${TMP_FF}" && zip -q -r "${DIST_DIR}/cachyall-ext-firefox.zip" .)
-rm -rf "${TMP_FF}"
+package manifest.json cachyall-ext-chromium.zip         # Chromium / Brave / Vivaldi
+package manifest.firefox.json cachyall-ext-firefox.zip  # Firefox / Zen
 
 echo "Packaged extensions in ${DIST_DIR}:"
 ls -lh "${DIST_DIR}/cachyall-ext-chromium.zip" "${DIST_DIR}/cachyall-ext-firefox.zip"

@@ -19,6 +19,7 @@ A fast, lightweight, native Wayland download & media manager written in **Rust**
 - **Audio Only** extraction (`mp3`, `opus`, `m4a`, `flac`).
 - **Subtitles**: download separate `.srt` files next to the video, **burn subtitles** into the video via `ffmpeg`, or download **subtitles only (`.srt`)**, with language selector (`IT + EN`, `Italiano`, `Inglese`, `Tutte`).
 - **Embedded metadata, cover art & chapters** (`--embed-metadata --embed-thumbnail --embed-chapters`), **SponsorBlock**, **Clip time range** (`01:30-03:45`), and **chronological `YYYY-MM-DD` / `001` filename prefixes** for playlists & channels.
+- **Follow a link**: periodic checks of a channel, playlist or file, downloading only what is new, even with the app closed (systemd user timer, nothing stays in memory). Only a hash of each item seen is stored.
 - **LinkGrabber tab**: analyze multiple URLs, `.txt` lists, or full playlists/channels at once with live **search filter**, **All/None** toggle, **automatic playlist subfolder**, and optional **Clipboard Watcher**.
 
 ### Browser Integration & Native Wayland Desktop
@@ -54,9 +55,9 @@ cargo build --release --workspace
 
 **Brave / Chrome / Chromium / Vivaldi:**
 1. Open `brave://extensions` (or `chrome://extensions`), enable **Developer mode**, click **Load unpacked**, and select `browser-ext/`.
-2. Copy the Extension ID and run:
+2. Run:
    ```bash
-   cachyall setup-brave --ext-id <EXTENSION_ID>
+   cachyall setup-brave
    # or: setup-chrome / setup-chromium / setup-vivaldi
    ```
 
@@ -65,7 +66,7 @@ cargo build --release --workspace
    ```bash
    cachyall setup-firefox
    ```
-2. Load `browser-ext/manifest.firefox.json` as a temporary or signed add-on in `about:debugging`.
+2. Run `./packaging/package-extensions.sh`, then load `dist/cachyall-ext-firefox.zip` as a temporary add-on in `about:debugging`.
 
 ## CLI & Native MCP Server (AI Integration)
 

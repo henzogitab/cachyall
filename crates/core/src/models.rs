@@ -261,6 +261,81 @@ impl Default for MediaOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowKind {
+    /// Channel or playlist: each new entry is downloaded.
+    Media,
+    /// A file that gets replaced with newer versions.
+    File,
+}
+
+/// A link checked periodically for something new.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Follow {
+    pub id: Uuid,
+    pub url: String,
+    pub title: String,
+    pub kind: FollowKind,
+    pub interval_minutes: u32,
+    pub dest_dir: PathBuf,
+    pub media_options: Option<MediaOptions>,
+    /// Start downloads right away; otherwise they are added on hold, waiting for the user.
+    pub auto_download: bool,
+    pub paused: bool,
+    /// Milliseconds since the epoch.
+    pub last_check: Option<i64>,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+}
+
+impl Follow {
+    pub fn minutes_since_check(&self) -> Option<i64> {
+        let last = self.last_check?;
+        Some((chrono::Utc::now().timestamp_millis() - last).max(0) / 60_000)
+    }
+
+    /// Milliseconds until the next check (0 = now), `None` if on hold.
+    pub fn due_in(&self, now_ms: i64) -> Option<u64> {
+        if self.paused {
+            return None;
+        }
+        let Some(last) = self.last_check else {
+            return Some(0);
+        };
+        let elapsed = now_ms - last;
+        // A negative value means that the clock was moved back
+        if elapsed < 0 {
+            return Some(0);
+        }
+        // After a failure (no network, say) do not wait for the whole interval
+        let minutes = match self.last_error {
+            Some(_) => self.interval_minutes.min(30),
+            None => self.interval_minutes,
+        };
+        // Checks woken by the system timer can come slightly early: they must not be skipped
+        let left = i64::from(minutes) * 60_000 - elapsed;
+        Some(if left <= 120_000 { 0 } else { left as u64 })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewFollow {
+    pub url: String,
+    pub interval_minutes: u32,
+    pub dest_dir: PathBuf,
+    pub media_options: Option<MediaOptions>,
+    pub auto_download: bool,
+}
+
+/// Something the browser extension asks the interface to show.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GuiAction {
+    Follow { url: String },
+    Grab { urls: Vec<String> },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaPlaylistEntry {
     pub url: String,
@@ -292,6 +367,8 @@ pub enum DownloadStatus {
     LinkExpired,
     /// The encrypted folder it belongs to is locked: resumes by itself when it is opened again.
     WaitingVault,
+    /// Not allowed on the current network: resumes by itself.
+    WaitingNetwork,
 }
 
 impl DownloadStatus {
@@ -306,6 +383,7 @@ impl DownloadStatus {
             Self::Error => "error",
             Self::LinkExpired => "link_expired",
             Self::WaitingVault => "waiting_vault",
+            Self::WaitingNetwork => "waiting_network",
         }
     }
 
@@ -320,6 +398,7 @@ impl DownloadStatus {
             "completed" => Self::Completed,
             "link_expired" => Self::LinkExpired,
             "waiting_vault" => Self::WaitingVault,
+            "waiting_network" => Self::WaitingNetwork,
             _ => Self::Error,
         }
     }
@@ -399,6 +478,9 @@ pub struct DownloadRecord {
     /// Encrypted mount that holds `part_path`, if any.
     #[serde(default)]
     pub vault_mount: Option<PathBuf>,
+    /// Address next to which a checksum may be published.
+    #[serde(default)]
+    pub checksum_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -424,6 +506,9 @@ pub struct DownloadSnapshot {
     /// Encrypted mount this download is written to, if any.
     #[serde(default)]
     pub vault_mount: Option<PathBuf>,
+    /// The file does not match its checksum: resuming downloads it again from scratch.
+    #[serde(default)]
+    pub checksum_failed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,6 +526,9 @@ pub struct ProbeResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserInterceptPayload {
     pub url: String,
+    /// Link before redirects.
+    #[serde(default)]
+    pub original_url: Option<String>,
     pub filename: Option<String>,
     #[serde(default)]
     pub total_bytes: Option<u64>,
@@ -514,6 +602,18 @@ pub struct Settings {
     /// Lock the Vault session when the desktop session is locked.
     #[serde(default)]
     pub vault_lock_with_screen: bool,
+    /// Look for the checksum published next to a file and verify it.
+    #[serde(default = "default_true")]
+    pub auto_verify_checksum: bool,
+    /// Download only through a VPN.
+    #[serde(default)]
+    pub vpn_only: bool,
+    /// Interface to use as the VPN (`None` = detect it).
+    #[serde(default)]
+    pub vpn_interface: Option<String>,
+    /// Wait while the connection is metered.
+    #[serde(default)]
+    pub pause_on_metered: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -594,6 +694,10 @@ pub enum IpcRequest {
         mount: PathBuf,
     },
     RetryErrors,
+    /// Accept a file that does not match its checksum.
+    KeepDespiteChecksum {
+        id: Uuid,
+    },
     SetFilePassword {
         id: Uuid,
         password: String,
@@ -635,6 +739,25 @@ pub enum IpcRequest {
         passphrase: String,
     },
     LockPrivacySession,
+    ListFollows,
+    AddFollow {
+        follow: NewFollow,
+    },
+    UpdateFollow {
+        id: Uuid,
+        interval_minutes: u32,
+        auto_download: bool,
+        paused: bool,
+    },
+    RemoveFollow {
+        id: Uuid,
+    },
+    CheckFollow {
+        id: Uuid,
+    },
+    OpenInGui {
+        action: GuiAction,
+    },
     /// Sent when the screen locks: honoured only if enabled, and only once downloads are over.
     ScreenLocked,
     ListVault,
@@ -712,12 +835,19 @@ impl std::fmt::Debug for IpcRequest {
             Self::ReleaseVault { mount } => write!(f, "ReleaseVault({})", mount.display()),
             Self::ResumeAll => write!(f, "ResumeAll"),
             Self::RetryErrors => write!(f, "RetryErrors"),
+            Self::KeepDespiteChecksum { id } => write!(f, "KeepDespiteChecksum({id})"),
             Self::SetFilePassword { id, .. } => write!(f, "SetFilePassword({id}, [REDACTED])"),
             Self::UpdateLink { id, .. } => write!(f, "UpdateLink({id})"),
             Self::UpdateSettings { .. } => write!(f, "UpdateSettings(..)"),
             Self::SetPriority { id, delta } => write!(f, "SetPriority({id}, {delta})"),
             Self::SetPostQueueAction { action } => write!(f, "SetPostQueueAction({action:?})"),
             Self::LockPrivacySession => write!(f, "LockPrivacySession"),
+            Self::ListFollows => write!(f, "ListFollows"),
+            Self::AddFollow { .. } => write!(f, "AddFollow(..)"),
+            Self::UpdateFollow { id, .. } => write!(f, "UpdateFollow({id})"),
+            Self::RemoveFollow { id } => write!(f, "RemoveFollow({id})"),
+            Self::CheckFollow { id } => write!(f, "CheckFollow({id})"),
+            Self::OpenInGui { .. } => write!(f, "OpenInGui(..)"),
             Self::ScreenLocked => write!(f, "ScreenLocked"),
             Self::ListVault => write!(f, "ListVault"),
             Self::UnlockAllVault => write!(f, "UnlockAllVault"),
@@ -764,6 +894,9 @@ pub enum IpcResponse {
     Added {
         id: Uuid,
     },
+    Follows {
+        items: Vec<Follow>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -793,6 +926,18 @@ pub enum DaemonEvent {
     VaultUpdated {
         items: Vec<VaultSnapshot>,
         privacy_unlocked: bool,
+    },
+    FollowsUpdated {
+        items: Vec<Follow>,
+    },
+    /// New contents found in a followed link.
+    FollowNews {
+        source: String,
+        titles: Vec<String>,
+        started: bool,
+    },
+    GuiActionRequested {
+        action: GuiAction,
     },
     ShuttingDown,
 }

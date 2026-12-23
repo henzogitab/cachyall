@@ -250,6 +250,10 @@ async fn download_finishing_during_rotation() {
     eng.set_privacy_mode(PrivacyMode::VaultEncrypted, "old".into(), false)
         .await
         .unwrap();
+    // The stub server answers only once: no checksum lookup here
+    let mut settings = eng.get_settings().await;
+    settings.auto_verify_checksum = false;
+    eng.update_settings(settings).await.unwrap();
     let k = key_of(&eng.get_settings().await, "old");
     {
         let db = Database::open(&e.paths.db_path).unwrap();
