@@ -9,7 +9,7 @@ const YTDLP: &str = r#"#!/bin/bash
 while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done
 base="${out%.%(ext)s}"
 head -c 5000 /dev/zero > "$base.mp4"
-echo "sottotitolo" > "$base.it.srt"
+echo "subtitle" > "$base.it.srt"
 "#;
 
 #[test]
@@ -77,7 +77,7 @@ fn separate_subtitles_are_stored_in_vault() {
         assert_eq!(std::fs::read(dl.join("film.mp4")).unwrap().len(), 5000);
         assert_eq!(
             std::fs::read_to_string(dl.join("film.it.srt")).unwrap(),
-            "sottotitolo\n"
+            "subtitle\n"
         );
     });
     let _ = std::fs::remove_dir_all(&base);

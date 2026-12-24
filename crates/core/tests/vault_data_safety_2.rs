@@ -292,6 +292,8 @@ async fn download_finishing_during_rotation() {
         etag: None,
         last_modified: None,
         content_type: None,
+        mirrors: Vec::new(),
+        checksum: None,
     };
     eng.add_download(AddDownloadParams {
         url: probe.url.clone(),

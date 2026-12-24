@@ -1,3 +1,5 @@
+use crate::i18n::t;
+use crate::tr;
 use anyhow::{Context, Result, anyhow, bail};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::digest::{SHA256, digest};
@@ -66,10 +68,15 @@ fn from_hex_digit(b: u8) -> Result<u8> {
 /// - For `.txt` files containing valid UTF-8 text: uses the first non-empty trimmed line.
 /// - For any other file (`.key`, binary, image, random bytes, etc.): hashes the entire file with SHA-256.
 pub fn passphrase_from_keyfile(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("Impossibile leggere il file chiave {}", path.display()))?;
+    let bytes = std::fs::read(path).with_context(|| {
+        tr!(
+            "Cannot read the key file {}",
+            "Impossibile leggere il file chiave {}",
+            path.display()
+        )
+    })?;
     if bytes.is_empty() {
-        bail!("Il file chiave è vuoto");
+        bail!(t("The key file is empty", "Il file chiave è vuoto"));
     }
     let is_txt = path
         .extension()
@@ -79,7 +86,7 @@ pub fn passphrase_from_keyfile(path: &Path) -> Result<String> {
         if let Some(first_line) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
             return Ok(first_line.to_string());
         }
-        bail!("Il file .txt è vuoto");
+        bail!(t("The .txt file is empty", "Il file .txt è vuoto"));
     }
     let hash = digest(&SHA256, &bytes);
     Ok(format!("keyfile:{}", hex_encode(hash.as_ref())))
@@ -117,7 +124,10 @@ fn compute_verifier(key: &[u8; 32]) -> [u8; 32] {
 /// Initialize a new Master Passphrase: returns (salt_hex, verifier_hex, derived_key).
 pub fn init_master_passphrase(passphrase: &str) -> Result<(String, String, [u8; 32])> {
     if passphrase.trim().is_empty() {
-        bail!("Passphrase cannot be empty");
+        bail!(t(
+            "Passphrase cannot be empty",
+            "La passphrase non può essere vuota"
+        ));
     }
     let salt: [u8; 16] = random_bytes()?;
     let key = derive_key(passphrase, &salt);
@@ -143,7 +153,10 @@ pub fn verify_master_passphrase_with_iters(
     let salt_vec = hex_decode(salt_hex).context("Invalid master salt")?;
     let expected_vec = hex_decode(verifier_hex).context("Invalid master verifier")?;
     if salt_vec.len() != 16 || expected_vec.len() != 32 {
-        bail!("Corrupted master credentials");
+        bail!(t(
+            "Corrupted master credentials",
+            "Dati della Master Passphrase danneggiati"
+        ));
     }
     let mut salt = [0u8; 16];
     salt.copy_from_slice(&salt_vec);
@@ -154,7 +167,7 @@ pub fn verify_master_passphrase_with_iters(
         .zip(expected_vec.iter())
         .fold(0u8, |acc, (a, b)| acc | (a ^ b));
     if diff != 0 {
-        bail!("Invalid passphrase");
+        bail!(t("Invalid passphrase", "Passphrase non valida"));
     }
     Ok(key)
 }
@@ -199,7 +212,12 @@ pub fn decrypt_metadata(
             Aad::from(b"cachyall-meta-v1"),
             &mut in_out,
         )
-        .map_err(|_| anyhow!("Decryption failed: wrong password or corrupted metadata"))?;
+        .map_err(|_| {
+            anyhow!(t(
+                "Decryption failed: wrong password or corrupted metadata",
+                "Decifratura fallita: password errata o dati danneggiati"
+            ))
+        })?;
     let meta: VaultMetadata = serde_json::from_slice(plain)?;
     Ok(meta)
 }
@@ -231,11 +249,17 @@ pub fn encrypt_file_streaming(
     let unbound = UnboundKey::new(&AES_256_GCM, key).map_err(|_| anyhow!("Invalid AES key"))?;
     let less_safe = LessSafeKey::new(unbound);
 
-    let in_file = File::open(src).with_context(|| format!("Failed to open {}", src.display()))?;
+    let in_file = File::open(src)
+        .with_context(|| tr!("Failed to open {}", "Impossibile aprire {}", src.display()))?;
     let mut reader = BufReader::with_capacity(CHUNK_SIZE, in_file);
 
-    let out_file =
-        File::create(dst).with_context(|| format!("Failed to create {}", dst.display()))?;
+    let out_file = File::create(dst).with_context(|| {
+        tr!(
+            "Failed to create {}",
+            "Impossibile creare {}",
+            dst.display()
+        )
+    })?;
     let mut writer = BufWriter::with_capacity(CHUNK_SIZE + 64, out_file);
 
     // Header: magic (12) + flags (1) + salt (16) + base_nonce (8) = 37 bytes
@@ -261,7 +285,7 @@ pub fn encrypt_file_streaming(
                 Aad::from(aad),
                 &mut work,
             )
-            .map_err(|_| anyhow!("Encryption failed"))?;
+            .map_err(|_| anyhow!(t("Encryption failed", "Cifratura fallita")))?;
         writer.write_all(&0u32.to_be_bytes())?;
         writer.write_all(&work)?;
     } else {
@@ -338,15 +362,20 @@ pub fn decrypt_file_streaming(src: &Path, dst: &Path, key: &[u8; 32]) -> Result<
 }
 
 fn decrypt_file_inner(src: &Path, dst: &Path, key: &[u8; 32]) -> Result<u64> {
-    let in_file = File::open(src).with_context(|| format!("Failed to open {}", src.display()))?;
+    let in_file = File::open(src)
+        .with_context(|| tr!("Failed to open {}", "Impossibile aprire {}", src.display()))?;
     let mut reader = BufReader::with_capacity(CHUNK_SIZE + 64, in_file);
 
     let mut header = [0u8; 37];
-    reader
-        .read_exact(&mut header)
-        .context("Truncated vault header")?;
+    reader.read_exact(&mut header).context(t(
+        "Truncated vault header",
+        "Il file del Vault è incompleto",
+    ))?;
     if &header[..12] != VAULT_MAGIC {
-        bail!("Not a valid CachyAll Vault file");
+        bail!(t(
+            "Not a valid CachyAll Vault file",
+            "Non è un file Vault di CachyAll valido"
+        ));
     }
     let mut base_nonce = [0u8; 8];
     base_nonce.copy_from_slice(&header[29..37]);
@@ -354,8 +383,13 @@ fn decrypt_file_inner(src: &Path, dst: &Path, key: &[u8; 32]) -> Result<u64> {
     let unbound = UnboundKey::new(&AES_256_GCM, key).map_err(|_| anyhow!("Invalid AES key"))?;
     let less_safe = LessSafeKey::new(unbound);
 
-    let out_file =
-        File::create(dst).with_context(|| format!("Failed to create {}", dst.display()))?;
+    let out_file = File::create(dst).with_context(|| {
+        tr!(
+            "Failed to create {}",
+            "Impossibile creare {}",
+            dst.display()
+        )
+    })?;
     let mut writer = BufWriter::with_capacity(CHUNK_SIZE, out_file);
 
     let mut chunk_index: u32 = 0;
@@ -377,7 +411,7 @@ fn decrypt_file_inner(src: &Path, dst: &Path, key: &[u8; 32]) -> Result<u64> {
         let mut cipher = vec![0u8; plain_len + TAG_LEN];
         reader
             .read_exact(&mut cipher)
-            .context("Truncated vault chunk")?;
+            .context(t("Truncated vault chunk", "Il file del Vault è incompleto"))?;
 
         // Peek if there are more bytes to know if this is the final chunk
         let is_final = reader.fill_buf()?.is_empty();
@@ -390,7 +424,12 @@ fn decrypt_file_inner(src: &Path, dst: &Path, key: &[u8; 32]) -> Result<u64> {
                 Aad::from(aad),
                 &mut cipher,
             )
-            .map_err(|_| anyhow!("Decryption failed: wrong password or corrupted vault file"))?;
+            .map_err(|_| {
+                anyhow!(t(
+                    "Decryption failed: wrong password or corrupted vault file",
+                    "Decifratura fallita: password errata o file del Vault danneggiato"
+                ))
+            })?;
 
         writer.write_all(plain)?;
         total_plain += plain.len() as u64;
@@ -405,7 +444,10 @@ fn decrypt_file_inner(src: &Path, dst: &Path, key: &[u8; 32]) -> Result<u64> {
     }
 
     if !saw_final {
-        bail!("Vault file was truncated before final chunk");
+        bail!(t(
+            "Vault file was truncated before final chunk",
+            "Il file del Vault è incompleto"
+        ));
     }
 
     writer.flush()?;
@@ -437,15 +479,20 @@ fn reencrypt_file_inner(
     old_key: &[u8; 32],
     new_key: &[u8; 32],
 ) -> Result<u64> {
-    let in_file = File::open(src).with_context(|| format!("Failed to open {}", src.display()))?;
+    let in_file = File::open(src)
+        .with_context(|| tr!("Failed to open {}", "Impossibile aprire {}", src.display()))?;
     let mut reader = BufReader::with_capacity(CHUNK_SIZE + 64, in_file);
 
     let mut header = [0u8; 37];
-    reader
-        .read_exact(&mut header)
-        .context("Truncated vault header")?;
+    reader.read_exact(&mut header).context(t(
+        "Truncated vault header",
+        "Il file del Vault è incompleto",
+    ))?;
     if &header[..12] != VAULT_MAGIC {
-        bail!("Not a valid CachyAll Vault file");
+        bail!(t(
+            "Not a valid CachyAll Vault file",
+            "Non è un file Vault di CachyAll valido"
+        ));
     }
     let flags = header[12];
     let mut old_base_nonce = [0u8; 8];
@@ -459,8 +506,13 @@ fn reencrypt_file_inner(
         UnboundKey::new(&AES_256_GCM, new_key).map_err(|_| anyhow!("Invalid new AES key"))?,
     );
 
-    let out_file =
-        File::create(dst).with_context(|| format!("Failed to create {}", dst.display()))?;
+    let out_file = File::create(dst).with_context(|| {
+        tr!(
+            "Failed to create {}",
+            "Impossibile creare {}",
+            dst.display()
+        )
+    })?;
     let mut writer = BufWriter::with_capacity(CHUNK_SIZE + 64, out_file);
 
     writer.write_all(VAULT_MAGIC)?;
@@ -487,7 +539,7 @@ fn reencrypt_file_inner(
         let mut buf = vec![0u8; plain_len + TAG_LEN];
         reader
             .read_exact(&mut buf)
-            .context("Truncated vault chunk")?;
+            .context(t("Truncated vault chunk", "Il file del Vault è incompleto"))?;
 
         let is_final = reader.fill_buf()?.is_empty();
         let aad = make_chunk_aad(chunk_index, is_final);
@@ -498,7 +550,12 @@ fn reencrypt_file_inner(
                 Aad::from(aad),
                 &mut buf,
             )
-            .map_err(|_| anyhow!("Re-encryption failed: wrong key or corrupted vault file"))?;
+            .map_err(|_| {
+                anyhow!(t(
+                    "Re-encryption failed: wrong key or corrupted vault file",
+                    "Nuova cifratura fallita: chiave errata o file del Vault danneggiato"
+                ))
+            })?;
 
         let mut work = Vec::with_capacity(plain.len() + TAG_LEN);
         work.extend_from_slice(plain);
@@ -524,7 +581,10 @@ fn reencrypt_file_inner(
     }
 
     if !saw_final {
-        bail!("Vault file was truncated before final chunk");
+        bail!(t(
+            "Vault file was truncated before final chunk",
+            "Il file del Vault è incompleto"
+        ));
     }
 
     writer.flush()?;

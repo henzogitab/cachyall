@@ -1,13 +1,16 @@
 mod app;
 mod desktop_bus;
-mod i18n;
 mod ipc_client;
 mod mcp;
+mod player;
 mod setup;
 mod tray;
 
 use anyhow::{Result, anyhow};
 use app::CachyAllApp;
+use cachyall_core::db::Database;
+use cachyall_core::i18n::{set_language, t};
+use cachyall_core::tr;
 use cachyall_core::{
     AddDownloadParams, AppPaths, DownloadHeaders, DownloadKind, IpcRequest, IpcResponse,
     MediaOptions,
@@ -21,6 +24,9 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| "cachyall=info".into()),
         )
         .init();
+
+    let paths = AppPaths::discover();
+    set_language(Database::saved_language(&paths.db_path));
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(cmd) = args.first().map(|s| s.as_str()) {
@@ -39,23 +45,35 @@ fn main() -> Result<()> {
 
                 let manifest = setup::setup_chromium_family(browser, ext_id)?;
                 println!(
-                    "Native Messaging Host registrato per {browser} in:\n{}",
-                    manifest.display()
+                    "{}",
+                    tr!(
+                        "Native Messaging Host registered for {browser} in:\n{}",
+                        "Native Messaging Host registrato per {browser} in:\n{}",
+                        manifest.display()
+                    )
                 );
                 return Ok(());
             }
             "setup-firefox" => {
                 let manifest = setup::setup_firefox()?;
                 println!(
-                    "Native Messaging Host registrato per Firefox / Zen in:\n{}",
-                    manifest.display()
+                    "{}",
+                    tr!(
+                        "Native Messaging Host registered for Firefox / Zen in:\n{}",
+                        "Native Messaging Host registrato per Firefox / Zen in:\n{}",
+                        manifest.display()
+                    )
                 );
                 return Ok(());
             }
             "install-desktop" => {
                 setup::install_desktop()?;
                 println!(
-                    "CachyAll installato in ~/.local/bin e nel menu applicazioni di KDE Plasma."
+                    "{}",
+                    t(
+                        "CachyAll installed in ~/.local/bin and in the applications menu.",
+                        "CachyAll installato in ~/.local/bin e nel menu applicazioni di KDE Plasma."
+                    )
                 );
                 return Ok(());
             }
@@ -66,13 +84,22 @@ fn main() -> Result<()> {
                 return run_cli_status();
             }
             "pause-all" => {
-                return run_cli_simple(IpcRequest::PauseAll, "Tutti i download messi in pausa.");
+                return run_cli_simple(
+                    IpcRequest::PauseAll,
+                    t("All downloads paused.", "Tutti i download messi in pausa."),
+                );
             }
             "resume-all" => {
-                return run_cli_simple(IpcRequest::ResumeAll, "Tutti i download ripresi.");
+                return run_cli_simple(
+                    IpcRequest::ResumeAll,
+                    t("All downloads resumed.", "Tutti i download ripresi."),
+                );
             }
             "quit" | "stop" => {
-                return run_cli_simple(IpcRequest::Shutdown, "Daemon cachyalld arrestato.");
+                return run_cli_simple(
+                    IpcRequest::Shutdown,
+                    t("cachyalld daemon stopped.", "Daemon cachyalld arrestato."),
+                );
             }
             "mcp" => {
                 return mcp::run_mcp_server();
@@ -85,7 +112,6 @@ fn main() -> Result<()> {
         }
     }
 
-    let paths = AppPaths::discover();
     ipc_client::ensure_daemon_running(&paths)?;
 
     iced::daemon(CachyAllApp::title, CachyAllApp::update, CachyAllApp::view)
@@ -99,23 +125,99 @@ fn main() -> Result<()> {
 fn print_help() {
     println!("CachyAll — Modern Rust Wayland Download Manager");
     println!();
-    println!("Uso:");
-    println!("  cachyall                                    Avvia la GUI Wayland + tray KDE");
-    println!("  cachyall add <URL> [--dir PATH] [--paused] [--checksum HASH]");
-    println!("                                              Aggiunge un download da terminale");
-    println!("  cachyall status                             Mostra i download attivi/parziali");
-    println!("  cachyall pause-all                          Mette in pausa tutti i download");
-    println!("  cachyall resume-all                         Riprende tutti i download");
-    println!("  cachyall quit                               Arresta il daemon cachyalld");
+    println!("{}", t("Usage:", "Uso:"));
     println!(
-        "  cachyall mcp                                Avvia il server MCP via stdio (per AI)"
+        "{}",
+        t(
+            "  cachyall                                    Starts the interface and the tray icon",
+            "  cachyall                                    Avvia la GUI Wayland + tray KDE"
+        )
     );
-    println!("  cachyall install-desktop                    Installa binari, icona e voce KDE");
-    println!("  cachyall setup-brave                        Collega l'estensione Brave");
-    println!("  cachyall setup-chrome                       Collega l'estensione Chrome");
-    println!("  cachyall setup-chromium                     Collega l'estensione Chromium");
-    println!("  cachyall setup-vivaldi                      Collega l'estensione Vivaldi");
-    println!("  cachyall setup-firefox                      Collega l'estensione Firefox / Zen");
+    println!("  cachyall add <URL> [--dir PATH] [--paused] [--checksum HASH]");
+    println!(
+        "{}",
+        t(
+            "                                              Adds a download from the terminal",
+            "                                              Aggiunge un download da terminale"
+        )
+    );
+    println!(
+        "{}",
+        t(
+            "  cachyall status                             Shows active and partial downloads",
+            "  cachyall status                             Mostra i download attivi/parziali"
+        )
+    );
+    println!(
+        "{}",
+        t(
+            "  cachyall pause-all                          Pauses all downloads",
+            "  cachyall pause-all                          Mette in pausa tutti i download"
+        )
+    );
+    println!(
+        "{}",
+        t(
+            "  cachyall resume-all                         Resumes all downloads",
+            "  cachyall resume-all                         Riprende tutti i download"
+        )
+    );
+    println!(
+        "{}",
+        t(
+            "  cachyall quit                               Stops the cachyalld daemon",
+            "  cachyall quit                               Arresta il daemon cachyalld"
+        )
+    );
+    println!(
+        "{}",
+        t(
+            "  cachyall mcp                                Starts the MCP server on stdio (for AI)",
+            "  cachyall mcp                                Avvia il server MCP via stdio (per AI)"
+        )
+    );
+    println!(
+        "{}",
+        t(
+            "  cachyall install-desktop                    Installs binaries, icon and menu entry",
+            "  cachyall install-desktop                    Installa binari, icona e voce KDE"
+        )
+    );
+    println!(
+        "{}",
+        t(
+            "  cachyall setup-brave                        Connects the Brave extension",
+            "  cachyall setup-brave                        Collega l'estensione Brave"
+        )
+    );
+    println!(
+        "{}",
+        t(
+            "  cachyall setup-chrome                       Connects the Chrome extension",
+            "  cachyall setup-chrome                       Collega l'estensione Chrome"
+        )
+    );
+    println!(
+        "{}",
+        t(
+            "  cachyall setup-chromium                     Connects the Chromium extension",
+            "  cachyall setup-chromium                     Collega l'estensione Chromium"
+        )
+    );
+    println!(
+        "{}",
+        t(
+            "  cachyall setup-vivaldi                      Connects the Vivaldi extension",
+            "  cachyall setup-vivaldi                      Collega l'estensione Vivaldi"
+        )
+    );
+    println!(
+        "{}",
+        t(
+            "  cachyall setup-firefox                      Connects the Firefox / Zen extension",
+            "  cachyall setup-firefox                      Collega l'estensione Firefox / Zen"
+        )
+    );
 }
 
 fn run_cli_simple(req: IpcRequest, ok_msg: &str) -> Result<()> {
@@ -143,7 +245,13 @@ fn run_cli_status() -> Result<()> {
         match ipc_client::send_request(&paths.socket_path, &IpcRequest::GetState).await {
             Ok(IpcResponse::State { downloads, .. }) => {
                 if downloads.is_empty() {
-                    println!("Nessun download attivo o parziale.");
+                    println!(
+                        "{}",
+                        t(
+                            "No active or partial downloads.",
+                            "Nessun download attivo o parziale."
+                        )
+                    );
                     return Ok(());
                 }
                 for d in downloads {
@@ -165,9 +273,18 @@ fn run_cli_status() -> Result<()> {
                 Ok(())
             }
             Ok(IpcResponse::Error { message }) => Err(anyhow!(message)),
-            Ok(_) => Err(anyhow!("Risposta inattesa dal daemon")),
+            Ok(_) => Err(anyhow!(t(
+                "Unexpected reply from the daemon",
+                "Risposta inattesa dal daemon"
+            ))),
             Err(_) => {
-                println!("cachyalld non è in esecuzione.");
+                println!(
+                    "{}",
+                    t(
+                        "cachyalld is not running.",
+                        "cachyalld non è in esecuzione."
+                    )
+                );
                 Ok(())
             }
         }
@@ -204,7 +321,12 @@ fn run_cli_add(args: &[String]) -> Result<()> {
         i += 1;
     }
 
-    let url = url.ok_or_else(|| anyhow!("Specifica un URL: cachyall add <URL>"))?;
+    let url = url.ok_or_else(|| {
+        anyhow!(t(
+            "Give a URL: cachyall add <URL>",
+            "Specifica un URL: cachyall add <URL>"
+        ))
+    })?;
     let paths = AppPaths::discover();
     ipc_client::ensure_daemon_running(&paths)?;
 
@@ -238,7 +360,13 @@ fn run_cli_add(args: &[String]) -> Result<()> {
             .await?
         {
             IpcResponse::Added { id } => {
-                println!("Download aggiunto (ID: {id}).");
+                println!(
+                    "{}",
+                    tr!(
+                        "Download added (ID: {id}).",
+                        "Download aggiunto (ID: {id})."
+                    )
+                );
                 Ok(())
             }
             IpcResponse::Error { message } => Err(anyhow!(message)),

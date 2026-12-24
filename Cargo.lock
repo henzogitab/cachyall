@@ -533,6 +533,7 @@ dependencies = [
  "libc",
  "reqwest",
  "ring",
+ "roxmltree",
  "rusqlite",
  "serde",
  "serde_json",

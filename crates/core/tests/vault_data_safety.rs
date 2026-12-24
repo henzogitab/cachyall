@@ -17,8 +17,8 @@ fn make_test_paths(tag: &str) -> (PathBuf, AppPaths) {
         socket_path: base.join("test.sock"),
         default_download_dir: dest.clone(),
         default_video_dir: dest.join("Video"),
-        default_audio_dir: dest.join("Musica"),
-        default_document_dir: dest.join("Documenti"),
+        default_audio_dir: dest.join("Music"),
+        default_document_dir: dest.join("Documents"),
     };
     (base, paths)
 }

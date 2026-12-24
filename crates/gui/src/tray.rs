@@ -1,4 +1,4 @@
-use crate::i18n::ResolvedLang;
+use cachyall_core::i18n::t;
 use ksni::menu::{MenuItem, StandardItem};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -15,7 +15,6 @@ pub struct CachyAllTray {
     tx: UnboundedSender<TrayCommand>,
     pub clipboard_watch: bool,
     pub window_open: bool,
-    pub lang: ResolvedLang,
     pub tooltip_desc: String,
 }
 
@@ -95,16 +94,15 @@ impl ksni::Tray for CachyAllTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let l = self.lang;
         let show_hide_label = if self.window_open {
-            l.t("Nascondi", "Hide")
+            t("Hide", "Nascondi")
         } else {
-            l.t("Mostra", "Show")
+            t("Show", "Mostra")
         };
         let clip_label = if self.clipboard_watch {
-            l.t("Appunti: ON", "Clipboard: ON")
+            t("Clipboard: ON", "Appunti: ON")
         } else {
-            l.t("Appunti: OFF", "Clipboard: OFF")
+            t("Clipboard: OFF", "Appunti: OFF")
         };
 
         vec![
@@ -126,7 +124,7 @@ impl ksni::Tray for CachyAllTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: l.t("Riprendi tutti", "Resume all").into(),
+                label: t("Resume all", "Riprendi tutti").into(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(TrayCommand::ResumeAll);
                 }),
@@ -134,7 +132,7 @@ impl ksni::Tray for CachyAllTray {
             }
             .into(),
             StandardItem {
-                label: l.t("Pausa tutti", "Pause all").into(),
+                label: t("Pause all", "Pausa tutti").into(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(TrayCommand::PauseAll);
                 }),
@@ -143,7 +141,7 @@ impl ksni::Tray for CachyAllTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: l.t("Esci", "Quit").into(),
+                label: t("Quit", "Esci").into(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(TrayCommand::Quit);
                 }),
@@ -154,21 +152,16 @@ impl ksni::Tray for CachyAllTray {
     }
 }
 
-pub fn spawn_kde_tray(
-    tx: UnboundedSender<TrayCommand>,
-    lang: ResolvedLang,
-) -> ksni::Handle<CachyAllTray> {
-    let idle = lang
-        .t(
-            "In attesa — nessun download attivo",
-            "Idle — no active downloads",
-        )
-        .to_string();
+pub fn spawn_kde_tray(tx: UnboundedSender<TrayCommand>) -> ksni::Handle<CachyAllTray> {
+    let idle = t(
+        "Idle — no active downloads",
+        "In attesa — nessun download attivo",
+    )
+    .to_string();
     let service = ksni::TrayService::new(CachyAllTray {
         tx,
         clipboard_watch: false,
         window_open: true,
-        lang,
         tooltip_desc: idle,
     });
     let handle = service.handle();

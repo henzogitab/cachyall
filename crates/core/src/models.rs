@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -120,8 +121,9 @@ impl std::fmt::Debug for DebridConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
+    /// `auto` was the language of the system.
     #[default]
-    Auto,
+    #[serde(alias = "auto")]
     En,
     It,
 }
@@ -216,6 +218,8 @@ pub enum MediaMode {
     VideoSubtitlesBurned,
     AudioOnly,
     SubtitlesOnly,
+    /// Every image and video of a blog or gallery, with gallery-dl.
+    Gallery,
 }
 
 fn default_true() -> bool {
@@ -244,6 +248,9 @@ pub struct MediaOptions {
     /// Prefix output filename with YYYY-MM-DD upload/release date for chronological sorting
     #[serde(default)]
     pub prefix_upload_date: bool,
+    /// Gallery: leave out what a blog republished from others.
+    #[serde(default)]
+    pub originals_only: bool,
 }
 
 impl Default for MediaOptions {
@@ -257,6 +264,7 @@ impl Default for MediaOptions {
             sponsorblock_remove: false,
             clip_range: None,
             prefix_upload_date: false,
+            originals_only: false,
         }
     }
 }
@@ -290,6 +298,12 @@ pub struct Follow {
 }
 
 impl Follow {
+    pub fn is_gallery(&self) -> bool {
+        self.media_options
+            .as_ref()
+            .is_some_and(|o| o.mode == MediaMode::Gallery)
+    }
+
     pub fn minutes_since_check(&self) -> Option<i64> {
         let last = self.last_check?;
         Some((chrono::Utc::now().timestamp_millis() - last).max(0) / 60_000)
@@ -333,7 +347,47 @@ pub struct NewFollow {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GuiAction {
     Follow { url: String },
-    Grab { urls: Vec<String> },
+    Grab(GrabRequest),
+    Gallery { url: String },
+}
+
+/// Links chosen in a page of the browser.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct GrabRequest {
+    pub urls: Vec<String>,
+    #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    /// Cookies of each site (`https://example.com`): a link only gets those of its own.
+    #[serde(default)]
+    pub cookies: HashMap<String, String>,
+    /// Name for streams, whose addresses say nothing.
+    #[serde(default)]
+    pub page_title: Option<String>,
+    /// The links are what the page plays: its title fits any video or audio.
+    #[serde(default)]
+    pub titled: bool,
+    /// Text of the links, by address.
+    #[serde(default)]
+    pub labels: HashMap<String, String>,
+}
+
+impl GrabRequest {
+    pub fn headers_for(&self, url: &str) -> DownloadHeaders {
+        let origin = url::Url::parse(url).map(|u| u.origin().ascii_serialization());
+        DownloadHeaders {
+            cookie: origin.ok().and_then(|o| self.cookies.get(&o).cloned()),
+            referer: self.referer.clone(),
+            user_agent: self.user_agent.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for GrabRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GrabRequest({} links)", self.urls.len())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -481,6 +535,9 @@ pub struct DownloadRecord {
     /// Address next to which a checksum may be published.
     #[serde(default)]
     pub checksum_url: Option<String>,
+    /// Other servers with the same file. Used only if there is a checksum to verify the result.
+    #[serde(default)]
+    pub mirrors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -509,6 +566,12 @@ pub struct DownloadSnapshot {
     /// The file does not match its checksum: resuming downloads it again from scratch.
     #[serde(default)]
     pub checksum_failed: bool,
+    /// Servers it is downloaded from.
+    #[serde(default)]
+    pub servers: u32,
+    /// Files so far, for a gallery.
+    #[serde(default)]
+    pub files: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -521,6 +584,12 @@ pub struct ProbeResult {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub content_type: Option<String>,
+    /// Other servers with the same file, from a Metalink.
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    /// Checksum declared by the Metalink.
+    #[serde(default)]
+    pub checksum: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -755,11 +824,19 @@ pub enum IpcRequest {
     CheckFollow {
         id: Uuid,
     },
+    /// Replies with the address to open in a video player.
+    Watch {
+        id: Uuid,
+    },
     OpenInGui {
         action: GuiAction,
     },
     /// Sent when the screen locks: honoured only if enabled, and only once downloads are over.
     ScreenLocked,
+    /// Asks whether downloads can be saved in these folders, in the same order.
+    CheckFolders {
+        dirs: Vec<PathBuf>,
+    },
     ListVault,
     UnlockVaultItem {
         id: Uuid,
@@ -847,7 +924,9 @@ impl std::fmt::Debug for IpcRequest {
             Self::UpdateFollow { id, .. } => write!(f, "UpdateFollow({id})"),
             Self::RemoveFollow { id } => write!(f, "RemoveFollow({id})"),
             Self::CheckFollow { id } => write!(f, "CheckFollow({id})"),
+            Self::Watch { id } => write!(f, "Watch({id})"),
             Self::OpenInGui { .. } => write!(f, "OpenInGui(..)"),
+            Self::CheckFolders { .. } => write!(f, "CheckFolders(..)"),
             Self::ScreenLocked => write!(f, "ScreenLocked"),
             Self::ListVault => write!(f, "ListVault"),
             Self::UnlockAllVault => write!(f, "UnlockAllVault"),
@@ -896,6 +975,9 @@ pub enum IpcResponse {
     },
     Follows {
         items: Vec<Follow>,
+    },
+    Folders {
+        states: Vec<crate::folders::FolderState>,
     },
 }
 

@@ -128,8 +128,8 @@ async fn test_multiconn_pause_resume_separate_partials_and_zero_history() {
         socket_path: base_tmp.join("test.sock"),
         default_download_dir: dest_dir.clone(),
         default_video_dir: dest_dir.join("Video"),
-        default_audio_dir: dest_dir.join("Musica"),
-        default_document_dir: dest_dir.join("Documenti"),
+        default_audio_dir: dest_dir.join("Music"),
+        default_document_dir: dest_dir.join("Documents"),
     };
 
     let engine = DownloadEngine::new(&paths).unwrap();

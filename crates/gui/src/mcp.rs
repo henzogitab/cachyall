@@ -335,6 +335,7 @@ async fn execute_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Stri
                         .get("prefix_upload_date")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
+                    originals_only: false,
                 })
             } else {
                 None

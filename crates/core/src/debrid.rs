@@ -1,4 +1,6 @@
+use crate::i18n::t;
 use crate::models::{DebridConfig, DebridProvider};
+use crate::tr;
 use anyhow::{Context, Result, anyhow};
 use reqwest::Client;
 use serde_json::Value;
@@ -99,21 +101,30 @@ pub async fn unrestrict_link(
 pub async fn test_connection(client: &Client, cfg: &DebridConfig) -> Result<String> {
     let key = cfg.api_key.trim();
     if cfg.provider == DebridProvider::None {
-        return Err(anyhow!("Seleziona prima un provider Debrid"));
+        return Err(anyhow!(t(
+            "Select a Debrid provider first",
+            "Seleziona prima un provider Debrid"
+        )));
     }
     if cfg.provider != DebridProvider::Custom && key.is_empty() {
-        return Err(anyhow!("Inserisci la tua API Key"));
+        return Err(anyhow!(t("Enter your API key", "Inserisci la tua API Key")));
     }
 
     match cfg.provider {
-        DebridProvider::None => Err(anyhow!("Nessun provider selezionato")),
+        DebridProvider::None => Err(anyhow!(t(
+            "No provider selected",
+            "Nessun provider selezionato"
+        ))),
         DebridProvider::RealDebrid => {
             let resp = client
                 .get("https://api.real-debrid.com/rest/1.0/user")
                 .bearer_auth(key)
                 .send()
                 .await
-                .context("Connessione a Real-Debrid fallita")?;
+                .context(t(
+                    "Connection to Real-Debrid failed",
+                    "Connessione a Real-Debrid fallita",
+                ))?;
             if !resp.status().is_success() {
                 return Err(anyhow!("Real-Debrid HTTP {}", resp.status().as_u16()));
             }
@@ -128,13 +139,16 @@ pub async fn test_connection(client: &Client, cfg: &DebridConfig) -> Result<Stri
                 .query(&[("agent", "cachyall"), ("apikey", key)])
                 .send()
                 .await
-                .context("Connessione a AllDebrid fallita")?;
+                .context(t(
+                    "Connection to AllDebrid failed",
+                    "Connessione a AllDebrid fallita",
+                ))?;
             let val: Value = read_json(resp).await?;
             if val.get("status").and_then(|v| v.as_str()) != Some("success") {
                 let err = val
                     .pointer("/error/message")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("API key non valida");
+                    .unwrap_or(t("Invalid API key", "API key non valida"));
                 return Err(anyhow!("AllDebrid: {err}"));
             }
             let user = val
@@ -156,13 +170,16 @@ pub async fn test_connection(client: &Client, cfg: &DebridConfig) -> Result<Stri
                 .query(&[("apikey", key)])
                 .send()
                 .await
-                .context("Connessione a Premiumize fallita")?;
+                .context(t(
+                    "Connection to Premiumize failed",
+                    "Connessione a Premiumize fallita",
+                ))?;
             let val: Value = read_json(resp).await?;
             if val.get("status").and_then(|v| v.as_str()) != Some("success") {
                 let msg = val
                     .get("message")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("API key non valida");
+                    .unwrap_or(t("Invalid API key", "API key non valida"));
                 return Err(anyhow!("Premiumize: {msg}"));
             }
             let cid = val
@@ -177,13 +194,16 @@ pub async fn test_connection(client: &Client, cfg: &DebridConfig) -> Result<Stri
                 .bearer_auth(key)
                 .send()
                 .await
-                .context("Connessione a Debrid-Link fallita")?;
+                .context(t(
+                    "Connection to Debrid-Link failed",
+                    "Connessione a Debrid-Link fallita",
+                ))?;
             let val: Value = read_json(resp).await?;
             if val.get("success").and_then(|v| v.as_bool()) != Some(true) {
                 let err = val
                     .get("error")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("API key non valida");
+                    .unwrap_or(t("Invalid API key", "API key non valida"));
                 return Err(anyhow!("Debrid-Link: {err}"));
             }
             let user = val
@@ -198,7 +218,10 @@ pub async fn test_connection(client: &Client, cfg: &DebridConfig) -> Result<Stri
                 .bearer_auth(key)
                 .send()
                 .await
-                .context("Connessione a TorBox fallita")?;
+                .context(t(
+                    "Connection to TorBox failed",
+                    "Connessione a TorBox fallita",
+                ))?;
             if !resp.status().is_success() {
                 return Err(anyhow!("TorBox HTTP {}", resp.status().as_u16()));
             }
@@ -207,7 +230,7 @@ pub async fn test_connection(client: &Client, cfg: &DebridConfig) -> Result<Stri
                 let detail = val
                     .get("detail")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("API key non valida");
+                    .unwrap_or(t("Invalid API key", "API key non valida"));
                 return Err(anyhow!("TorBox: {detail}"));
             }
             let email = val
@@ -222,7 +245,10 @@ pub async fn test_connection(client: &Client, cfg: &DebridConfig) -> Result<Stri
                 .query(&[("key", key)])
                 .send()
                 .await
-                .context("Connessione a Offcloud fallita")?;
+                .context(t(
+                    "Connection to Offcloud failed",
+                    "Connessione a Offcloud fallita",
+                ))?;
             if !resp.status().is_success() {
                 return Err(anyhow!("Offcloud HTTP {}", resp.status().as_u16()));
             }
@@ -230,24 +256,29 @@ pub async fn test_connection(client: &Client, cfg: &DebridConfig) -> Result<Stri
             if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
                 return Err(anyhow!("Offcloud: {err}"));
             }
-            Ok("Offcloud OK (connesso)".into())
+            Ok(t("Offcloud OK (connected)", "Offcloud OK (connesso)").into())
         }
-        DebridProvider::WorldDebrid => {
-            Ok("World-Debrid: API Key salvata (pronto allo sblocco link)".into())
-        }
+        DebridProvider::WorldDebrid => Ok(t(
+            "World-Debrid: API key saved (ready to unlock links)",
+            "World-Debrid: API Key salvata (pronto allo sblocco link)",
+        )
+        .into()),
         DebridProvider::LinkSnappy => {
             let resp = client
                 .get("https://linksnappy.com/api/USERDETAILS")
                 .query(&[("apiKey", key)])
                 .send()
                 .await
-                .context("Connessione a LinkSnappy fallita")?;
+                .context(t(
+                    "Connection to LinkSnappy failed",
+                    "Connessione a LinkSnappy fallita",
+                ))?;
             let val: Value = read_json(resp).await?;
             if val.get("status").and_then(|v| v.as_str()) != Some("OK") {
                 let err = val
                     .get("error")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("API key non valida");
+                    .unwrap_or(t("Invalid API key", "API key non valida"));
                 return Err(anyhow!("LinkSnappy: {err}"));
             }
             let user = val
@@ -262,31 +293,41 @@ pub async fn test_connection(client: &Client, cfg: &DebridConfig) -> Result<Stri
                 .query(&[("action", "getUser"), ("token", key)])
                 .send()
                 .await
-                .context("Connessione a Mega-Debrid fallita")?;
+                .context(t(
+                    "Connection to Mega-Debrid failed",
+                    "Connessione a Mega-Debrid fallita",
+                ))?;
             let val: Value = read_json(resp).await?;
             if val.get("response_code").and_then(|v| v.as_str()) != Some("ok") {
                 let msg = val
                     .get("response_text")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("Token non valido");
+                    .unwrap_or(t("Invalid token", "Token non valido"));
                 return Err(anyhow!("Mega-Debrid: {msg}"));
             }
-            Ok("Mega-Debrid OK (connesso)".into())
+            Ok(t("Mega-Debrid OK (connected)", "Mega-Debrid OK (connesso)").into())
         }
-        DebridProvider::Deepbrid => {
-            Ok("Deepbrid: API Key salvata (pronto allo sblocco link)".into())
-        }
+        DebridProvider::Deepbrid => Ok(t(
+            "Deepbrid: API key saved (ready to unlock links)",
+            "Deepbrid: API Key salvata (pronto allo sblocco link)",
+        )
+        .into()),
         DebridProvider::Custom => {
             let ep = cfg.custom_endpoint.trim();
             if ep.is_empty() {
-                return Err(anyhow!("Inserisci l'Endpoint URL del tuo servizio Debrid"));
+                return Err(anyhow!(t(
+                    "Enter the endpoint URL of your Debrid service",
+                    "Inserisci l'Endpoint URL del tuo servizio Debrid"
+                )));
             }
             if !ep.starts_with("https://") {
-                return Err(anyhow!(
+                return Err(anyhow!(t(
+                    "For security, the custom Debrid endpoint must use https://",
                     "Per sicurezza l'Endpoint Debrid Custom deve usare https://"
-                ));
+                )));
             }
-            Ok(format!(
+            Ok(tr!(
+                "Custom Debrid configured ({} {})",
                 "Custom Debrid configurato ({} {})",
                 if cfg.custom_method.eq_ignore_ascii_case("GET") {
                     "GET"

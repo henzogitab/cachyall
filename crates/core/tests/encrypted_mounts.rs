@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SIZE: usize = 6_000_000;
-const NAME: &str = "segreto.bin";
+const NAME: &str = "secret.bin";
 
 fn content() -> Vec<u8> {
     (0..SIZE).map(|i| (i * 7 + i / 4096) as u8).collect()

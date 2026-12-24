@@ -1,8 +1,11 @@
 use crate::config::validate_http_url;
 use crate::engine::sanitize_filename;
+use crate::i18n::t;
 use crate::models::{
     DownloadHeaders, MediaMode, MediaOptions, MediaPlaylistEntry, MediaProbeResult,
 };
+use crate::sandbox::Sandbox;
+use crate::tr;
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -15,6 +18,16 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 use uuid::Uuid;
+
+/// The index of a stream (HLS or DASH), whose address says nothing about its content.
+pub fn is_stream_url(raw: &str) -> bool {
+    let path = raw
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    path.ends_with(".m3u8") || path.ends_with(".mpd")
+}
 
 /// Returns true if the URL is a valid http(s) URL pointing to a known media/streaming site
 /// or an HLS/DASH manifest that should be handled via `yt-dlp` + `ffmpeg`.
@@ -192,20 +205,66 @@ fn apply_ytdlp_headers(
     None
 }
 
+/// How yt-dlp reaches the network, and where it can keep its own files.
+pub struct MediaContext {
+    pub proxy_url: Option<String>,
+    pub cookies_browser: Option<String>,
+    pub source_address: Option<std::net::IpAddr>,
+    pub cache_dir: PathBuf,
+}
+
+impl MediaContext {
+    pub(crate) fn cookies_browser(&self) -> Option<&str> {
+        self.cookies_browser
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Options shared by every use of yt-dlp.
+    pub(crate) fn apply(&self, cmd: &mut Command) {
+        if let Some(browser) = self.cookies_browser() {
+            cmd.arg("--cookies-from-browser").arg(browser);
+        }
+        if let Some(proxy) = self.proxy_url.as_deref().filter(|s| !s.trim().is_empty()) {
+            cmd.arg("--proxy").arg(proxy);
+        }
+        if let Some(address) = self.source_address {
+            cmd.arg("--source-address").arg(address.to_string());
+        }
+    }
+
+    fn confine(
+        &self,
+        cmd: &mut Command,
+        work_dir: Option<&Path>,
+        file: Option<&Path>,
+    ) -> Result<()> {
+        Sandbox {
+            cache_dir: &self.cache_dir,
+            work_dir,
+            file,
+            readable: &[],
+            writable: &[],
+            cookies_browser: self.cookies_browser(),
+        }
+        .apply(cmd)
+    }
+}
+
 /// Runs yt-dlp in listing mode and returns its JSON.
 async fn dump_json(
     url: &str,
     headers: &DownloadHeaders,
-    proxy_url: Option<&str>,
-    cookies_browser: Option<&str>,
-    source_address: Option<std::net::IpAddr>,
+    context: &MediaContext,
     max_entries: Option<usize>,
 ) -> Result<Value> {
     validate_http_url(url)?;
     if !is_ytdlp_available() {
-        return Err(anyhow!(
+        return Err(anyhow!(t(
+            "yt-dlp is not installed. Install it on CachyOS with: sudo pacman -S yt-dlp",
             "yt-dlp non installato. Installalo su CachyOS con: sudo pacman -S yt-dlp"
-        ));
+        )));
     }
 
     let mut cmd = Command::new("yt-dlp");
@@ -216,16 +275,13 @@ async fn dump_json(
     if let Some(max) = max_entries {
         cmd.arg("--playlist-end").arg(max.to_string());
     }
-    let _cookie_guard = apply_ytdlp_headers(&mut cmd, url, headers);
-    if let Some(browser) = cookies_browser.filter(|s| !s.trim().is_empty()) {
-        cmd.arg("--cookies-from-browser").arg(browser);
-    }
-    if let Some(proxy) = proxy_url.filter(|s| !s.trim().is_empty()) {
-        cmd.arg("--proxy").arg(proxy);
-    }
-    if let Some(address) = source_address {
-        cmd.arg("--source-address").arg(address.to_string());
-    }
+    let cookie_file = apply_ytdlp_headers(&mut cmd, url, headers);
+    context.apply(&mut cmd);
+    context.confine(
+        &mut cmd,
+        None,
+        cookie_file.as_ref().map(|f| f.path.as_path()),
+    )?;
     cmd.arg("--")
         .arg(url)
         .kill_on_drop(true)
@@ -240,10 +296,16 @@ async fn dump_json(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = stderr.lines().last().unwrap_or("yt-dlp probe failed");
+        let msg = stderr
+            .lines()
+            .last()
+            .unwrap_or(t("yt-dlp probe failed", "analisi con yt-dlp fallita"));
         return Err(anyhow!("yt-dlp: {msg}"));
     }
-    serde_json::from_slice(&output.stdout).context("Invalid JSON output from yt-dlp")
+    serde_json::from_slice(&output.stdout).context(t(
+        "Invalid JSON output from yt-dlp",
+        "Risposta di yt-dlp non valida",
+    ))
 }
 
 pub struct FeedEntry {
@@ -292,27 +354,17 @@ fn collect_feed_entries(list: &Value, out: &mut Vec<FeedEntry>) {
 /// Lists the entries of a channel or playlist.
 pub async fn list_feed(
     url: &str,
-    proxy_url: Option<&str>,
-    cookies_browser: Option<&str>,
-    source_address: Option<std::net::IpAddr>,
+    context: &MediaContext,
     max_entries: Option<usize>,
 ) -> Result<Feed> {
-    let val = dump_json(
-        url,
-        &DownloadHeaders::default(),
-        proxy_url,
-        cookies_browser,
-        source_address,
-        max_entries,
-    )
-    .await?;
+    let val = dump_json(url, &DownloadHeaders::default(), context, max_entries).await?;
     let mut entries = Vec::new();
     collect_feed_entries(&val, &mut entries);
     let title = ["channel", "uploader", "title"]
         .iter()
         .filter_map(|n| val.get(*n).and_then(Value::as_str))
         .find(|t| !t.trim().is_empty())
-        .unwrap_or("Canale")
+        .unwrap_or(t("Channel", "Canale"))
         .to_string();
     // For a playlist its own name says more than the one of its author
     let title = match val.get("title").and_then(Value::as_str) {
@@ -325,19 +377,9 @@ pub async fn list_feed(
 pub async fn probe_media(
     url: &str,
     headers: &DownloadHeaders,
-    proxy_url: Option<&str>,
-    cookies_browser: Option<&str>,
-    source_address: Option<std::net::IpAddr>,
+    context: &MediaContext,
 ) -> Result<MediaProbeResult> {
-    let val = dump_json(
-        url,
-        headers,
-        proxy_url,
-        cookies_browser,
-        source_address,
-        None,
-    )
-    .await?;
+    let val = dump_json(url, headers, context, None).await?;
 
     let is_playlist = val.get("_type").and_then(|v| v.as_str()) == Some("playlist")
         && val
@@ -446,21 +488,21 @@ pub async fn download_media_to_partial_dir(
     headers: &DownloadHeaders,
     options: &MediaOptions,
     speed_limit_bps: Option<u64>,
-    proxy_url: Option<&str>,
-    cookies_browser: Option<&str>,
-    source_address: Option<std::net::IpAddr>,
+    context: &MediaContext,
     progress: MediaDownloadProgress<'_>,
 ) -> Result<Option<MediaDownloadOutput>> {
     validate_http_url(url)?;
     if !is_ytdlp_available() {
-        return Err(anyhow!(
+        return Err(anyhow!(t(
+            "yt-dlp is not installed. Install it on CachyOS with: sudo pacman -S yt-dlp",
             "yt-dlp non installato. Installalo su CachyOS con: sudo pacman -S yt-dlp"
-        ));
+        )));
     }
 
     tokio::fs::create_dir_all(work_dir).await?;
 
-    let clean_stem = strip_known_ext(&sanitize_filename(desired_base_name));
+    // In a template `%` has a meaning of its own
+    let clean_stem = strip_known_ext(&sanitize_filename(desired_base_name)).replace('%', "%%");
     let output_template = if options.prefix_upload_date {
         format!(
             "./%(upload_date>%Y-%m-%d,release_date>%Y-%m-%d|0000-00-00)s - {clean_stem}.%(ext)s"
@@ -482,18 +524,13 @@ pub async fn download_media_to_partial_dir(
         .arg("-o")
         .arg(&output_template);
 
-    let _cookie_guard = apply_ytdlp_headers(&mut cmd, url, headers);
-
-    if let Some(browser) = cookies_browser.filter(|s| !s.trim().is_empty()) {
-        cmd.arg("--cookies-from-browser").arg(browser);
-    }
-
-    if let Some(proxy) = proxy_url.filter(|s| !s.trim().is_empty()) {
-        cmd.arg("--proxy").arg(proxy);
-    }
-    if let Some(address) = source_address {
-        cmd.arg("--source-address").arg(address.to_string());
-    }
+    let cookie_file = apply_ytdlp_headers(&mut cmd, url, headers);
+    context.apply(&mut cmd);
+    context.confine(
+        &mut cmd,
+        Some(work_dir),
+        cookie_file.as_ref().map(|f| f.path.as_path()),
+    )?;
 
     if let Some(limit) = speed_limit_bps.filter(|&v| v > 0) {
         cmd.arg("--limit-rate").arg(limit.to_string());
@@ -531,6 +568,7 @@ pub async fn download_media_to_partial_dir(
     }
 
     match options.mode {
+        MediaMode::Gallery => return Err(anyhow!("yt-dlp does not download galleries")),
         MediaMode::VideoAudio
         | MediaMode::VideoSubtitlesSeparate
         | MediaMode::VideoSubtitlesBurned => {
@@ -668,7 +706,11 @@ pub async fn download_media_to_partial_dir(
 
     if !status.success() {
         let msg = if last_stderr.is_empty() {
-            format!("yt-dlp exited with code {:?}", status.code())
+            tr!(
+                "yt-dlp exited with code {:?}",
+                "yt-dlp si è fermato con il codice {:?}",
+                status.code()
+            )
         } else {
             last_stderr
         };
@@ -701,9 +743,10 @@ pub async fn download_media_to_partial_dir(
 
     if options.mode == MediaMode::SubtitlesOnly {
         if sub_files.is_empty() {
-            return Err(anyhow!(
+            return Err(anyhow!(t(
+                "No subtitles available for this video in the selected language",
                 "Nessun sottotitolo disponibile per questo video nella lingua selezionata"
-            ));
+            )));
         }
         let main_file = sub_files.remove(0);
         let size = tokio::fs::metadata(&main_file)
@@ -718,8 +761,12 @@ pub async fn download_media_to_partial_dir(
         }));
     }
 
-    let (mut final_file, mut size) =
-        best_file.ok_or_else(|| anyhow!("yt-dlp finished but no output file was found"))?;
+    let (mut final_file, mut size) = best_file.ok_or_else(|| {
+        anyhow!(t(
+            "yt-dlp finished but no output file was found",
+            "yt-dlp ha finito, ma il file non c'è"
+        ))
+    })?;
 
     let sidecar_files = match options.mode {
         MediaMode::VideoSubtitlesSeparate => sub_files,
@@ -727,9 +774,14 @@ pub async fn download_media_to_partial_dir(
             if let Some(chosen_sub) =
                 pick_preferred_subtitle(&sub_files, options.sub_lang.as_deref())
             {
-                final_file =
-                    burn_subtitles_ffmpeg(work_dir, &final_file, &chosen_sub, &options.format)
-                        .await?;
+                final_file = burn_subtitles_ffmpeg(
+                    context,
+                    work_dir,
+                    &final_file,
+                    &chosen_sub,
+                    &options.format,
+                )
+                .await?;
                 size = tokio::fs::metadata(&final_file)
                     .await
                     .map(|m| m.len())
@@ -784,6 +836,7 @@ fn pick_preferred_subtitle(subs: &[PathBuf], preferred_lang: Option<&str>) -> Op
 /// Hardcodes (burns) an `.srt`/`.vtt`/`.ass` subtitle track directly into the video frames
 /// using `ffmpeg` inside `work_dir`, preserving the original filename.
 async fn burn_subtitles_ffmpeg(
+    context: &MediaContext,
     work_dir: &Path,
     video_path: &Path,
     sub_path: &Path,
@@ -836,24 +889,25 @@ async fn burn_subtitles_ffmpeg(
             .arg("copy");
     }
 
+    context.confine(&mut cmd, Some(work_dir), None)?;
     cmd.arg(&temp_out_name)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    let output = cmd
-        .output()
-        .await
-        .context("Failed to run ffmpeg for burning subtitles")?;
+    let output = cmd.output().await.context(t(
+        "Failed to run ffmpeg for burning subtitles",
+        "Impossibile avviare ffmpeg per i sottotitoli",
+    ))?;
 
     let _ = tokio::fs::remove_file(&safe_sub_path).await;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let err_line = stderr
-            .lines()
-            .last()
-            .unwrap_or("ffmpeg subtitle burn-in failed");
+        let err_line = stderr.lines().last().unwrap_or(t(
+            "ffmpeg subtitle burn-in failed",
+            "impossibile stampare i sottotitoli con ffmpeg",
+        ));
         return Err(anyhow!("ffmpeg: {err_line}"));
     }
 

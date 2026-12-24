@@ -1,4 +1,6 @@
 use anyhow::{Context, Result};
+use cachyall_core::i18n::t;
+use cachyall_core::tr;
 use directories::BaseDirs;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -10,7 +12,10 @@ pub const FIREFOX_EXT_ID: &str = "cachyall@cachyall.org";
 
 /// `extra_id`: a copy of the extension with another identifier.
 pub fn setup_chromium_family(browser: &str, extra_id: Option<&str>) -> Result<PathBuf> {
-    let base = BaseDirs::new().context("Cannot determine home directory")?;
+    let base = BaseDirs::new().context(t(
+        "Cannot determine home directory",
+        "Impossibile trovare la cartella home",
+    ))?;
     let host_dir = match browser {
         "brave" => base
             .config_dir()
@@ -29,7 +34,10 @@ pub fn setup_chromium_family(browser: &str, extra_id: Option<&str>) -> Result<Pa
             .config_dir()
             .join("vivaldi")
             .join("NativeMessagingHosts"),
-        other => anyhow::bail!("Browser non supportato: {other}"),
+        other => anyhow::bail!(tr!(
+            "Unsupported browser: {other}",
+            "Browser non supportato: {other}"
+        )),
     };
     let allowed_origins: Vec<String> = std::iter::once(CHROMIUM_EXT_ID)
         .chain(extra_id.map(str::trim).filter(|id| *id != CHROMIUM_EXT_ID))
@@ -53,7 +61,10 @@ pub fn setup_chromium_family(browser: &str, extra_id: Option<&str>) -> Result<Pa
 }
 
 pub fn setup_firefox() -> Result<PathBuf> {
-    let base = BaseDirs::new().context("Cannot determine home directory")?;
+    let base = BaseDirs::new().context(t(
+        "Cannot determine home directory",
+        "Impossibile trovare la cartella home",
+    ))?;
     let host_dir = base
         .home_dir()
         .join(".mozilla")
@@ -76,7 +87,10 @@ pub fn setup_firefox() -> Result<PathBuf> {
 }
 
 pub fn install_desktop() -> Result<()> {
-    let base = BaseDirs::new().context("Cannot determine home directory")?;
+    let base = BaseDirs::new().context(t(
+        "Cannot determine home directory",
+        "Impossibile trovare la cartella home",
+    ))?;
     let local_bin = base.home_dir().join(".local").join("bin");
     std::fs::create_dir_all(&local_bin)?;
 
@@ -90,7 +104,12 @@ pub fn install_desktop() -> Result<()> {
             if src.exists() && src != dst {
                 let _ = std::fs::remove_file(&dst);
                 std::fs::copy(&src, &dst).with_context(|| {
-                    format!("Failed to copy {} to {}", src.display(), dst.display())
+                    tr!(
+                        "Failed to copy {} to {}",
+                        "Impossibile copiare {} in {}",
+                        src.display(),
+                        dst.display()
+                    )
                 })?;
             }
         }

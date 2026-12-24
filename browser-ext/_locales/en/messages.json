@@ -79,7 +79,7 @@
     }
   },
   "grabAll": {
-    "message": "Send all links ($P1$)",
+    "message": "Look for files in all links ($P1$)",
     "placeholders": {
       "p1": {
         "content": "$1"
@@ -175,5 +175,31 @@
         "content": "$1"
       }
     }
+  },
+  "grabMedia": {
+    "message": "Send images and videos ($P1$)",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "menuGallery": {
+    "message": "Download the whole blog or gallery"
+  },
+  "grabGallery": {
+    "message": "Download the whole blog or gallery"
+  },
+  "followGallery": {
+    "message": "Follow: download new posts"
+  },
+  "sentGallery": {
+    "message": "Sent: pick the folder in the CachyAll window."
+  },
+  "noGallery": {
+    "message": "There is no blog or gallery here: open the page of the blog."
+  },
+  "reloadExtension": {
+    "message": "The extension was updated: reload it from the extensions page of the browser."
   }
 }

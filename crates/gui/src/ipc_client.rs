@@ -1,4 +1,6 @@
 use anyhow::{Context, Result};
+use cachyall_core::i18n::t;
+use cachyall_core::tr;
 use cachyall_core::{AppPaths, DaemonEvent, IpcRequest, IpcResponse};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -8,9 +10,13 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 pub async fn send_request(socket_path: &Path, req: &IpcRequest) -> Result<IpcResponse> {
-    let mut stream = UnixStream::connect(socket_path)
-        .await
-        .with_context(|| format!("Cannot connect to cachyalld at {}", socket_path.display()))?;
+    let mut stream = UnixStream::connect(socket_path).await.with_context(|| {
+        tr!(
+            "Cannot connect to cachyalld at {}",
+            "Impossibile collegarsi a cachyalld in {}",
+            socket_path.display()
+        )
+    })?;
 
     let mut line = serde_json::to_string(req)?;
     line.push('\n');
@@ -44,8 +50,13 @@ pub fn ensure_daemon_running(paths: &AppPaths) -> Result<()> {
         });
     }
 
-    cmd.spawn()
-        .with_context(|| format!("Failed to start daemon {}", daemon_bin.display()))?;
+    cmd.spawn().with_context(|| {
+        tr!(
+            "Failed to start daemon {}",
+            "Impossibile avviare il daemon {}",
+            daemon_bin.display()
+        )
+    })?;
 
     for _ in 0..60 {
         if std::os::unix::net::UnixStream::connect(&paths.socket_path).is_ok() {
@@ -54,7 +65,10 @@ pub fn ensure_daemon_running(paths: &AppPaths) -> Result<()> {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    anyhow::bail!("Timed out waiting for cachyalld to start")
+    anyhow::bail!(t(
+        "Timed out waiting for cachyalld to start",
+        "cachyalld non si è avviato in tempo"
+    ))
 }
 
 fn find_sibling_binary(name: &str) -> PathBuf {

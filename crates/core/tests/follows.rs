@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Lists `$FEED` (JSON) and "downloads" anything.
+/// Lists `FEED` (JSON) and "downloads" anything.
 const YTDLP: &str = r#"#!/bin/bash
 [ "$1" = "--version" ] && { echo 2026.01.01; exit; }
-[ "$1" = "--dump-single-json" ] && { cat "$FEED"; exit; }
+[ "$1" = "--dump-single-json" ] && { cat "FEED"; exit; }
 while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done
 base="${out%.%(ext)s}"
 mkdir -p "$(dirname "$base")"
@@ -31,7 +31,7 @@ fn feed(path: &Path, ids: &[&str]) {
         })
         .collect();
     let json = serde_json::json!({
-        "_type": "playlist", "title": "Canale - Videos", "channel": "Canale", "entries": entries,
+        "_type": "playlist", "title": "Channel - Videos", "channel": "Channel", "entries": entries,
     });
     std::fs::write(path, json.to_string()).unwrap();
 }
@@ -68,10 +68,14 @@ async fn files(dir: &Path, expected: usize) -> Vec<String> {
 #[test]
 fn only_news_is_downloaded() {
     let base = std::env::temp_dir().join(format!("cachyall-follow-{}", uuid::Uuid::new_v4()));
-    let (bin, list) = (base.join("bin"), base.join("feed.json"));
+    // The stub is confined too: this is a folder it can read
+    let (bin, cache) = (base.join("bin"), base.join("media-cache"));
+    let list = cache.join("feed.json");
     std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&cache).unwrap();
+    let ytdlp = YTDLP.replace("FEED", list.to_str().unwrap());
     for (name, body) in [
-        ("yt-dlp", YTDLP),
+        ("yt-dlp", ytdlp.as_str()),
         ("ffmpeg", "#!/bin/bash\necho ffmpeg version 7\n"),
     ] {
         let p = bin.join(name);
@@ -82,7 +86,6 @@ fn only_news_is_downloaded() {
     // SAFETY: single test in this binary and no other thread is running yet.
     unsafe {
         std::env::set_var("PATH", path);
-        std::env::set_var("FEED", &list);
     }
 
     tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -97,7 +100,7 @@ fn only_news_is_downloaded() {
             default_document_dir: base.join("dl"),
         };
         let eng = DownloadEngine::new(&paths).unwrap();
-        let dest = base.join("canale");
+        let dest = base.join("channel");
         let new = |url: &str, dest: &Path| NewFollow {
             url: url.into(),
             interval_minutes: 1,
@@ -108,14 +111,14 @@ fn only_news_is_downloaded() {
 
         // An empty list is not something that can be followed
         feed(&list, &[]);
-        let channel = "https://www.youtube.com/@canale";
+        let channel = "https://www.youtube.com/@channel";
         assert!(eng.add_follow(new(channel, &dest)).await.is_err());
         assert!(eng.list_follows().unwrap().is_empty());
 
         feed(&list, &["b", "a"]);
         let f = eng.add_follow(new(channel, &dest)).await.unwrap();
-        assert_eq!((f.title.as_str(), f.interval_minutes), ("Canale", 15));
-        assert!(f.url.ends_with("/@canale/videos"));
+        assert_eq!((f.title.as_str(), f.interval_minutes), ("Channel", 15));
+        assert!(f.url.ends_with("/@channel/videos"));
         assert!(eng.add_follow(new(channel, &dest)).await.is_err(), "twice");
 
         // Nothing new: the existing videos are not downloaded
@@ -134,7 +137,7 @@ fn only_news_is_downloaded() {
         assert!(names.len() == 1 && names[0].contains('d'), "{names:?}");
 
         // A failed check says why and forgets nothing
-        std::fs::write(&list, "non json").unwrap();
+        std::fs::write(&list, "not json").unwrap();
         assert!(check(&eng, f.id).await.last_error.is_some());
 
         // "Only tell me": added on hold
@@ -165,7 +168,7 @@ fn only_news_is_downloaded() {
         // A file: downloaded again when its version changes
         let version = Arc::new(Mutex::new(1));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/programma.zip", l.local_addr().unwrap());
+        let url = format!("http://{}/program.zip", l.local_addr().unwrap());
         let v = version.clone();
         tokio::spawn(async move {
             loop {
@@ -188,7 +191,7 @@ fn only_news_is_downloaded() {
         assert!(eng.snapshots().await.is_empty());
         *version.lock().unwrap() = 2;
         check(&eng, g.id).await;
-        assert_eq!(files(&dest, 1).await, ["programma.zip"]);
+        assert_eq!(files(&dest, 1).await, ["program.zip"]);
 
         // Unfollowing also forgets what was seen
         eng.remove_follow(f.id).unwrap();

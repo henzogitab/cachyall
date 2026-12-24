@@ -11,7 +11,7 @@ const YTDLP: &str = r#"#!/bin/bash
 while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done
 base="${out%.%(ext)s}"
 mkdir -p "$(dirname "$base")"
-for i in $(seq 1 20); do echo frammento > "$base.f$i.part"; sleep 0.1; done
+for i in $(seq 1 20); do echo fragment > "$base.f$i.part"; sleep 0.1; done
 rm -f "$base".f*.part
 head -c 5000 /dev/zero > "$base.mp4"
 "#;

@@ -2,11 +2,12 @@
 //! new. To recognise it, a salted hash of each item already seen is kept, and nothing else.
 use crate::config::validate_http_url;
 use crate::engine::DownloadEngine;
+use crate::i18n::t;
 use crate::models::{
-    AddDownloadParams, DaemonEvent, DownloadHeaders, DownloadKind, Follow, FollowKind, NewFollow,
-    ProbeResult,
+    AddDownloadParams, DaemonEvent, DownloadHeaders, DownloadKind, Follow, FollowKind, MediaMode,
+    NewFollow, ProbeResult,
 };
-use crate::{vault, ytdlp};
+use crate::{gallery, vault, ytdlp};
 use anyhow::{Result, anyhow};
 use chrono::Utc;
 use std::collections::HashSet;
@@ -21,6 +22,9 @@ pub const MIN_INTERVAL_MINUTES: u32 = 15;
 /// margin keeps old entries that move up (because others were deleted) from looking new.
 const FEED_ENTRIES: usize = 60;
 const FEED_NEWS_WINDOW: usize = 30;
+/// The same for the files of a gallery.
+const GALLERY_ENTRIES: usize = 60;
+const GALLERY_NEWS_WINDOW: usize = 40;
 /// More news than this at once is suspicious (or a lot of data): added, but not started.
 const MAX_AUTO_DOWNLOADS: usize = 10;
 const LIST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -110,15 +114,29 @@ impl DownloadEngine {
 
     /// Starts following a link. What is there now is taken as already seen.
     pub async fn add_follow(&self, new: NewFollow) -> Result<Follow> {
-        let url = normalize_feed_url(&new.url);
+        let is_gallery = new
+            .media_options
+            .as_ref()
+            .is_some_and(|o| o.mode == MediaMode::Gallery);
+        let url = if is_gallery {
+            gallery::gallery_url(&new.url).unwrap_or_else(|| new.url.trim().to_string())
+        } else {
+            normalize_feed_url(&new.url)
+        };
         let parsed = validate_http_url(&url)?;
         if !new.dest_dir.is_absolute() {
-            return Err(anyhow!("La cartella di destinazione non è valida"));
+            return Err(anyhow!(t(
+                "The destination folder is not valid",
+                "La cartella di destinazione non è valida"
+            )));
         }
         if self.db.list_follows()?.iter().any(|f| f.url == url) {
-            return Err(anyhow!("Segui già questo link"));
+            return Err(anyhow!(t(
+                "You already follow this link",
+                "Segui già questo link"
+            )));
         }
-        let kind = if ytdlp::is_media_url(&url) {
+        let kind = if is_gallery || ytdlp::is_media_url(&url) {
             FollowKind::Media
         } else {
             match self.probe_url(&url, &DownloadHeaders::default()).await {
@@ -203,7 +221,7 @@ impl DownloadEngine {
             .list_follows()?
             .into_iter()
             .find(|f| f.id == id)
-            .ok_or_else(|| anyhow!("Link seguito non trovato"))
+            .ok_or_else(|| anyhow!(t("Followed link not found", "Link seguito non trovato")))
     }
 
     /// True while a check is running or can start right away.
@@ -283,18 +301,29 @@ impl DownloadEngine {
             return Ok(());
         }
 
-        let start = follow.auto_download && found.news.len() <= MAX_AUTO_DOWNLOADS;
+        // The images of a gallery are small, and a single post can have ten
+        let limit = if follow.is_gallery() {
+            GALLERY_NEWS_WINDOW
+        } else {
+            MAX_AUTO_DOWNLOADS
+        };
+        let start = follow.auto_download && found.news.len() <= limit;
         let mut titles = Vec::new();
         for item in found.news {
             self.add_download(AddDownloadParams {
                 url: item.url,
                 filename: Some(item.title.clone()),
                 dest_dir: Some(follow.dest_dir.clone()),
-                headers: DownloadHeaders::default(),
+                headers: DownloadHeaders {
+                    // Some image sites refuse requests that do not come from their pages
+                    referer: follow.is_gallery().then(|| follow.url.clone()),
+                    ..Default::default()
+                },
                 start_immediately: start,
                 probe: item.probe,
                 confirmation_id: None,
                 kind: match follow.kind {
+                    FollowKind::Media if follow.is_gallery() => DownloadKind::Http,
                     FollowKind::Media => DownloadKind::Media,
                     FollowKind::File => DownloadKind::Http,
                 },
@@ -321,8 +350,12 @@ impl DownloadEngine {
             let probe = self
                 .probe_url(&follow.url, &DownloadHeaders::default())
                 .await?;
-            let key = file_signature(&probe)
-                .ok_or_else(|| anyhow!("Il server non dice quando questo file cambia"))?;
+            let key = file_signature(&probe).ok_or_else(|| {
+                anyhow!(t(
+                    "The server does not tell when this file changes",
+                    "Il server non dice quando questo file cambia"
+                ))
+            })?;
             let title = probe.filename.clone();
             let news = if is_seen(&key) {
                 Vec::new()
@@ -341,19 +374,34 @@ impl DownloadEngine {
             });
         }
 
-        let newest_first = is_newest_first(&follow.url);
-        let feed = tokio::time::timeout(
-            LIST_TIMEOUT,
-            self.list_media_feed(&follow.url, newest_first.then_some(FEED_ENTRIES)),
-        )
+        let is_gallery = follow.is_gallery();
+        let newest_first = is_gallery || is_newest_first(&follow.url);
+        let options = follow.media_options.clone().unwrap_or_default();
+        let feed = tokio::time::timeout(LIST_TIMEOUT, async {
+            if is_gallery {
+                self.list_gallery_feed(&follow.url, &options, GALLERY_ENTRIES)
+                    .await
+            } else {
+                self.list_media_feed(&follow.url, newest_first.then_some(FEED_ENTRIES))
+                    .await
+            }
+        })
         .await
-        .map_err(|_| anyhow!("Il sito non ha risposto in tempo"))??;
+        .map_err(|_| {
+            anyhow!(t(
+                "The site did not reply in time",
+                "Il sito non ha risposto in tempo"
+            ))
+        })??;
         if feed.entries.is_empty() {
-            return Err(anyhow!(
+            return Err(anyhow!(t(
+                "No content found: the address of a channel or a playlist is needed",
                 "Nessun contenuto trovato: serve l'indirizzo di un canale o di una playlist"
-            ));
+            )));
         }
-        let window = if newest_first {
+        let window = if is_gallery {
+            GALLERY_NEWS_WINDOW
+        } else if newest_first {
             FEED_NEWS_WINDOW
         } else {
             usize::MAX
@@ -395,30 +443,30 @@ mod tests {
     fn channel_home_becomes_its_videos() {
         for (from, to) in [
             (
-                "https://www.youtube.com/@nome",
-                "https://www.youtube.com/@nome/videos",
+                "https://www.youtube.com/@name",
+                "https://www.youtube.com/@name/videos",
             ),
             (
-                "https://youtube.com/@nome/featured?x=1",
-                "https://youtube.com/@nome/videos",
+                "https://youtube.com/@name/featured?x=1",
+                "https://youtube.com/@name/videos",
             ),
             (
                 "https://www.youtube.com/channel/UC123/",
                 "https://www.youtube.com/channel/UC123/videos",
             ),
             (
-                "https://www.youtube.com/@nome/shorts",
-                "https://www.youtube.com/@nome/shorts",
+                "https://www.youtube.com/@name/shorts",
+                "https://www.youtube.com/@name/shorts",
             ),
             (
                 "https://www.youtube.com/playlist?list=PL1",
                 "https://www.youtube.com/playlist?list=PL1",
             ),
-            ("https://vimeo.com/nome", "https://vimeo.com/nome"),
+            ("https://vimeo.com/name", "https://vimeo.com/name"),
         ] {
             assert_eq!(normalize_feed_url(from), to);
         }
-        assert!(is_newest_first("https://www.youtube.com/@nome/videos"));
+        assert!(is_newest_first("https://www.youtube.com/@name/videos"));
         assert!(!is_newest_first(
             "https://www.youtube.com/playlist?list=PL1"
         ));

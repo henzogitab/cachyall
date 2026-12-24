@@ -4,6 +4,7 @@ const MIN_DIRECT_MEDIA_BYTES = 300 * 1024; // 300 KiB to ignore tiny media chunk
 const MAX_GRABBED_LINKS = 1000; // Same limit as cachyall-host
 
 const t = (key, ...args) => chrome.i18n.getMessage(key, args.map(String)) || key;
+const isStream = (url) => /\.(m3u8|mpd)$/i.test((url || "").split(/[?#]/)[0]);
 const isWeb = (url) => /^https?:\/\//i.test(url || "");
 
 async function getConfig() {
@@ -84,29 +85,77 @@ async function sendDownload(url, session, payload) {
   });
 }
 
+/** Runs in the page: its title, without the name of the site if the page also gives it alone. */
+function readTitle() {
+  const title = document.title.replace(/^\(\d+\+?\)\s*/, "").trim(); // "(3) Title": unread messages
+  const own = document.querySelector('meta[property="og:title"]')?.content?.trim();
+  // On sites that change page without reloading it may still be the one of the page before
+  if (own && (!title || title.toLowerCase().includes(own.toLowerCase()))) return own;
+  return title || document.querySelector("h1")?.innerText.trim() || null;
+}
+
+async function pageTitle(tab) {
+  const title = await runInPage(tab.id, readTitle).catch(() => null);
+  return title || tab.title || null;
+}
+
 /** Sends a video or audio of a page; without `url`, the page itself. */
-function sendMedia(tab, url = tab.url, size = null) {
+async function sendMedia(tab, url = tab.url, size = null) {
   return sendDownload(url, tab, {
     is_media: true,
-    page_title: tab.title || null,
+    page_title: await pageTitle(tab),
     referer: tab.url,
     total_bytes: size
   });
 }
 
-/** Runs in the page: links in it, or only the selected ones. */
+/** Runs in the page: links in it, or only the selected ones, each with its text. */
 function collectLinks(onlySelection) {
   const selection = getSelection();
+  const labels = {};
   const urls = [...document.links]
     .filter((a) => !onlySelection || selection.containsNode(a, true))
-    .map((a) => a.href);
+    .map((a) => {
+      const text = [a.download, a.innerText, a.title, a.ariaLabel, a.querySelector("img")?.alt];
+      const label = text.map((s) => (s || "").replace(/\s+/g, " ").trim()).find(Boolean);
+      const url = String(a.href).split("#")[0];
+      if (label) labels[url] ||= label.slice(0, 150);
+      return url;
+    });
   if (onlySelection) {
     urls.push(...(selection.toString().match(/https?:\/\/[^\s<>"']+/g) || []));
   }
   const here = location.href.split("#")[0];
-  return [...new Set(urls.map((u) => String(u).split("#")[0]))].filter(
+  const found = [...new Set(urls.map((u) => u.split("#")[0]))].filter(
     (u) => /^https?:\/\//i.test(u) && u !== here
   );
+  return { urls: found, labels };
+}
+
+/** Runs in the page: images (in the largest size offered), videos and audio shown in it. */
+function collectMedia() {
+  const MIN_WIDTH = 150; // Leaves out icons and profile pictures
+  const MIN_HEIGHT = 100;
+  /** Largest entry of a `srcset`: "a.jpg 500w, b.jpg 1280w". */
+  const largest = (srcset) =>
+    [...(srcset || "").matchAll(/(\S+[^\s,])(?:\s+([\d.]+)[wx])?\s*(?:,|$)/g)]
+      .map(([, url, size]) => ({ url, size: Number(size) || 1 }))
+      .sort((a, b) => b.size - a.size)[0]?.url;
+  const found = [];
+  for (const img of document.images) {
+    const box = img.getBoundingClientRect();
+    const width = box.width || img.naturalWidth;
+    const height = box.height || img.naturalHeight;
+    if (width < MIN_WIDTH || height < MIN_HEIGHT) continue;
+    const link = img.closest("a[href]")?.href;
+    const isFull = /\.(jpe?g|png|gif|webp|avif)$/i.test((link || "").split(/[?#]/)[0]);
+    found.push(isFull ? link : largest(img.srcset) || img.currentSrc || img.src);
+  }
+  for (const el of document.querySelectorAll("video, audio")) {
+    found.push(el.currentSrc || el.src || el.querySelector("source[src]")?.src);
+  }
+  const urls = found.filter(Boolean).map((u) => new URL(u, document.baseURI).href);
+  return [...new Set(urls)].filter((u) => /^https?:/i.test(u));
 }
 
 /** Runs in a YouTube video page: address of the channel. */
@@ -143,15 +192,59 @@ function plainVideoLink(url) {
 
 async function pageLinks(tabId, onlySelection = false, frameId = 0) {
   try {
-    const links = (await runInPage(tabId, collectLinks, [onlySelection], frameId)) || [];
-    return [...new Set(links.map(plainVideoLink))];
+    const { urls, labels } = await runInPage(tabId, collectLinks, [onlySelection], frameId);
+    return { urls: [...new Set(urls.map(plainVideoLink))], labels };
   } catch {
-    return []; // Pages of the browser itself cannot be read
+    return { urls: [], labels: {} }; // Pages of the browser itself cannot be read
   }
+}
+
+// Same rules as gallery_url() in crates/core/src/gallery.rs
+const GALLERY_HOSTS = [
+  "deviantart.com", "artstation.com", "flickr.com", "pixiv.net", "imgur.com",
+  "danbooru.donmai.us", "furaffinity.net", "newgrounds.com", "behance.net"
+];
+const GALLERY_PATTERNS = ["tumblr.com", ...GALLERY_HOSTS].map((h) => `*://*.${h}/*`);
+const TUMBLR_PAGES = new Set([
+  "dashboard", "explore", "login", "logout", "register", "settings", "likes", "following",
+  "followers", "tagged", "search", "inbox", "messages", "new", "activity", "communities",
+  "domains", "help", "about", "policy", "privacy", "apps", "download", "live", "tips", "docs",
+  "oauth"
+]);
+
+/** Address of the whole blog or gallery a page belongs to, or null. */
+function galleryUrl(address) {
+  if (!isWeb(address)) return null;
+  const u = new URL(address);
+  const parts = u.pathname.split("/").filter(Boolean);
+  if (/(^|\.)tumblr\.com$/.test(u.hostname)) {
+    const sub = u.hostname.slice(0, -"tumblr.com".length).replace(/\.$/, "");
+    if (sub.includes(".") || ["assets", "static", "api"].includes(sub)) return null;
+    let blog = sub;
+    if (!sub || sub === "www") {
+      blog = parts[0] === "blog" ? parts.slice(1).find((p) => p !== "view") : parts[0];
+      blog = (blog || "").replace(/^@/, "");
+    }
+    return /^[a-z0-9-]+$/i.test(blog) && !TUMBLR_PAGES.has(blog)
+      ? `https://${blog}.tumblr.com/`
+      : null;
+  }
+  const known = GALLERY_HOSTS.some((h) => u.hostname === h || u.hostname.endsWith(`.${h}`));
+  // A single image is better downloaded as it is
+  const isFile = /\.(jpe?g|png|gif|webp|mp4|webm)$/i.test(u.pathname);
+  return known && !isFile && parts.length > 0 ? address : null;
+}
+
+async function downloadGallery(address) {
+  const url = galleryUrl(address);
+  if (!url) throw new Error(t("noGallery"));
+  return callHost({ action: "gallery", url });
 }
 
 /** What to follow from a page: from a YouTube video, its channel. */
 async function followTarget(tab) {
+  const gallery = galleryUrl(tab.url);
+  if (gallery) return gallery;
   const u = new URL(tab.url);
   const isYouTube = /(^|\.)youtube\.com$/.test(u.hostname);
   if (isYouTube && /^\/(watch$|shorts\/|live\/)/.test(u.pathname)) {
@@ -164,9 +257,31 @@ async function followTarget(tab) {
 
 const follow = (url) => callHost({ action: "follow", url });
 
-async function grab(urls) {
+/**
+ * `signedIn`: also send the cookies of the sites, as the browser would. Only for files and media:
+ * opening any link of a page that way could sign out or delete something.
+ * `titled`: videos take the title of the page as their name.
+ */
+async function grab(urls, tab, { signedIn = false, titled = false, labels = {} } = {}) {
   if (urls.length === 0) throw new Error(t("noLinks"));
-  await callHost({ action: "grab", urls: urls.slice(0, MAX_GRABBED_LINKS) });
+  const sent = urls.slice(0, MAX_GRABBED_LINKS);
+  const cookies = {};
+  if (signedIn) {
+    for (const origin of new Set(sent.map((u) => new URL(u).origin))) {
+      const cookie = await getCookieHeader(`${origin}/`, tab);
+      if (cookie) cookies[origin] = cookie;
+    }
+  }
+  await callHost({
+    action: "grab",
+    urls: sent,
+    referer: tab?.url || null,
+    user_agent: navigator.userAgent || null,
+    cookies,
+    page_title: tab ? await pageTitle(tab) : null,
+    titled,
+    labels: Object.fromEntries(sent.filter((u) => labels[u]).map((u) => [u, labels[u]]))
+  });
   return urls.length > MAX_GRABBED_LINKS
     ? t("sentLinksCut", MAX_GRABBED_LINKS, urls.length)
     : t("sentLinks", urls.length);
@@ -348,6 +463,7 @@ async function addDetectedMedia(tabId, entry) {
 
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
+    if (details.method !== "GET" && /_frame$/.test(details.type)) noteAnswer(details.url);
     if (details.tabId < 0 || !details.url) return;
     if (details.statusCode < 200 || details.statusCode >= 300) return;
 
@@ -421,10 +537,32 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 // ---- Download interception ----
 
+/** Pages reached by sending a form: asking for them again would not give the same answer. */
+const formAnswers = new Map();
+function noteAnswer(url) {
+  const now = Date.now();
+  for (const [old, time] of formAnswers) {
+    if (now - time > RECENT_WINDOW_MS) formAnswers.delete(old);
+  }
+  formAnswers.set(url, now);
+}
+
+/** What sites send to their own pages, sign-in included: never something to fetch twice. */
+const PAGE_DATA = /^(text\/(html|javascript|event-stream)|application\/(xhtml\+xml|javascript|([\w.-]+\+)?json))\b/i;
+const SIGN_IN = /\/(log-?in|sign-?in|sign-?up|log-?out|sign-?out|register|oauth2?|sso|saml2?|auth|authorize|callback)(\/|$)/i;
+
+function belongsToBrowser(item, url) {
+  if (formAnswers.has(url) || PAGE_DATA.test(item.mime || "")) return true;
+  const { pathname } = new URL(url);
+  const isFile = /\.(?!html?$|php$|aspx?$|jsp$)[a-z0-9]{2,8}$/i.test(pathname);
+  return !isFile && SIGN_IN.test(pathname);
+}
+
+
 /** Hands a browser download over to CachyAll. False if the browser has to keep it. */
 async function handOver(item) {
   const url = item.finalUrl || item.url || "";
-  if (!isWeb(url)) return false;
+  if (!isWeb(url) || belongsToBrowser(item, url)) return false;
   const cfg = await getConfig();
   if (!cfg.enabled || isDomainExcluded(url, cfg.excludedDomains)) return false;
   // The file may be hosted elsewhere: what counts is also the site it was asked from
@@ -433,7 +571,12 @@ async function handOver(item) {
     return false;
   }
   try {
+    // The browser does not say which tab it comes from: most likely the one in front
+    const [tab] = isStream(url)
+      ? await chrome.tabs.query({ active: true, lastFocusedWindow: true })
+      : [];
     await sendDownload(url, item, {
+      ...(tab && { is_media: true, page_title: await pageTitle(tab) }),
       original_url: item.url || null,
       filename: item.filename ? item.filename.split(/[\\/]/).pop() : null,
       total_bytes: item.totalBytes > 0 ? item.totalBytes : null,
@@ -494,17 +637,20 @@ const MENUS = [
   { id: "media", title: "menuMedia", contexts: ["image", "video", "audio"] },
   { id: "grab-selection", title: "menuGrabSelection", contexts: ["selection"] },
   { id: "page-video", title: "menuPageVideo", contexts: ["page", "video"] },
+  { id: "gallery-link", title: "menuGallery", contexts: ["link"], links: GALLERY_PATTERNS },
+  { id: "gallery-page", title: "menuGallery", contexts: ["page"], pages: GALLERY_PATTERNS },
   { id: "follow-page", title: "menuFollowPage", contexts: ["page"] }
 ];
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
-    for (const { id, title, contexts } of MENUS) {
+    for (const { id, title, contexts, pages, links } of MENUS) {
       chrome.contextMenus.create({
         id,
         title: t(title),
         contexts,
-        documentUrlPatterns: ["http://*/*", "https://*/*"]
+        documentUrlPatterns: pages || ["http://*/*", "https://*/*"],
+        ...(links && { targetUrlPatterns: links })
       });
     }
   });
@@ -514,16 +660,26 @@ async function onMenu(info, tab) {
   const referer = info.frameUrl || info.pageUrl || null;
   switch (info.menuItemId) {
     case "link":
-      return isWeb(info.linkUrl) && sendDownload(info.linkUrl, tab, { referer });
+      if (!isWeb(info.linkUrl)) return;
+      if (isStream(info.linkUrl)) return sendMedia(tab, info.linkUrl);
+      return sendDownload(info.linkUrl, tab, { referer });
     case "follow-link":
-      return isWeb(info.linkUrl) && follow(info.linkUrl);
+      return isWeb(info.linkUrl) && follow(galleryUrl(info.linkUrl) || info.linkUrl);
     case "media":
       // Players often use addresses that only exist inside the page: use the page itself
-      return isWeb(info.srcUrl) ? sendDownload(info.srcUrl, tab, { referer }) : sendMedia(tab);
-    case "grab-selection":
-      return grab(await pageLinks(tab.id, true, info.frameId || 0));
+      if (!isWeb(info.srcUrl)) return sendMedia(tab);
+      if (info.mediaType === "image") return sendDownload(info.srcUrl, tab, { referer });
+      return sendMedia(tab, info.srcUrl);
+    case "grab-selection": {
+      const { urls, labels } = await pageLinks(tab.id, true, info.frameId || 0);
+      return grab(urls, tab, { labels });
+    }
     case "page-video":
       return sendMedia(tab);
+    case "gallery-link":
+      return downloadGallery(info.linkUrl);
+    case "gallery-page":
+      return downloadGallery(tab.url);
     case "follow-page":
       return follow(await followTarget(tab));
   }
@@ -557,17 +713,30 @@ const POPUP_ACTIONS = {
   async tab_info({ tab }) {
     const key = tabMediaKey(tab.id);
     const data = await chrome.storage.session.get({ [key]: [] });
-    return { media: data[key], links: await pageLinks(tab.id) };
+    const pictures = await runInPage(tab.id, collectMedia).catch(() => []);
+    const { urls, labels } = await pageLinks(tab.id);
+    return {
+      title: await pageTitle(tab),
+      media: data[key],
+      links: urls,
+      labels,
+      pictures: pictures || [],
+      gallery: galleryUrl(tab.url)
+    };
   },
   async media({ tab, url, size }) {
     await sendMedia(tab, url, size || null);
     return t("sentMedia");
   },
+  async gallery({ tab }) {
+    await downloadGallery(tab.url);
+    return t("sentGallery");
+  },
   async follow({ tab }) {
     await follow(await followTarget(tab));
     return t("sentFollow");
   },
-  grab: ({ urls }) => grab(urls)
+  grab: ({ tab, urls, ...options }) => grab(urls, tab, options)
 };
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {

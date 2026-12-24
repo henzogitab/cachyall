@@ -1,12 +1,14 @@
-use crate::i18n::ResolvedLang;
 use crate::ipc_client::{run_event_stream, send_request};
 use crate::tray::{CachyAllTray, TrayCommand, spawn_kde_tray};
+use cachyall_core::gallery;
+use cachyall_core::i18n::{set_language, t};
+use cachyall_core::tr;
 use cachyall_core::{
     AddDownloadParams, AppPaths, ConflictPolicy, DaemonEvent, DebridConfig, DebridProvider,
-    DownloadHeaders, DownloadKind, DownloadSnapshot, DownloadStatus, Follow, FollowKind,
-    GrabbedLink, GuiAction, IpcRequest, IpcResponse, Language, MediaMode, MediaOptions,
-    MediaProbeResult, NewFollow, PendingConfirmation, PostQueueAction, PrivacyConfig, PrivacyMode,
-    ProbeResult, ScheduleConfig, Settings, ThemeMode, VaultSnapshot,
+    DownloadHeaders, DownloadKind, DownloadSnapshot, DownloadStatus, FolderState, Follow,
+    FollowKind, GrabRequest, GrabbedLink, GuiAction, IpcRequest, IpcResponse, Language, MediaMode,
+    MediaOptions, MediaProbeResult, NewFollow, PendingConfirmation, PostQueueAction, PrivacyConfig,
+    PrivacyMode, ProbeResult, ScheduleConfig, Settings, ThemeMode, VaultSnapshot,
 };
 use iced::widget::{
     Space, button, checkbox, column, container, horizontal_rule, pick_list, progress_bar, row,
@@ -17,9 +19,9 @@ use iced::{
     clipboard, time, window,
 };
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 use uuid::Uuid;
 
@@ -86,14 +88,32 @@ impl PrivacyChoice {
 impl std::fmt::Display for PrivacyChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Off => write!(f, "Disattivata (normale)"),
+            Self::Off => write!(f, "{}", t("Off (normal)", "Disattivata (normale)")),
             Self::Discreet => write!(
                 f,
-                "A1 — Discreto (maschera UI/notifiche, ripristina al termine)"
+                "{}",
+                t(
+                    "A1 — Discreet (hides names in the UI and notifications, restores them when finished)",
+                    "A1 — Discreto (maschera UI/notifiche, ripristina al termine)"
+                )
             ),
-            Self::VaultNames => write!(f, "A2 — Vault Nomi (file anonimi ca_*.dat fino a sblocco)"),
+            Self::VaultNames => write!(
+                f,
+                "{}",
+                t(
+                    "A2 — Name Vault (anonymous ca_*.dat files until unlocked)",
+                    "A2 — Vault Nomi (file anonimi ca_*.dat fino a sblocco)"
+                )
+            ),
             Self::VaultEncrypted => {
-                write!(f, "B — Total Privacy (cifratura AES-256-GCM .cachyvault)")
+                write!(
+                    f,
+                    "{}",
+                    t(
+                        "B — Total Privacy (AES-256-GCM encryption, .cachyvault)",
+                        "B — Total Privacy (cifratura AES-256-GCM .cachyvault)"
+                    )
+                )
             }
         }
     }
@@ -115,7 +135,7 @@ pub struct AutoLockPreset(u32);
 impl std::fmt::Display for AutoLockPreset {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {
-            0 => write!(f, "Mai / Never"),
+            0 => write!(f, "{}", t("Never", "Mai")),
             m => write!(f, "{m} min"),
         }
     }
@@ -137,13 +157,16 @@ pub struct SpeedPreset {
 
 impl std::fmt::Display for SpeedPreset {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.label)
+        match self.bps {
+            Some(_) => write!(f, "{}", self.label),
+            None => write!(f, "{}", t("Unlimited", "Illimitato")),
+        }
     }
 }
 
 const SPEED_PRESETS: &[SpeedPreset] = &[
     SpeedPreset {
-        label: "Illimitato",
+        label: "",
         bps: None,
     },
     SpeedPreset {
@@ -180,13 +203,16 @@ pub struct QualityPreset {
 
 impl std::fmt::Display for QualityPreset {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.label)
+        match self.max_height {
+            Some(_) => write!(f, "{}", self.label),
+            None => write!(f, "{}", t("Best available", "Migliore disponibile")),
+        }
     }
 }
 
 fn best_quality_preset() -> QualityPreset {
     QualityPreset {
-        label: "Migliore disponibile".into(),
+        label: String::new(),
         max_height: None,
     }
 }
@@ -252,6 +278,7 @@ pub enum MediaModeChoice {
     VideoSubtitlesBurned,
     AudioOnly,
     SubtitlesOnly,
+    Gallery,
 }
 
 impl MediaModeChoice {
@@ -270,7 +297,7 @@ impl MediaModeChoice {
     }
 
     fn needs_format(&self) -> bool {
-        !matches!(self, Self::SubtitlesOnly)
+        !matches!(self, Self::SubtitlesOnly | Self::Gallery)
     }
 
     fn to_core(self) -> MediaMode {
@@ -280,6 +307,7 @@ impl MediaModeChoice {
             Self::VideoSubtitlesBurned => MediaMode::VideoSubtitlesBurned,
             Self::AudioOnly => MediaMode::AudioOnly,
             Self::SubtitlesOnly => MediaMode::SubtitlesOnly,
+            Self::Gallery => MediaMode::Gallery,
         }
     }
 }
@@ -288,43 +316,78 @@ impl std::fmt::Display for MediaModeChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::VideoAudio => write!(f, "Video + Audio"),
-            Self::VideoSubtitlesSeparate => write!(f, "Video + Sottotitoli (file .srt)"),
-            Self::VideoSubtitlesBurned => write!(f, "Video + Sottotitoli (stampati)"),
-            Self::AudioOnly => write!(f, "Solo Audio"),
-            Self::SubtitlesOnly => write!(f, "Solo Sottotitoli (.srt)"),
+            Self::VideoSubtitlesSeparate => write!(
+                f,
+                "{}",
+                t(
+                    "Video + Subtitles (.srt file)",
+                    "Video + Sottotitoli (file .srt)"
+                )
+            ),
+            Self::VideoSubtitlesBurned => write!(
+                f,
+                "{}",
+                t(
+                    "Video + Subtitles (burned in)",
+                    "Video + Sottotitoli (stampati)"
+                )
+            ),
+            Self::AudioOnly => write!(f, "{}", t("Audio only", "Solo Audio")),
+            Self::SubtitlesOnly => write!(
+                f,
+                "{}",
+                t("Subtitles only (.srt)", "Solo Sottotitoli (.srt)")
+            ),
+            Self::Gallery => write!(
+                f,
+                "{}",
+                t("Blog or image gallery", "Blog o galleria di immagini")
+            ),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubLangPreset {
-    pub label: &'static str,
     pub value: &'static str,
 }
 
 impl std::fmt::Display for SubLangPreset {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.label)
+        let label = match self.value {
+            "it.*,en.*" => "Sub: IT + EN",
+            "it.*" => t("Sub: Italian", "Sub: Italiano"),
+            "en.*" => t("Sub: English", "Sub: Inglese"),
+            _ => t("Sub: All", "Sub: Tutte"),
+        };
+        write!(f, "{label}")
     }
 }
 
 const SUB_LANG_PRESETS: &[SubLangPreset] = &[
-    SubLangPreset {
-        label: "Sub: IT + EN",
-        value: "it.*,en.*",
-    },
-    SubLangPreset {
-        label: "Sub: Italiano",
-        value: "it.*",
-    },
-    SubLangPreset {
-        label: "Sub: Inglese",
-        value: "en.*",
-    },
-    SubLangPreset {
-        label: "Sub: Tutte",
-        value: "all",
-    },
+    SubLangPreset { value: "it.*,en.*" },
+    SubLangPreset { value: "it.*" },
+    SubLangPreset { value: "en.*" },
+    SubLangPreset { value: "all" },
+];
+
+fn category_label(name: &str) -> &str {
+    match name {
+        "Archives" => t("Archives", "Archivi"),
+        "Documents" => t("Documents", "Documenti"),
+        "Images" => t("Images", "Immagini"),
+        other => other,
+    }
+}
+
+/// Where a whole blog or gallery makes sense too.
+const MEDIA_MODES_AND_GALLERY: &[MediaModeChoice] = &[
+    MediaModeChoice::VideoAudio,
+    MediaModeChoice::VideoSubtitlesSeparate,
+    MediaModeChoice::VideoSubtitlesBurned,
+    MediaModeChoice::AudioOnly,
+    MediaModeChoice::SubtitlesOnly,
+    MediaModeChoice::Gallery,
 ];
 
 const MEDIA_MODES: &[MediaModeChoice] = &[
@@ -389,9 +452,9 @@ impl PostQueueChoice {
 impl std::fmt::Display for PostQueueChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::None => write!(f, "Nulla"),
-            Self::Suspend => write!(f, "Sospendi PC"),
-            Self::Shutdown => write!(f, "Spegni PC"),
+            Self::None => write!(f, "{}", t("Nothing", "Nulla")),
+            Self::Suspend => write!(f, "{}", t("Suspend PC", "Sospendi PC")),
+            Self::Shutdown => write!(f, "{}", t("Shut down PC", "Spegni PC")),
         }
     }
 }
@@ -427,8 +490,8 @@ impl ThemeChoice {
 impl std::fmt::Display for ThemeChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Dark => write!(f, "Scuro"),
-            Self::Light => write!(f, "Chiaro"),
+            Self::Dark => write!(f, "{}", t("Dark", "Scuro")),
+            Self::Light => write!(f, "{}", t("Light", "Chiaro")),
         }
     }
 }
@@ -437,7 +500,6 @@ const THEME_CHOICES: &[ThemeChoice] = &[ThemeChoice::Dark, ThemeChoice::Light];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LanguageChoice {
-    Auto,
     En,
     It,
 }
@@ -445,7 +507,6 @@ pub enum LanguageChoice {
 impl LanguageChoice {
     fn from_core(l: Language) -> Self {
         match l {
-            Language::Auto => Self::Auto,
             Language::En => Self::En,
             Language::It => Self::It,
         }
@@ -453,7 +514,6 @@ impl LanguageChoice {
 
     fn to_core(self) -> Language {
         match self {
-            Self::Auto => Language::Auto,
             Self::En => Language::En,
             Self::It => Language::It,
         }
@@ -463,15 +523,13 @@ impl LanguageChoice {
 impl std::fmt::Display for LanguageChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Auto => write!(f, "Auto (Sistema)"),
             Self::En => write!(f, "English"),
             Self::It => write!(f, "Italiano"),
         }
     }
 }
 
-const LANGUAGE_CHOICES: &[LanguageChoice] =
-    &[LanguageChoice::Auto, LanguageChoice::En, LanguageChoice::It];
+const LANGUAGE_CHOICES: &[LanguageChoice] = &[LanguageChoice::En, LanguageChoice::It];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictChoice {
@@ -501,9 +559,9 @@ impl ConflictChoice {
 impl std::fmt::Display for ConflictChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Rename => write!(f, "Rename / Rinomina (1)"),
-            Self::Overwrite => write!(f, "Overwrite / Sovrascrivi"),
-            Self::Skip => write!(f, "Skip / Salta"),
+            Self::Rename => write!(f, "{}", t("Rename (1)", "Rinomina (1)")),
+            Self::Overwrite => write!(f, "{}", t("Overwrite", "Sovrascrivi")),
+            Self::Skip => write!(f, "{}", t("Skip", "Salta")),
         }
     }
 }
@@ -571,7 +629,7 @@ impl DebridChoice {
 impl std::fmt::Display for DebridChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::None => write!(f, "Nessuno / None"),
+            Self::None => write!(f, "{}", t("None", "Nessuno")),
             Self::RealDebrid => write!(f, "Real-Debrid"),
             Self::AllDebrid => write!(f, "AllDebrid"),
             Self::Premiumize => write!(f, "Premiumize.me"),
@@ -582,7 +640,11 @@ impl std::fmt::Display for DebridChoice {
             Self::LinkSnappy => write!(f, "LinkSnappy"),
             Self::MegaDebrid => write!(f, "Mega-Debrid"),
             Self::Deepbrid => write!(f, "Deepbrid"),
-            Self::Custom => write!(f, "Custom (API personalizzata)"),
+            Self::Custom => write!(
+                f,
+                "{}",
+                t("Custom (your own API)", "Custom (API personalizzata)")
+            ),
         }
     }
 }
@@ -614,9 +676,17 @@ pub enum PrefixChoice {
 impl std::fmt::Display for PrefixChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::None => write!(f, "Nome originale"),
-            Self::UploadDate => write!(f, "Data uscita (YYYY-MM-DD)"),
-            Self::PlaylistIndex => write!(f, "Numero ordine (001, 002...)"),
+            Self::None => write!(f, "{}", t("Original name", "Nome originale")),
+            Self::UploadDate => write!(
+                f,
+                "{}",
+                t("Release date (YYYY-MM-DD)", "Data uscita (YYYY-MM-DD)")
+            ),
+            Self::PlaylistIndex => write!(
+                f,
+                "{}",
+                t("Order number (001, 002...)", "Numero ordine (001, 002...)")
+            ),
         }
     }
 }
@@ -637,6 +707,7 @@ struct SessionCompleted {
 
 #[derive(Debug, Clone)]
 struct ConfirmDraft {
+    key: Uuid,
     request_id: Option<Uuid>,
     url: String,
     filename: String,
@@ -655,7 +726,54 @@ struct ConfirmDraft {
     sponsorblock_remove: bool,
     clip_range: String,
     prefix_upload_date: bool,
+    originals_only: bool,
     file_password: String,
+}
+
+impl ConfirmDraft {
+    fn new(url: String, filename: String, dest_dir: String) -> Self {
+        Self {
+            key: Uuid::new_v4(),
+            request_id: None,
+            url,
+            filename,
+            dest_dir,
+            checksum: String::new(),
+            headers: DownloadHeaders::default(),
+            probe: None,
+            is_media: false,
+            media_probe: None,
+            media_mode: MediaModeChoice::VideoAudio,
+            quality: best_quality_preset(),
+            quality_options: default_quality_presets(),
+            format: "mp4".into(),
+            sub_lang: SUB_LANG_PRESETS[0],
+            embed_metadata: true,
+            sponsorblock_remove: false,
+            clip_range: String::new(),
+            prefix_upload_date: false,
+            originals_only: false,
+            file_password: String::new(),
+        }
+    }
+}
+
+impl From<PendingConfirmation> for ConfirmDraft {
+    fn from(conf: PendingConfirmation) -> Self {
+        Self {
+            request_id: Some(conf.request_id),
+            headers: conf.headers,
+            probe: conf.probe,
+            is_media: conf.is_media,
+            quality_options: quality_presets_from_probe(conf.media_probe.as_ref()),
+            media_probe: conf.media_probe,
+            ..Self::new(
+                conf.url,
+                conf.suggested_filename,
+                conf.dest_dir.to_string_lossy().into_owned(),
+            )
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -663,6 +781,10 @@ struct UpdateLinkDraft {
     download_id: Uuid,
     filename: String,
     new_url: String,
+}
+
+fn is_tumblr(url: &str) -> bool {
+    url.contains(".tumblr.com") || url.contains("/tumblr.com")
 }
 
 fn is_web_page(item: &GrabbedLink) -> bool {
@@ -673,6 +795,7 @@ fn is_web_page(item: &GrabbedLink) -> bool {
 }
 
 struct MediaMessages {
+    modes: &'static [MediaModeChoice],
     mode: fn(MediaModeChoice) -> Message,
     quality: fn(QualityPreset) -> Message,
     format: fn(String) -> Message,
@@ -689,7 +812,7 @@ fn media_choices<'a>(
 ) -> iced::widget::Row<'a, Message> {
     let mut bar = row![
         text("Media:").size(13),
-        pick_list(MEDIA_MODES, Some(mode), on.mode).padding([5, 8]),
+        pick_list(on.modes, Some(mode), on.mode).padding([5, 8]),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -780,6 +903,7 @@ pub enum Message {
     ConfirmFilenameChanged(String),
     ConfirmDestChanged(String),
     ConfirmChecksumChanged(String),
+    ConfirmOriginalsToggled(bool),
     ConfirmMediaModeChanged(MediaModeChoice),
     ConfirmQualityChanged(QualityPreset),
     ConfirmFormatChanged(String),
@@ -796,6 +920,12 @@ pub enum Message {
         start_immediately: bool,
     },
     ConfirmCancel,
+    ConfirmOpenQueued(Uuid),
+    ConfirmStartQueued(Uuid),
+    ConfirmCancelQueued(Uuid),
+    ConfirmStartAll,
+    ConfirmCancelAll,
+    FoldersChecked(HashMap<PathBuf, FolderState>),
 
     // LinkGrabber tab
     GrabberInputChanged(String),
@@ -834,6 +964,7 @@ pub enum Message {
     FollowFormatChanged(String),
     FollowSubLangChanged(SubLangPreset),
     FollowAutoToggled(bool),
+    FollowOriginalsToggled(bool),
     /// Opens the screen with the link and choices made in the LinkGrabber.
     FollowFromGrabber,
     FollowSubmit,
@@ -847,6 +978,8 @@ pub enum Message {
     ResumeDownload(Uuid),
     ReleaseVault(PathBuf),
     KeepDespiteChecksum(Uuid),
+    Watch(Uuid),
+    WatchOpened(Result<(), String>),
     AutoVerifyToggled(bool),
     VpnOnlyToggled(bool),
     VpnInterfaceSelected(String),
@@ -964,6 +1097,7 @@ pub struct CachyAllApp {
     settings_debrid_json_path: String,
     debrid_test_status: Option<String>,
     has_ytdlp: bool,
+    has_gallery_dl: bool,
     has_ffmpeg: bool,
     ytdlp_version_label: String,
     ffmpeg_version_label: String,
@@ -991,17 +1125,25 @@ pub struct CachyAllApp {
     add_url_input: String,
     probing_manual: bool,
 
-    confirm_queue: VecDeque<PendingConfirmation>,
+    confirm_queue: VecDeque<ConfirmDraft>,
+    /// The folders shown now, and what the daemon says of them.
+    checked_folders: Vec<PathBuf>,
+    folder_states: HashMap<PathBuf, FolderState>,
+    folders_checked_at: Instant,
     active_confirm: Option<ConfirmDraft>,
     update_link_draft: Option<UpdateLinkDraft>,
 
     // LinkGrabber state
     grabber_input: String,
     /// Links still to analyse, each with its position.
-    grabber_queue: VecDeque<(usize, String)>,
+    grabber_queue: VecDeque<(usize, String, DownloadHeaders)>,
     grabber_running: usize,
     grabber_done: usize,
     grabber_total: usize,
+    /// Links left out because they lead to web pages.
+    grabber_pages: usize,
+    /// Page of the browser that some of the links come from.
+    grabber_pages_of_origin: Vec<(std::ops::Range<usize>, GrabRequest)>,
     /// Changes when the analysis is stopped: late answers are ignored.
     grabber_batch: u32,
     grabber_next_order: usize,
@@ -1029,6 +1171,7 @@ pub struct CachyAllApp {
     follow_format: String,
     follow_sub_lang: SubLangPreset,
     follow_auto: bool,
+    follow_originals: bool,
     follow_busy: bool,
 
     // Channels & tray handle
@@ -1043,8 +1186,7 @@ impl CachyAllApp {
         let (daemon_tx, daemon_rx) = tokio::sync::mpsc::unbounded_channel();
         let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let initial_lang = ResolvedLang::from_setting(Language::Auto);
-        let tray_handle = spawn_kde_tray(tray_tx, initial_lang);
+        let tray_handle = spawn_kde_tray(tray_tx);
 
         let sock_for_lock = paths.socket_path.clone();
         crate::desktop_bus::spawn_screen_lock_watcher(move || {
@@ -1074,7 +1216,7 @@ impl CachyAllApp {
             categories: paths.default_categories(),
             proxy_url: None,
             theme: ThemeMode::Dark,
-            language: Language::Auto,
+            language: Language::En,
             conflict_policy: ConflictPolicy::Rename,
             ytdlp_cookies_browser: None,
             schedule: ScheduleConfig::default(),
@@ -1108,7 +1250,11 @@ impl CachyAllApp {
                         vault_items,
                     )),
                     Ok(IpcResponse::Error { message }) => Err(message),
-                    Ok(_) => Err("Unexpected response from cachyalld".into()),
+                    Ok(_) => Err(t(
+                        "Unexpected response from cachyalld",
+                        "Risposta inattesa da cachyalld",
+                    )
+                    .into()),
                     Err(e) => Err(e.to_string()),
                 }
             },
@@ -1153,7 +1299,7 @@ impl CachyAllApp {
                 .collect(),
             settings_proxy_input: String::new(),
             settings_theme: ThemeChoice::Dark,
-            settings_language: LanguageChoice::Auto,
+            settings_language: LanguageChoice::En,
             settings_conflict: ConflictChoice::Rename,
             settings_cookies_browser: "None".into(),
             settings_sched_enabled: false,
@@ -1168,9 +1314,12 @@ impl CachyAllApp {
             settings_debrid_json_path: String::new(),
             debrid_test_status: None,
             has_ytdlp: ytdlp_ver.is_some(),
+            has_gallery_dl: true,
             has_ffmpeg: ffmpeg_ver.is_some(),
-            ytdlp_version_label: ytdlp_ver.unwrap_or_else(|| "Non installato".into()),
-            ffmpeg_version_label: ffmpeg_ver.unwrap_or_else(|| "Non installato".into()),
+            ytdlp_version_label: ytdlp_ver
+                .unwrap_or_else(|| t("Not installed", "Non installato").into()),
+            ffmpeg_version_label: ffmpeg_ver
+                .unwrap_or_else(|| t("Not installed", "Non installato").into()),
             vault_items: Vec::new(),
             privacy_unlocked: false,
             privacy_reveal_names: false,
@@ -1196,6 +1345,9 @@ impl CachyAllApp {
             add_url_input: String::new(),
             probing_manual: false,
             confirm_queue: VecDeque::new(),
+            checked_folders: vec![],
+            folder_states: HashMap::new(),
+            folders_checked_at: Instant::now(),
             active_confirm: None,
             update_link_draft: None,
             grabber_input: String::new(),
@@ -1203,6 +1355,8 @@ impl CachyAllApp {
             grabber_running: 0,
             grabber_done: 0,
             grabber_total: 0,
+            grabber_pages: 0,
+            grabber_pages_of_origin: Vec::new(),
             grabber_batch: 0,
             grabber_next_order: 0,
             grabber_items: Vec::new(),
@@ -1226,6 +1380,7 @@ impl CachyAllApp {
             follow_format: "mp4".into(),
             follow_sub_lang: SUB_LANG_PRESETS[0],
             follow_auto: true,
+            follow_originals: false,
             follow_busy: false,
             daemon_rx: Arc::new(tokio::sync::Mutex::new(Some(daemon_rx))),
             tray_rx: Arc::new(tokio::sync::Mutex::new(Some(tray_rx))),
@@ -1285,6 +1440,102 @@ impl CachyAllApp {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        Task::batch([task, self.check_visible_folders()])
+    }
+
+    /// The folders written in the current screen.
+    fn visible_folders(&self) -> Vec<PathBuf> {
+        let dirs: Vec<&str> = match self.screen {
+            Screen::Confirm => self
+                .active_confirm
+                .iter()
+                .chain(&self.confirm_queue)
+                .map(|d| d.dest_dir.as_str())
+                .collect(),
+            Screen::LinkGrabber => vec![&self.grabber_dest_dir],
+            Screen::Follows => vec![&self.follow_dest],
+            Screen::Settings if self.settings_tab == SettingsTab::Folders => self
+                .settings_category_inputs
+                .iter()
+                .map(|(_, _, dir)| dir.as_str())
+                .chain([
+                    self.settings_partials_input.as_str(),
+                    self.settings_default_dest_input.as_str(),
+                ])
+                .collect(),
+            _ => vec![],
+        };
+        let mut dirs: Vec<PathBuf> = dirs
+            .into_iter()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        dirs
+    }
+
+    /// Asks the daemon about them when they change, and now and then if one cannot be used: the
+    /// disk may have been connected in the meantime.
+    fn check_visible_folders(&mut self) -> Task<Message> {
+        let dirs = self.visible_folders();
+        let is_stale = self
+            .folder_states
+            .values()
+            .any(|s| !matches!(s, FolderState::Ready | FolderState::ToCreate))
+            && self.folders_checked_at.elapsed() > Duration::from_secs(3);
+        if dirs == self.checked_folders && !is_stale {
+            return Task::none();
+        }
+        self.checked_folders.clone_from(&dirs);
+        self.folders_checked_at = Instant::now();
+        if dirs.is_empty() {
+            self.folder_states.clear();
+            return Task::none();
+        }
+        let sock = self.paths.socket_path.clone();
+        Task::perform(
+            async move {
+                let req = IpcRequest::CheckFolders { dirs: dirs.clone() };
+                match send_request(&sock, &req).await {
+                    Ok(IpcResponse::Folders { states }) => dirs.into_iter().zip(states).collect(),
+                    _ => HashMap::new(),
+                }
+            },
+            Message::FoldersChecked,
+        )
+    }
+
+    /// Says what will happen with a folder that is not ready.
+    fn folder_note(&self, dir: &str) -> Option<Element<'_, Message>> {
+        let dir = Path::new(dir.trim());
+        let state = self.folder_states.get(dir)?;
+        let (note, color) = match state.problem(dir) {
+            Some(problem) => (format!("⚠ {problem}"), Color::from_rgb(1.0, 0.68, 0.45)),
+            None if *state == FolderState::ToCreate => (
+                t(
+                    "This folder does not exist: it will be created",
+                    "Questa cartella non esiste: verrà creata",
+                )
+                .into(),
+                Color::from_rgb(0.65, 0.72, 0.8),
+            ),
+            None if *state == FolderState::VaultClosed => (
+                t(
+                    "The vault is closed: the download will wait until you open it",
+                    "Il vault è chiuso: il download aspetterà finché non lo apri",
+                )
+                .into(),
+                Color::from_rgb(0.95, 0.85, 0.5),
+            ),
+            None => return None,
+        };
+        Some(text(note).size(12).color(color).into())
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::InitialStateLoaded(Ok((
                 downloads,
@@ -1300,6 +1551,7 @@ impl CachyAllApp {
                     settings.default_download_dir.to_string_lossy().into_owned();
                 self.follow_dest = self.grabber_dest_dir.clone();
                 self.settings = settings;
+                set_language(self.settings.language);
                 self.post_queue_action = post_action;
                 self.privacy_unlocked = privacy_unlocked;
                 self.vault_items = vault_items;
@@ -1310,7 +1562,10 @@ impl CachyAllApp {
                 Task::none()
             }
             Message::InitialStateLoaded(Err(e)) => {
-                self.status_banner = Some(format!("Errore connessione daemon: {e}"));
+                self.status_banner = Some(tr!(
+                    "Daemon connection error: {e}",
+                    "Errore connessione daemon: {e}"
+                ));
                 Task::none()
             }
             Message::DaemonEventReceived(ev) => match ev {
@@ -1350,7 +1605,8 @@ impl CachyAllApp {
                         ""
                     };
                     let notif_body = if self.settings.privacy.mode == PrivacyMode::Off {
-                        format!(
+                        tr!(
+                            "{} ({}){}\nSaved in {}",
                             "{} ({}){}\nSalvato in {}",
                             filename,
                             format_bytes(total_bytes),
@@ -1361,14 +1617,18 @@ impl CachyAllApp {
                                 .unwrap_or_default()
                         )
                     } else {
-                        format!(
+                        tr!(
+                            "Protected download completed ({}){}",
                             "Download protetto completato ({}){}",
                             format_bytes(total_bytes),
                             check_note
                         )
                     };
                     let _ = notify_rust::Notification::new()
-                        .summary("CachyAll — Download completato")
+                        .summary(t(
+                            "CachyAll — Download completed",
+                            "CachyAll — Download completato",
+                        ))
                         .body(&notif_body)
                         .icon("org.cachyall.CachyAll")
                         .show();
@@ -1380,6 +1640,7 @@ impl CachyAllApp {
                         self.apply_settings_to_inputs(&settings);
                     }
                     self.settings = settings;
+                    set_language(self.settings.language);
                     Task::none()
                 }
                 DaemonEvent::PostQueueActionUpdated { action } => {
@@ -1407,13 +1668,22 @@ impl CachyAllApp {
                     self.status_banner = None;
                     let analyze = match action {
                         GuiAction::Follow { url } => {
-                            self.follow_url = url;
+                            self.set_follow_url(url);
                             self.go_to(Screen::Follows);
                             Task::none()
                         }
-                        GuiAction::Grab { urls } => {
+                        GuiAction::Gallery { url } => {
+                            self.confirm_gallery(url);
+                            Task::none()
+                        }
+                        GuiAction::Grab(grab) => {
                             self.go_to(Screen::LinkGrabber);
-                            self.analyze_links(urls)
+                            let links = grab
+                                .urls
+                                .iter()
+                                .map(|u| (u.clone(), grab.headers_for(u)))
+                                .collect();
+                            self.analyze_links_with(links, Some(grab))
                         }
                     };
                     Task::batch([self.ensure_window_open(), analyze])
@@ -1491,6 +1761,10 @@ impl CachyAllApp {
                 if url.is_empty() {
                     return Task::none();
                 }
+                if gallery::gallery_url(&url).is_some() {
+                    self.confirm_gallery(url);
+                    return Task::none();
+                }
                 self.probing_manual = true;
                 let sock = self.paths.socket_path.clone();
                 Task::perform(
@@ -1511,7 +1785,11 @@ impl CachyAllApp {
                                 Ok(ManualProbeOutcome::Media(result))
                             }
                             Ok(IpcResponse::Error { message }) => Err(message),
-                            Ok(_) => Err("Risposta inattesa dal daemon".into()),
+                            Ok(_) => Err(t(
+                                "Unexpected reply from the daemon",
+                                "Risposta inattesa dal daemon",
+                            )
+                            .into()),
                             Err(e) => Err(e.to_string()),
                         }
                     },
@@ -1535,26 +1813,9 @@ impl CachyAllApp {
                         )
                         .to_string_lossy()
                         .into_owned();
-                        self.active_confirm = Some(ConfirmDraft {
-                            request_id: None,
-                            url: p.final_url.clone(),
-                            filename: p.filename.clone(),
-                            dest_dir,
-                            checksum: String::new(),
-                            headers: DownloadHeaders::default(),
-                            probe: Some(p),
-                            is_media: false,
-                            media_probe: None,
-                            media_mode: MediaModeChoice::VideoAudio,
-                            quality: best_quality_preset(),
-                            quality_options: default_quality_presets(),
-                            format: "mp4".into(),
-                            sub_lang: SUB_LANG_PRESETS[0],
-                            embed_metadata: true,
-                            sponsorblock_remove: false,
-                            clip_range: String::new(),
-                            prefix_upload_date: false,
-                            file_password: String::new(),
+                        self.confirm_now(ConfirmDraft {
+                            probe: Some(p.clone()),
+                            ..ConfirmDraft::new(p.final_url, p.filename, dest_dir)
                         });
                     }
                     Ok(ManualProbeOutcome::Media(m)) => {
@@ -1568,30 +1829,15 @@ impl CachyAllApp {
                         .to_string_lossy()
                         .into_owned();
                         let q_opts = quality_presets_from_probe(Some(&m));
-                        self.active_confirm = Some(ConfirmDraft {
-                            request_id: None,
-                            url: m.url.clone(),
-                            filename: name,
-                            dest_dir,
-                            checksum: String::new(),
-                            headers: DownloadHeaders::default(),
-                            probe: None,
+                        self.confirm_now(ConfirmDraft {
                             is_media: true,
-                            media_probe: Some(m),
-                            media_mode: MediaModeChoice::VideoAudio,
-                            quality: best_quality_preset(),
                             quality_options: q_opts,
-                            format: "mp4".into(),
-                            sub_lang: SUB_LANG_PRESETS[0],
-                            embed_metadata: true,
-                            sponsorblock_remove: false,
-                            clip_range: String::new(),
-                            prefix_upload_date: false,
-                            file_password: String::new(),
+                            media_probe: Some(m.clone()),
+                            ..ConfirmDraft::new(m.url, name, dest_dir)
                         });
                     }
                     Err(e) => {
-                        self.status_banner = Some(format!("Analisi: {e}"));
+                        self.status_banner = Some(tr!("Analysis: {e}", "Analisi: {e}"));
                         let is_media = cachyall_core::ytdlp::is_media_url(&raw_url);
                         let name = cachyall_core::engine::filename_from_url(&raw_url);
                         let dest_dir = cachyall_core::config::suggest_dest_dir(
@@ -1606,30 +1852,12 @@ impl CachyAllApp {
                         )
                         .to_string_lossy()
                         .into_owned();
-                        self.active_confirm = Some(ConfirmDraft {
-                            request_id: None,
-                            url: raw_url,
-                            filename: name,
-                            dest_dir,
-                            checksum: String::new(),
-                            headers: DownloadHeaders::default(),
-                            probe: None,
+                        self.confirm_now(ConfirmDraft {
                             is_media,
-                            media_probe: None,
-                            media_mode: MediaModeChoice::VideoAudio,
-                            quality: best_quality_preset(),
-                            quality_options: default_quality_presets(),
-                            format: "mp4".into(),
-                            sub_lang: SUB_LANG_PRESETS[0],
-                            embed_metadata: true,
-                            sponsorblock_remove: false,
-                            clip_range: String::new(),
-                            prefix_upload_date: false,
-                            file_password: String::new(),
+                            ..ConfirmDraft::new(raw_url, name, dest_dir)
                         });
                     }
                 }
-                self.show_confirmation();
                 Task::none()
             }
             Message::PauseAll => self.send_ipc(IpcRequest::PauseAll),
@@ -1655,11 +1883,7 @@ impl CachyAllApp {
                 });
                 self.status_banner = if self.clipboard_watch {
                     Some(
-                        self.lang()
-                            .t(
-                                "Monitoraggio appunti ATTIVO: i link copiati verranno analizzati nel LinkGrabber.",
-                                "Clipboard monitor ON: copied URLs will be sent to LinkGrabber.",
-                            )
+                        t("Clipboard monitor ON: copied URLs will be sent to LinkGrabber.", "Monitoraggio appunti ATTIVO: i link copiati verranno analizzati nel LinkGrabber.")
                             .into(),
                     )
                 } else {
@@ -1675,7 +1899,8 @@ impl CachyAllApp {
                     && self.last_clipboard_url.as_deref() != Some(trimmed.as_str())
                 {
                     self.last_clipboard_url = Some(trimmed.clone());
-                    self.status_banner = Some(format!(
+                    self.status_banner = Some(tr!(
+                        "Link caught from the clipboard → LinkGrabber: {}",
                         "Link catturato dagli appunti → LinkGrabber: {}",
                         truncate_url(&trimmed, 72)
                     ));
@@ -1711,6 +1936,12 @@ impl CachyAllApp {
             Message::ConfirmDestChanged(s) => {
                 if let Some(d) = &mut self.active_confirm {
                     d.dest_dir = s;
+                }
+                Task::none()
+            }
+            Message::ConfirmOriginalsToggled(v) => {
+                if let Some(d) = &mut self.active_confirm {
+                    d.originals_only = v;
                 }
                 Task::none()
             }
@@ -1872,71 +2103,58 @@ impl CachyAllApp {
             }
             Message::FolderPicked(_, None) => Task::none(),
             Message::ConfirmSubmit { start_immediately } => {
-                if let Some(draft) = self.active_confirm.take() {
-                    self.pop_next_confirmation();
-                    let (kind, media_options) = if draft.is_media {
-                        (
-                            DownloadKind::Media,
-                            Some(MediaOptions {
-                                mode: draft.media_mode.to_core(),
-                                max_height: draft.quality.max_height,
-                                format: draft.format,
-                                sub_lang: if draft.media_mode.has_subtitles() {
-                                    Some(draft.sub_lang.value.to_string())
-                                } else {
-                                    None
-                                },
-                                embed_metadata: draft.embed_metadata,
-                                sponsorblock_remove: draft.sponsorblock_remove,
-                                clip_range: {
-                                    let r = draft.clip_range.trim().to_string();
-                                    if r.is_empty() { None } else { Some(r) }
-                                },
-                                prefix_upload_date: draft.prefix_upload_date,
-                            }),
-                        )
-                    } else {
-                        (DownloadKind::Http, None)
-                    };
-                    let expected_checksum = if !draft.is_media && !draft.checksum.trim().is_empty()
-                    {
-                        Some(draft.checksum.trim().to_string())
-                    } else {
-                        None
-                    };
-                    let params = AddDownloadParams {
-                        url: draft.url,
-                        filename: Some(draft.filename),
-                        dest_dir: Some(PathBuf::from(draft.dest_dir)),
-                        headers: draft.headers,
-                        start_immediately,
-                        probe: draft.probe,
-                        confirmation_id: draft.request_id,
-                        kind,
-                        media_options,
-                        expected_checksum,
-                        file_password: {
-                            if draft.file_password.is_empty() {
-                                None
-                            } else {
-                                Some(draft.file_password)
-                            }
-                        },
-                    };
-                    self.return_to = Screen::Downloads;
-                    self.show_confirmation();
-                    return self.send_ipc(IpcRequest::AddDownload { params });
+                let Some(draft) = self.active_confirm.take() else {
+                    return Task::none();
+                };
+                self.pop_next_confirmation();
+                self.return_to = Screen::Downloads;
+                self.show_confirmation();
+                self.submit_draft(draft, start_immediately)
+            }
+            Message::ConfirmOpenQueued(key) => {
+                if let Some(draft) = self.take_queued(key) {
+                    self.confirm_now(draft);
                 }
+                Task::none()
+            }
+            Message::ConfirmStartQueued(key) => match self.take_queued(key) {
+                Some(draft) => self.submit_draft(draft, true),
+                None => Task::none(),
+            },
+            Message::ConfirmCancelQueued(key) => match self.take_queued(key) {
+                Some(draft) => self.dismiss_draft(&draft),
+                None => Task::none(),
+            },
+            Message::ConfirmStartAll | Message::ConfirmCancelAll => {
+                let start = matches!(message, Message::ConfirmStartAll);
+                let drafts: Vec<ConfirmDraft> = self
+                    .active_confirm
+                    .take()
+                    .into_iter()
+                    .chain(std::mem::take(&mut self.confirm_queue))
+                    .collect();
+                if start {
+                    self.return_to = Screen::Downloads;
+                }
+                self.show_confirmation();
+                // One after the other: the list keeps the order in which they were sent
+                drafts.into_iter().fold(Task::none(), |tasks, draft| {
+                    tasks.chain(if start {
+                        self.submit_draft(draft, true)
+                    } else {
+                        self.dismiss_draft(&draft)
+                    })
+                })
+            }
+            Message::FoldersChecked(states) => {
+                self.folder_states = states;
                 Task::none()
             }
             Message::ConfirmCancel => {
                 if let Some(draft) = self.active_confirm.take() {
                     self.pop_next_confirmation();
                     self.show_confirmation();
-                    if let Some(req_id) = draft.request_id {
-                        return self
-                            .send_ipc(IpcRequest::DismissConfirmation { request_id: req_id });
-                    }
+                    return self.dismiss_draft(&draft);
                 }
                 Task::none()
             }
@@ -1949,7 +2167,7 @@ impl CachyAllApp {
             Message::GrabberImportTxt => Task::perform(
                 async move {
                     rfd::AsyncFileDialog::new()
-                        .add_filter("Text list", &["txt", "lst"])
+                        .add_filter(t("Text list", "Elenco di testo"), &["txt", "lst"])
                         .pick_file()
                         .await
                         .map(|h| h.path().to_path_buf())
@@ -1966,19 +2184,21 @@ impl CachyAllApp {
                         .collect();
                     if urls.is_empty() {
                         self.status_banner = Some(
-                            self.lang()
-                                .t(
-                                    "Nessun URL valido trovato nel file .txt",
-                                    "No valid URLs found in the .txt file",
-                                )
-                                .into(),
+                            t(
+                                "No valid URLs found in the .txt file",
+                                "Nessun URL valido trovato nel file .txt",
+                            )
+                            .into(),
                         );
                         return Task::none();
                     }
                     self.analyze_links(urls)
                 }
                 Err(e) => {
-                    self.status_banner = Some(format!("Errore lettura file: {e}"));
+                    self.status_banner = Some(tr!(
+                        "Error reading the file: {e}",
+                        "Errore lettura file: {e}"
+                    ));
                     Task::none()
                 }
             },
@@ -1995,6 +2215,12 @@ impl CachyAllApp {
                 }
                 self.grabber_input.clear();
                 self.status_banner = None;
+                if let [url] = urls.as_slice()
+                    && gallery::gallery_url(url).is_some()
+                {
+                    self.confirm_gallery(url.clone());
+                    return Task::none();
+                }
                 self.analyze_links(urls)
             }
             Message::GrabberAnalyzed {
@@ -2009,11 +2235,14 @@ impl CachyAllApp {
                 self.grabber_done += 1;
                 match result {
                     Ok(mut items) => {
-                        // A web page among many links is rarely something to download
+                        // A web page among many links is not something to download
                         if self.grabber_total > 1 {
-                            for item in &mut items {
-                                item.selected = !is_web_page(item);
-                            }
+                            let found = items.len();
+                            items.retain(|item| !is_web_page(item));
+                            self.grabber_pages += found - items.len();
+                        }
+                        if let [item] = items.as_mut_slice() {
+                            self.name_after_page(item, order);
                         }
                         // Answers come in any order: put each one where its link was
                         let at = self.grabber_order.partition_point(|o| *o <= order);
@@ -2021,7 +2250,10 @@ impl CachyAllApp {
                             .splice(at..at, std::iter::repeat_n(order, items.len()));
                         self.grabber_items.splice(at..at, items);
                     }
-                    Err(e) => self.status_banner = Some(format!("Errore LinkGrabber: {e}")),
+                    Err(e) => {
+                        self.status_banner =
+                            Some(tr!("LinkGrabber error: {e}", "Errore LinkGrabber: {e}"))
+                    }
                 }
                 self.analyze_next()
             }
@@ -2123,6 +2355,7 @@ impl CachyAllApp {
                     sponsorblock_remove: self.grabber_sponsorblock,
                     clip_range: None,
                     prefix_upload_date: prefix_choice == PrefixChoice::UploadDate,
+                    originals_only: false,
                 };
 
                 let total_selected = selected.len();
@@ -2182,7 +2415,7 @@ impl CachyAllApp {
 
             // Followed links
             Message::FollowUrlChanged(s) => {
-                self.follow_url = s;
+                self.set_follow_url(s);
                 Task::none()
             }
             Message::FollowIntervalChanged(i) => {
@@ -2208,6 +2441,10 @@ impl CachyAllApp {
             }
             Message::FollowSubLangChanged(lang) => {
                 self.follow_sub_lang = lang;
+                Task::none()
+            }
+            Message::FollowOriginalsToggled(v) => {
+                self.follow_originals = v;
                 Task::none()
             }
             Message::FollowAutoToggled(v) => {
@@ -2249,6 +2486,7 @@ impl CachyAllApp {
                         sponsorblock_remove: false,
                         clip_range: None,
                         prefix_upload_date: false,
+                        originals_only: self.follow_originals,
                     }),
                     auto_download: self.follow_auto,
                 };
@@ -2285,6 +2523,34 @@ impl CachyAllApp {
 
             // Per-download actions
             Message::PauseDownload(id) => self.send_ipc(IpcRequest::Pause { id }),
+            Message::Watch(id) => {
+                self.status_banner = None;
+                let sock = self.paths.socket_path.clone();
+                Task::perform(
+                    async move {
+                        let url = match send_request(&sock, &IpcRequest::Watch { id }).await {
+                            Ok(IpcResponse::Ok { message: Some(url) }) => url,
+                            Ok(IpcResponse::Error { message }) => return Err(message),
+                            Ok(_) => {
+                                return Err(t(
+                                    "Unexpected reply from the daemon",
+                                    "Risposta inattesa dal daemon",
+                                )
+                                .into());
+                            }
+                            Err(e) => return Err(e.to_string()),
+                        };
+                        tokio::task::spawn_blocking(move || crate::player::open(&url))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Message::WatchOpened,
+                )
+            }
+            Message::WatchOpened(result) => {
+                self.status_banner = result.err();
+                Task::none()
+            }
             Message::KeepDespiteChecksum(id) => {
                 self.send_ipc(IpcRequest::KeepDespiteChecksum { id })
             }
@@ -2308,11 +2574,8 @@ impl CachyAllApp {
             Message::ResumeDownload(id) => self.send_ipc(IpcRequest::Resume { id }),
             Message::CancelDownload(id) => self.send_ipc(IpcRequest::Cancel { id }),
             Message::CopyDownloadUrl(url) => {
-                self.status_banner = Some(
-                    self.lang()
-                        .t("URL copiato negli appunti.", "URL copied to clipboard.")
-                        .into(),
-                );
+                self.status_banner =
+                    Some(t("URL copied to clipboard.", "URL copiato negli appunti.").into());
                 clipboard::write(url)
             }
             Message::ChangePriority(id, delta) => {
@@ -2414,8 +2677,12 @@ impl CachyAllApp {
             Message::SettingsLanguageSelected(l) => {
                 self.settings_language = l;
                 self.settings.language = l.to_core();
+                set_language(self.settings.language);
                 self.sync_tray_state();
-                Task::none()
+                // Applied at once: the messages of the daemon follow it too
+                self.send_ipc(IpcRequest::UpdateSettings {
+                    settings: self.settings.clone(),
+                })
             }
             Message::SettingsConflictSelected(c) => {
                 self.settings_conflict = c;
@@ -2475,11 +2742,8 @@ impl CachyAllApp {
                     custom_auth_header: self.settings_debrid_auth_header.trim().to_string(),
                     custom_json_path: self.settings_debrid_json_path.trim().to_string(),
                 };
-                self.debrid_test_status = Some(
-                    self.lang()
-                        .t("Verifica API Key in corso...", "Checking API key...")
-                        .into(),
-                );
+                self.debrid_test_status =
+                    Some(t("Checking API key...", "Verifica API Key in corso...").into());
                 let sock = self.paths.socket_path.clone();
                 Task::perform(
                     async move {
@@ -2488,7 +2752,7 @@ impl CachyAllApp {
                                 Ok(message.unwrap_or_else(|| "OK".into()))
                             }
                             Ok(IpcResponse::Error { message }) => Err(message),
-                            Ok(_) => Err("Unexpected response".into()),
+                            Ok(_) => Err(t("Unexpected response", "Risposta inattesa").into()),
                             Err(e) => Err(e.to_string()),
                         }
                     },
@@ -2505,12 +2769,11 @@ impl CachyAllApp {
             Message::CopyMcpConfig => {
                 let snippet = mcp_config_snippet();
                 self.status_banner = Some(
-                    self.lang()
-                        .t(
-                            "Configurazione JSON MCP copiata negli appunti!",
-                            "MCP JSON configuration copied to clipboard!",
-                        )
-                        .into(),
+                    t(
+                        "MCP JSON configuration copied to clipboard!",
+                        "Configurazione JSON MCP copiata negli appunti!",
+                    )
+                    .into(),
                 );
                 clipboard::write(snippet)
             }
@@ -2619,16 +2882,18 @@ impl CachyAllApp {
                             }
                         }
                         self.status_banner = Some(
-                            self.lang()
-                                .t(
-                                    "Chiave caricata dal file (solo in RAM, percorso non salvato).",
-                                    "Key loaded from file (RAM only, path not saved).",
-                                )
-                                .into(),
+                            t(
+                                "Key loaded from file (RAM only, path not saved).",
+                                "Chiave caricata dal file (solo in RAM, percorso non salvato).",
+                            )
+                            .into(),
                         );
                     }
                     Err(e) => {
-                        self.status_banner = Some(format!("Errore lettura file chiave: {e}"));
+                        self.status_banner = Some(tr!(
+                            "Error reading the key file: {e}",
+                            "Errore lettura file chiave: {e}"
+                        ));
                     }
                 }
                 Task::none()
@@ -2640,11 +2905,7 @@ impl CachyAllApp {
                 let has_master = self.settings.privacy.master_salt.is_some();
                 if (has_master || target != PrivacyMode::Off) && pass.is_empty() {
                     self.status_banner = Some(
-                        self.lang()
-                            .t(
-                                "Inserisci la Master Passphrase (o caricala da file .txt) per applicare.",
-                                "Enter the Master Passphrase (or load a .txt keyfile) to apply.",
-                            )
+                        t("Enter the Master Passphrase (or load a .txt keyfile) to apply.", "Inserisci la Master Passphrase (o caricala da file .txt) per applicare.")
                             .into(),
                     );
                     return Task::none();
@@ -2653,12 +2914,11 @@ impl CachyAllApp {
                     let confirm = self.privacy_passphrase_confirm_input.as_str();
                     if pass != confirm {
                         self.status_banner = Some(
-                            self.lang()
-                                .t(
-                                    "Le due passphrase non coincidono. Riprova.",
-                                    "Passphrases do not match. Please try again.",
-                                )
-                                .into(),
+                            t(
+                                "Passphrases do not match. Please try again.",
+                                "Le due passphrase non coincidono. Riprova.",
+                            )
+                            .into(),
                         );
                         return Task::none();
                     }
@@ -2717,23 +2977,21 @@ impl CachyAllApp {
                 let conf = self.privacy_change_confirm_input.as_str();
                 if cur.is_empty() || new_pw.is_empty() {
                     self.status_banner = Some(
-                        self.lang()
-                            .t(
-                                "Inserisci sia la Master Passphrase attuale che quella nuova.",
-                                "Enter both current and new Master Passphrase.",
-                            )
-                            .into(),
+                        t(
+                            "Enter both current and new Master Passphrase.",
+                            "Inserisci sia la Master Passphrase attuale che quella nuova.",
+                        )
+                        .into(),
                     );
                     return Task::none();
                 }
                 if new_pw != conf {
                     self.status_banner = Some(
-                        self.lang()
-                            .t(
-                                "La nuova passphrase e la conferma non coincidono.",
-                                "New passphrase and confirmation do not match.",
-                            )
-                            .into(),
+                        t(
+                            "New passphrase and confirmation do not match.",
+                            "La nuova passphrase e la conferma non coincidono.",
+                        )
+                        .into(),
                     );
                     return Task::none();
                 }
@@ -2746,11 +3004,7 @@ impl CachyAllApp {
                 let pass = self.privacy_passphrase_input.clone();
                 if pass.is_empty() {
                     self.status_banner = Some(
-                        self.lang()
-                            .t(
-                                "Inserisci prima la Master Passphrase attuale nel campo sopra (o caricala da file) per eliminarla.",
-                                "Enter the current Master Passphrase above (or load keyfile) before deleting it.",
-                            )
+                        t("Enter the current Master Passphrase above (or load keyfile) before deleting it.", "Inserisci prima la Master Passphrase attuale nel campo sopra (o caricala da file) per eliminarla.")
                             .into(),
                     );
                     return Task::none();
@@ -2775,12 +3029,11 @@ impl CachyAllApp {
                 let pass = self.privacy_passphrase_input.clone();
                 if pass.is_empty() {
                     self.status_banner = Some(
-                        self.lang()
-                            .t(
-                                "Inserisci la Master Passphrase o caricala da file .txt.",
-                                "Enter Master Passphrase or load from .txt file.",
-                            )
-                            .into(),
+                        t(
+                            "Enter Master Passphrase or load from .txt file.",
+                            "Inserisci la Master Passphrase o caricala da file .txt.",
+                        )
+                        .into(),
                     );
                     return Task::none();
                 }
@@ -2852,13 +3105,11 @@ impl CachyAllApp {
                 self.privacy_pending_reset = false;
                 self.status_banner = Some(match msg {
                     Some(m) => format!("✓ {m}"),
-                    None => self
-                        .lang()
-                        .t(
-                            "Operazione Privacy/Vault completata.",
-                            "Privacy/Vault operation completed.",
-                        )
-                        .into(),
+                    None => t(
+                        "Privacy/Vault operation completed.",
+                        "Operazione Privacy/Vault completata.",
+                    )
+                    .into(),
                 });
                 Task::none()
             }
@@ -2869,23 +3120,14 @@ impl CachyAllApp {
         }
     }
 
-    fn lang(&self) -> ResolvedLang {
-        ResolvedLang::from_setting(self.settings.language)
-    }
-
     pub fn view(&self, _id: window::Id) -> Element<'_, Message> {
-        let l = self.lang();
         let current_preset = SPEED_PRESETS
             .iter()
             .copied()
             .find(|p| p.bps == self.settings.speed_limit_bps)
             .unwrap_or(SPEED_PRESETS[0]);
 
-        let dl_tab_label = format!(
-            "{} ({})",
-            l.t("Download", "Downloads"),
-            self.downloads.len()
-        );
+        let dl_tab_label = format!("{} ({})", t("Downloads", "Download"), self.downloads.len());
         let grab_tab_label = if self.grabber_items.is_empty() {
             "LinkGrabber".to_string()
         } else {
@@ -2893,8 +3135,8 @@ impl CachyAllApp {
         };
 
         let follow_tab_label = match self.follows.len() {
-            0 => l.t("Seguiti", "Followed").to_string(),
-            n => format!("{} ({n})", l.t("Seguiti", "Followed")),
+            0 => t("Followed", "Seguiti").to_string(),
+            n => format!("{} ({n})", t("Followed", "Seguiti")),
         };
 
         // Navigation: each button shows its own screen, and only that one
@@ -2939,7 +3181,7 @@ impl CachyAllApp {
         if self.active_confirm.is_some() {
             let label = format!(
                 "{} ({})",
-                l.t("Da confermare", "To confirm"),
+                t("To confirm", "Conferme"),
                 self.confirm_queue.len() + 1
             );
             toolbar = toolbar.push(tab(label, Screen::Confirm));
@@ -2948,12 +3190,12 @@ impl CachyAllApp {
         toolbar = toolbar
             .push(Space::with_width(Length::Fill))
             .push(nav(
-                l.t("Impostazioni", "Settings").into(),
+                t("Settings", "Impostazioni").into(),
                 Screen::Settings,
                 Message::ToggleSettings,
             ))
             .push(
-                button(text(l.t("Esci", "Quit")).size(14))
+                button(text(t("Quit", "Esci")).size(14))
                     .on_press(Message::QuitApp)
                     .padding([7, 12])
                     .style(button::secondary),
@@ -2978,7 +3220,7 @@ impl CachyAllApp {
             Screen::AddUrl => self.view_add_url_panel(),
             Screen::Settings => self.view_settings_panel(),
             Screen::Confirm => match &self.active_confirm {
-                Some(draft) => self.view_confirm_dialog(draft),
+                Some(draft) => self.view_confirmations(draft),
                 None => self.view_downloads_tab(),
             },
             Screen::UpdateLink => match &self.update_link_draft {
@@ -2992,16 +3234,16 @@ impl CachyAllApp {
         let post_choice = PostQueueChoice::from_core(self.post_queue_action);
         let free_label =
             cachyall_core::config::free_space_bytes(&self.settings.default_download_dir)
-                .map(|b| format!("{}: {}", l.t("Liberi", "Free"), format_bytes(b)))
+                .map(|b| format!("{}: {}", t("Free", "Liberi"), format_bytes(b)))
                 .unwrap_or_default();
         let status_bar = row![
             text(format!(
                 "{}: {}/s",
-                l.t("Velocità", "Speed"),
+                t("Speed", "Velocità"),
                 format_bytes(self.total_speed_bps)
             ))
             .size(13),
-            text(l.t("Limite:", "Limit:")).size(13),
+            text(t("Limit:", "Limite:")).size(13),
             pick_list(
                 SPEED_PRESETS,
                 Some(current_preset),
@@ -3012,7 +3254,7 @@ impl CachyAllApp {
                 .size(12)
                 .color(Color::from_rgb(0.6, 0.72, 0.76)),
             Space::with_width(Length::Fill),
-            text(l.t("A fine coda:", "After queue:"))
+            text(t("After queue:", "A fine coda:"))
                 .size(12)
                 .color(Color::from_rgb(0.7, 0.75, 0.82)),
             pick_list(
@@ -3035,17 +3277,16 @@ impl CachyAllApp {
     }
 
     fn view_downloads_tab(&self) -> Element<'_, Message> {
-        let l = self.lang();
         let mut list_col = column![].spacing(8);
         if !self.downloads.is_empty() {
             list_col = list_col.push(
                 row![
                     Space::with_width(Length::Fill),
-                    button(text(l.t("Riprendi tutti", "Resume all")).size(12))
+                    button(text(t("Resume all", "Riprendi tutti")).size(12))
                         .on_press(Message::ResumeAll)
                         .padding([5, 12])
                         .style(button::secondary),
-                    button(text(l.t("Pausa a tutti", "Pause all")).size(12))
+                    button(text(t("Pause all", "Pausa a tutti")).size(12))
                         .on_press(Message::PauseAll)
                         .padding([5, 12])
                         .style(button::secondary),
@@ -3055,9 +3296,12 @@ impl CachyAllApp {
         }
         if self.settings.privacy.mode != PrivacyMode::Off {
             let mode_txt = match self.settings.privacy.mode {
-                PrivacyMode::Discreet => "Privacy A1 — Discreto",
-                PrivacyMode::VaultNames => "Privacy A2 — Vault Nomi",
-                PrivacyMode::VaultEncrypted => "Total Privacy B — Vault Cifrato AES-256",
+                PrivacyMode::Discreet => t("Privacy A1 — Discreet", "Privacy A1 — Discreto"),
+                PrivacyMode::VaultNames => t("Privacy A2 — Name Vault", "Privacy A2 — Vault Nomi"),
+                PrivacyMode::VaultEncrypted => t(
+                    "Total Privacy B — AES-256 Encrypted Vault",
+                    "Total Privacy B — Vault Cifrato AES-256",
+                ),
                 PrivacyMode::Off => "",
             };
             let mut pbar = row![
@@ -3065,9 +3309,9 @@ impl CachyAllApp {
                     "{}  •  {}",
                     mode_txt,
                     if self.privacy_unlocked {
-                        "Sessione sbloccata"
+                        t("Session unlocked", "Sessione sbloccata")
                     } else {
-                        "Sessione bloccata"
+                        t("Session locked", "Sessione bloccata")
                     }
                 ))
                 .size(12)
@@ -3086,9 +3330,9 @@ impl CachyAllApp {
                     .push(
                         button(
                             text(if self.privacy_reveal_names {
-                                "Nascondi nomi"
+                                t("Hide names", "Nascondi nomi")
                             } else {
-                                "Mostra nomi"
+                                t("Show names", "Mostra nomi")
                             })
                             .size(11),
                         )
@@ -3096,13 +3340,13 @@ impl CachyAllApp {
                         .padding([4, 9]),
                     )
                     .push(
-                        button(text("Blocca sessione").size(11))
+                        button(text(t("Lock session", "Blocca sessione")).size(11))
                             .on_press(Message::PrivacyLockSession)
                             .padding([4, 9]),
                     );
             } else {
                 pbar = pbar.push(
-                    button(text("Sblocca nel Vault").size(11))
+                    button(text(t("Unlock in the Vault", "Sblocca nel Vault")).size(11))
                         .on_press(Message::SelectTab(Screen::Vault))
                         .padding([4, 9]),
                 );
@@ -3125,20 +3369,14 @@ impl CachyAllApp {
                     text(format!(
                         "{} {}",
                         err_count,
-                        self.lang().t("download in errore", "failed download(s)")
+                        t("failed download(s)", "download in errore")
                     ))
                     .size(13)
                     .color(Color::from_rgb(1.0, 0.62, 0.52)),
                     Space::with_width(Length::Fill),
-                    button(
-                        text(
-                            self.lang()
-                                .t("Riprova tutti gli errori", "Retry all errors")
-                        )
-                        .size(12)
-                    )
-                    .on_press(Message::RetryErrors)
-                    .padding([5, 12]),
+                    button(text(t("Retry all errors", "Riprova tutti gli errori")).size(12))
+                        .on_press(Message::RetryErrors)
+                        .padding([5, 12]),
                 ]
                 .align_y(Alignment::Center),
             );
@@ -3148,8 +3386,8 @@ impl CachyAllApp {
             list_col = list_col.push(
                 container(
                     column![
-                        text("Nessun download attivo o parziale").size(18),
-                        text("Clicca '+ URL', usa 'LinkGrabber' per playlist/link multipli, oppure scarica dal browser.")
+                        text(t("No active or partial downloads", "Nessun download attivo o parziale")).size(18),
+                        text(t("Click '+ URL', use 'LinkGrabber' for playlists or several links, or download from the browser.", "Clicca '+ URL', usa 'LinkGrabber' per playlist/link multipli, oppure scarica dal browser."))
                             .size(13)
                             .color(Color::from_rgb(0.65, 0.68, 0.74)),
                     ]
@@ -3168,11 +3406,14 @@ impl CachyAllApp {
             if !self.session_completed.is_empty() {
                 list_col = list_col.push(
                     row![
-                        text("Completati in questa sessione (non salvati su disco)")
-                            .size(13)
-                            .color(Color::from_rgb(0.6, 0.85, 0.7)),
+                        text(t(
+                            "Completed in this session (list not saved to disk)",
+                            "Completati in questa sessione (non salvati su disco)"
+                        ))
+                        .size(13)
+                        .color(Color::from_rgb(0.6, 0.85, 0.7)),
                         Space::with_width(Length::Fill),
-                        button(text("Pulisci lista").size(12))
+                        button(text(t("Clear list", "Pulisci lista")).size(12))
                             .on_press(Message::ClearSessionCompleted)
                             .padding([4, 10]),
                     ]
@@ -3200,7 +3441,7 @@ impl CachyAllApp {
                                 ]
                                 .spacing(2),
                                 Space::with_width(Length::Fill),
-                                button(text("Apri cartella").size(12))
+                                button(text(t("Open folder", "Apri cartella")).size(12))
                                     .on_press(Message::OpenFolder(item.dest_path.clone()))
                                     .padding([5, 10]),
                             ]
@@ -3219,7 +3460,7 @@ impl CachyAllApp {
     }
 
     fn view_linkgrabber_tab(&self) -> Element<'_, Message> {
-        let analyze_btn = button(text(self.lang().t("Analizza link", "Analyze links")).size(14))
+        let analyze_btn = button(text(t("Analyze links", "Analizza link")).size(14))
             .on_press(Message::GrabberAnalyze)
             .padding([7, 14]);
 
@@ -3229,6 +3470,7 @@ impl CachyAllApp {
             &self.grabber_format,
             self.grabber_sub_lang,
             MediaMessages {
+                modes: MEDIA_MODES,
                 mode: Message::GrabberMediaModeChanged,
                 quality: Message::GrabberQualityChanged,
                 format: Message::GrabberFormatChanged,
@@ -3239,9 +3481,9 @@ impl CachyAllApp {
         let mut col = column![
             row![
                 text_input(
-                    self.lang().t(
-                        "Incolla uno o più URL (separati da spazio) o una playlist YouTube...",
+                    t(
                         "Paste one or more URLs (space-separated) or a YouTube playlist...",
+                        "Incolla uno o più URL (separati da spazio) o una playlist YouTube..."
                     ),
                     &self.grabber_input
                 )
@@ -3249,22 +3491,26 @@ impl CachyAllApp {
                 .on_submit(Message::GrabberAnalyze)
                 .padding(7),
                 analyze_btn,
-                button(text(self.lang().t("Segui", "Follow")).size(13))
+                button(text(t("Follow", "Segui")).size(13))
                     .on_press(Message::FollowFromGrabber)
                     .padding([7, 12])
                     .style(button::secondary),
-                button(text(self.lang().t("Importa .txt", "Import .txt")).size(13))
+                button(text(t("Import .txt", "Importa .txt")).size(13))
                     .on_press(Message::GrabberImportTxt)
                     .padding([7, 12]),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
             row![
-                text("Destinazione:").size(13),
-                text_input("", &self.grabber_dest_dir)
-                    .on_input(Message::GrabberDestChanged)
-                    .padding(6),
-                button(text("Sfoglia...").size(13))
+                text(t("Destination:", "Destinazione:")).size(13),
+                column![
+                    text_input("", &self.grabber_dest_dir)
+                        .on_input(Message::GrabberDestChanged)
+                        .padding(6)
+                ]
+                .spacing(3)
+                .push_maybe(self.folder_note(&self.grabber_dest_dir)),
+                button(text(t("Browse...", "Sfoglia...")).size(13))
                     .on_press(Message::BrowseFolder(FolderPickTarget::GrabberDest))
                     .padding([6, 12]),
             ]
@@ -3272,17 +3518,19 @@ impl CachyAllApp {
             .align_y(Alignment::Center),
             media_bar,
             row![
-                checkbox("Metadati + Copertina", self.grabber_embed_metadata)
-                    .on_toggle(Message::GrabberEmbedMetadataToggled),
+                checkbox(
+                    t("Metadata + Cover", "Metadati + Copertina"),
+                    self.grabber_embed_metadata
+                )
+                .on_toggle(Message::GrabberEmbedMetadataToggled),
                 checkbox("SponsorBlock", self.grabber_sponsorblock)
                     .on_toggle(Message::GrabberSponsorBlockToggled),
                 checkbox(
-                    self.lang()
-                        .t("Sottocartella playlist", "Playlist subfolder"),
+                    t("Playlist subfolder", "Sottocartella playlist"),
                     self.grabber_playlist_subfolder
                 )
                 .on_toggle(Message::GrabberPlaylistSubfolderToggled),
-                text(self.lang().t("Prefisso:", "Prefix:")).size(12),
+                text(t("Prefix:", "Prefisso:")).size(12),
                 pick_list(
                     PREFIX_CHOICES,
                     Some(self.grabber_prefix),
@@ -3294,31 +3542,30 @@ impl CachyAllApp {
             .align_y(Alignment::Center),
             row![
                 text_input(
-                    self.lang()
-                        .t("Filtra per titolo o URL...", "Filter by title or URL..."),
+                    t("Filter by title or URL...", "Filtra per titolo o URL..."),
                     &self.grabber_filter
                 )
                 .on_input(Message::GrabberFilterChanged)
                 .width(Length::Fixed(230.0))
                 .padding(5),
-                button(text(self.lang().t("Tutti", "All")).size(12))
+                button(text(t("All", "Tutti")).size(12))
                     .on_press(Message::GrabberSelectAll(true))
                     .padding([5, 10]),
-                button(text(self.lang().t("Nessuno", "None")).size(12))
+                button(text(t("None", "Nessuno")).size(12))
                     .on_press(Message::GrabberSelectAll(false))
                     .padding([5, 10]),
                 Space::with_width(Length::Fill),
-                button(text(self.lang().t("Scarica selezionati", "Download selected")).size(13))
+                button(text(t("Download selected", "Scarica selezionati")).size(13))
                     .on_press(Message::GrabberStartSelected {
                         start_immediately: true
                     })
                     .padding([6, 12]),
-                button(text(self.lang().t("Aggiungi in pausa", "Add paused")).size(13))
+                button(text(t("Add paused", "Aggiungi in pausa")).size(13))
                     .on_press(Message::GrabberStartSelected {
                         start_immediately: false
                     })
                     .padding([6, 10]),
-                button(text(self.lang().t("Pulisci", "Clear")).size(13))
+                button(text(t("Clear", "Pulisci")).size(13))
                     .on_press(Message::GrabberClear)
                     .padding([6, 10]),
             ]
@@ -3332,14 +3579,14 @@ impl CachyAllApp {
                 row![
                     text(format!(
                         "{} {} / {}",
-                        self.lang().t("Analisi:", "Analyzing:"),
+                        t("Analyzing:", "Analisi:"),
                         self.grabber_done,
                         self.grabber_total
                     ))
                     .size(13),
                     progress_bar(0.0..=self.grabber_total as f32, self.grabber_done as f32)
                         .height(8),
-                    button(text(self.lang().t("Interrompi", "Stop")).size(12))
+                    button(text(t("Stop", "Interrompi")).size(12))
                         .on_press(Message::GrabberStop)
                         .padding([5, 10])
                         .style(button::secondary),
@@ -3349,12 +3596,27 @@ impl CachyAllApp {
             );
         }
 
+        if self.grabber_pages > 0 {
+            col = col.push(
+                text(format!(
+                    "{}: {}",
+                    t(
+                        "Links to plain web pages, left out",
+                        "Link a semplici pagine web, lasciati fuori"
+                    ),
+                    self.grabber_pages
+                ))
+                .size(12)
+                .color(Color::from_rgb(0.65, 0.68, 0.74)),
+            );
+        }
+
         let filter_q = self.grabber_filter.trim().to_ascii_lowercase();
         let mut items_col = column![].spacing(6);
         if self.grabber_items.is_empty() {
             items_col = items_col.push(
                 container(
-                    text("Incolla qui link diretti o playlist YouTube/video per analizzarli prima di scaricarli.")
+                    text(t("Paste direct links or YouTube/video playlists here to analyze them before downloading.", "Incolla qui link diretti o playlist YouTube/video per analizzarli prima di scaricarli."))
                         .size(13)
                         .color(Color::from_rgb(0.65, 0.68, 0.74)),
                 )
@@ -3375,13 +3637,13 @@ impl CachyAllApp {
                     "[HTTP]"
                 };
                 let meta = if is_web_page(item) {
-                    self.lang().t("Pagina web", "Web page").into()
+                    t("Web page", "Pagina web").into()
                 } else if let Some(sz) = item.total_size {
                     format_bytes(sz)
                 } else if let Some(dur) = item.duration_secs {
-                    format!("Durata {}", format_duration(dur))
+                    tr!("Length {}", "Durata {}", format_duration(dur))
                 } else {
-                    "Pronto".into()
+                    t("Ready", "Pronto").into()
                 };
                 let id = item.id;
                 items_col = items_col.push(
@@ -3421,28 +3683,24 @@ impl CachyAllApp {
     }
 
     fn view_follows_tab(&self) -> Element<'_, Message> {
-        let l = self.lang();
         let muted = Color::from_rgb(0.65, 0.68, 0.74);
         let submit = if self.follow_busy {
-            button(text(l.t("Controllo...", "Checking...")).size(14)).padding([7, 14])
+            button(text(t("Checking...", "Controllo...")).size(14)).padding([7, 14])
         } else {
-            button(text(l.t("Segui", "Follow")).size(14))
+            button(text(t("Follow", "Segui")).size(14))
                 .on_press(Message::FollowSubmit)
                 .padding([7, 14])
         };
         let mut col = column![
             row![
                 text_input(
-                    l.t(
-                        "Indirizzo di un canale, di una playlist o di un file...",
-                        "Address of a channel, a playlist or a file...",
-                    ),
+                    t("Address of a channel, a playlist or a file...", "Indirizzo di un canale, di una playlist o di un file..."),
                     &self.follow_url
                 )
                 .on_input(Message::FollowUrlChanged)
                 .on_submit(Message::FollowSubmit)
                 .padding(7),
-                text(l.t("ogni", "every")).size(13),
+                text(t("every", "ogni")).size(13),
                 pick_list(
                     INTERVALS,
                     Some(self.follow_interval),
@@ -3454,11 +3712,11 @@ impl CachyAllApp {
             .spacing(8)
             .align_y(Alignment::Center),
             row![
-                text(l.t("Destinazione:", "Destination:")).size(13),
-                text_input("", &self.follow_dest)
+                text(t("Destination:", "Destinazione:")).size(13),
+                column![text_input("", &self.follow_dest)
                     .on_input(Message::FollowDestChanged)
-                    .padding(6),
-                button(text(l.t("Sfoglia...", "Browse...")).size(13))
+                    .padding(6)].spacing(3).push_maybe(self.folder_note(&self.follow_dest)),
+                button(text(t("Browse...", "Sfoglia...")).size(13))
                     .on_press(Message::BrowseFolder(FolderPickTarget::FollowDest))
                     .padding([6, 12]),
             ]
@@ -3470,6 +3728,7 @@ impl CachyAllApp {
                 &self.follow_format,
                 self.follow_sub_lang,
                 MediaMessages {
+                    modes: MEDIA_MODES_AND_GALLERY,
                     mode: Message::FollowMediaModeChanged,
                     quality: Message::FollowQualityChanged,
                     format: Message::FollowFormatChanged,
@@ -3477,10 +3736,7 @@ impl CachyAllApp {
                 },
             ),
             checkbox(
-                l.t(
-                    "Scarica subito le novità (altrimenti restano in pausa e ricevi solo un avviso)",
-                    "Download news right away (otherwise they stay paused and you only get a notice)"
-                ),
+                t("Download news right away (otherwise they stay paused and you only get a notice)", "Scarica subito le novità (altrimenti restano in pausa e ricevi solo un avviso)"),
                 self.follow_auto
             )
             .size(16)
@@ -3490,17 +3746,23 @@ impl CachyAllApp {
         ]
         .spacing(8);
 
+        if self.follow_media_mode == MediaModeChoice::Gallery && is_tumblr(&self.follow_url) {
+            col = col.push(
+                checkbox(self.originals_label(), self.follow_originals)
+                    .size(16)
+                    .text_size(13)
+                    .on_toggle(Message::FollowOriginalsToggled),
+            );
+        }
+
         let mut list = column![].spacing(8);
         if self.follows.is_empty() {
             list = list.push(
                 container(
                     column![
-                        text(l.t("Non segui ancora nulla", "You are not following anything yet"))
+                        text(t("You are not following anything yet", "Non segui ancora nulla"))
                             .size(18),
-                        text(l.t(
-                            "Quello che c'è già non viene scaricato: solo le novità da adesso in poi.",
-                            "What is already there is not downloaded: only news from now on."
-                        ))
+                        text(t("What is already there is not downloaded: only news from now on.", "Quello che c'è già non viene scaricato: solo le novità da adesso in poi."))
                         .size(13)
                         .color(muted),
                     ]
@@ -3520,34 +3782,34 @@ impl CachyAllApp {
     }
 
     fn view_follow_card<'a>(&'a self, f: &'a Follow, hide: bool) -> Element<'a, Message> {
-        let l = self.lang();
         let id = f.id;
         let interval = IntervalChoice(f.interval_minutes);
         let (auto, paused) = (f.auto_download, f.paused);
         let kind = match f.kind {
-            FollowKind::Media => l.t("canale o playlist", "channel or playlist"),
+            FollowKind::Media if f.is_gallery() => t("blog or gallery", "blog o galleria"),
+            FollowKind::Media => t("channel or playlist", "canale o playlist"),
             FollowKind::File => "file",
         };
         let when = match f.minutes_since_check() {
-            _ if paused => l.t("in pausa", "paused").to_string(),
-            None => l.t("controllo in corso", "checking").to_string(),
+            _ if paused => t("paused", "in pausa").to_string(),
+            None => t("checking", "controllo in corso").to_string(),
             Some(minutes) => match minutes {
-                0 => l.t("controllato ora", "checked just now").to_string(),
+                0 => t("checked just now", "controllato ora").to_string(),
                 1..=59 => format!(
                     "{} {minutes} min {}",
-                    l.t("controllato", "checked"),
-                    l.t("fa", "ago")
+                    t("checked", "controllato"),
+                    t("ago", "fa")
                 ),
                 _ => format!(
                     "{} {} h {}",
-                    l.t("controllato", "checked"),
+                    t("checked", "controllato"),
                     minutes / 60,
-                    l.t("fa", "ago")
+                    t("ago", "fa")
                 ),
             },
         };
         let title = if hide {
-            l.t("Link seguito", "Followed link")
+            t("Followed link", "Link seguito")
         } else {
             f.title.as_str()
         };
@@ -3568,35 +3830,35 @@ impl CachyAllApp {
             info = info.push(
                 text(format!(
                     "{}: {e}",
-                    l.t("Ultimo controllo fallito", "Last check failed")
+                    t("Last check failed", "Ultimo controllo fallito")
                 ))
                 .size(12)
                 .color(Color::from_rgb(1.0, 0.62, 0.52)),
             );
         }
         let controls = row![
-            text(l.t("ogni", "every")).size(12),
+            text(t("every", "ogni")).size(12),
             pick_list(INTERVALS, Some(interval), move |i| Message::FollowUpdate(
                 id, i, auto, paused
             ))
             .text_size(12)
             .padding([3, 8]),
-            checkbox(l.t("Scarica subito", "Download right away"), auto)
+            checkbox(t("Download right away", "Scarica subito"), auto)
                 .size(15)
                 .text_size(12)
                 .on_toggle(move |v| Message::FollowUpdate(id, interval, v, paused)),
             Space::with_width(Length::Fill),
-            small(l.t("Controlla ora", "Check now"), Message::FollowCheck(id)),
+            small(t("Check now", "Controlla ora"), Message::FollowCheck(id)),
             small(
                 if paused {
-                    l.t("Riprendi", "Resume")
+                    t("Resume", "Riprendi")
                 } else {
-                    l.t("Pausa", "Pause")
+                    t("Pause", "Pausa")
                 },
                 Message::FollowUpdate(id, interval, auto, !paused),
             ),
             small(
-                l.t("Smetti di seguire", "Unfollow"),
+                t("Unfollow", "Smetti di seguire"),
                 Message::FollowRemove(id),
             ),
         ]
@@ -3609,6 +3871,13 @@ impl CachyAllApp {
             .into()
     }
 
+    fn originals_label(&self) -> &'static str {
+        t(
+            "Original posts only, without those republished from other blogs",
+            "Solo i post originali, senza quelli ripubblicati da altri blog",
+        )
+    }
+
     fn view_vault_tab(&self) -> Element<'_, Message> {
         let mut col = column![].spacing(10);
 
@@ -3617,17 +3886,20 @@ impl CachyAllApp {
             let mut unlock_row = row![
                 text("Master Passphrase:").size(13),
                 text_input(
-                    "Inserisci passphrase o carica file .txt...",
+                    t(
+                        "Enter the passphrase or load a .txt file...",
+                        "Inserisci passphrase o carica file .txt..."
+                    ),
                     &self.privacy_passphrase_input
                 )
                 .secure(true)
                 .on_input(Message::PrivacyPassphraseChanged)
                 .on_submit(Message::PrivacyUnlockSession)
                 .padding(6),
-                button(text("Carica file chiave...").size(12))
+                button(text(t("Load key file...", "Carica file chiave...")).size(12))
                     .on_press(Message::PrivacyPickKeyfile(KeyfileTarget::MainPassphrase))
                     .padding([6, 10]),
-                button(text("Sblocca sessione").size(13))
+                button(text(t("Unlock session", "Sblocca sessione")).size(13))
                     .on_press(Message::PrivacyUnlockSession)
                     .padding([6, 12]),
             ]
@@ -3636,11 +3908,11 @@ impl CachyAllApp {
 
             if self.settings.privacy.master_salt.is_none() {
                 unlock_row = row![
-                    text("Nessuna Master Passphrase configurata. Apri Impostazioni → Privacy per attivarla.")
+                    text(t("No Master Passphrase configured. Open Settings → Privacy to set one.", "Nessuna Master Passphrase configurata. Apri Impostazioni → Privacy per attivarla."))
                         .size(13)
                         .color(Color::from_rgb(0.75, 0.78, 0.85)),
                     Space::with_width(Length::Fill),
-                    button(text("Apri Privacy").size(12))
+                    button(text(t("Open Privacy", "Apri Privacy")).size(12))
                         .on_press(Message::OpenPrivacySettings)
                         .padding([5, 10]),
                 ]
@@ -3661,9 +3933,12 @@ impl CachyAllApp {
                 .filter(|v| !v.uses_file_password)
                 .count();
             let mut bar = row![
-                text("Sessione Privacy sbloccata in RAM")
-                    .size(13)
-                    .color(Color::from_rgb(0.45, 0.9, 0.7)),
+                text(t(
+                    "Privacy session unlocked in RAM",
+                    "Sessione Privacy sbloccata in RAM"
+                ))
+                .size(13)
+                .color(Color::from_rgb(0.45, 0.9, 0.7)),
                 Space::with_width(Length::Fill),
             ]
             .spacing(8)
@@ -3671,13 +3946,19 @@ impl CachyAllApp {
 
             if master_count > 0 {
                 bar = bar.push(
-                    button(text(format!("Sblocca tutti ({master_count})")).size(12))
-                        .on_press(Message::VaultUnlockAll)
-                        .padding([6, 12]),
+                    button(
+                        text(tr!(
+                            "Unlock all ({master_count})",
+                            "Sblocca tutti ({master_count})"
+                        ))
+                        .size(12),
+                    )
+                    .on_press(Message::VaultUnlockAll)
+                    .padding([6, 12]),
                 );
             }
             bar = bar.push(
-                button(text("Blocca sessione").size(12))
+                button(text(t("Lock session", "Blocca sessione")).size(12))
                     .on_press(Message::PrivacyLockSession)
                     .padding([6, 12]),
             );
@@ -3695,8 +3976,8 @@ impl CachyAllApp {
             list_col = list_col.push(
                 container(
                     column![
-                        text("Il Vault è vuoto").size(16),
-                        text("I file scaricati in modalità A2 (Vault Nomi) o B (Total Privacy) appariranno qui finché non li sblocchi.")
+                        text(t("The Vault is empty", "Il Vault è vuoto")).size(16),
+                        text(t("Files downloaded in mode A2 (Name Vault) or B (Total Privacy) stay here until you unlock them.", "I file scaricati in modalità A2 (Vault Nomi) o B (Total Privacy) appariranno qui finché non li sblocchi."))
                             .size(12)
                             .color(Color::from_rgb(0.65, 0.68, 0.75)),
                     ]
@@ -3710,12 +3991,12 @@ impl CachyAllApp {
             for item in &self.vault_items {
                 let id = item.id;
                 let badge = if item.content_encrypted {
-                    "[CIFRATO AES-256]"
+                    t("[AES-256 ENCRYPTED]", "[CIFRATO AES-256]")
                 } else {
-                    "[NOME ANONIMO]"
+                    t("[ANONYMOUS NAME]", "[NOME ANONIMO]")
                 };
                 let key_badge = if item.uses_file_password {
-                    "[Password dedicata]"
+                    t("[Dedicated password]", "[Password dedicata]")
                 } else {
                     "[Master]"
                 };
@@ -3732,7 +4013,7 @@ impl CachyAllApp {
                         .map(String::as_str)
                         .unwrap_or("");
                     actions = actions.push(
-                        text_input("Password file...", pw_val)
+                        text_input(t("File password...", "Password file..."), pw_val)
                             .secure(true)
                             .on_input(move |s| Message::VaultItemPasswordChanged(id, s))
                             .on_submit(Message::VaultUnlockItem(id))
@@ -3742,12 +4023,12 @@ impl CachyAllApp {
                 }
                 actions = actions
                     .push(
-                        button(text("Sblocca e ripristina").size(12))
+                        button(text(t("Unlock and restore", "Sblocca e ripristina")).size(12))
                             .on_press(Message::VaultUnlockItem(id))
                             .padding([5, 10]),
                     )
                     .push(
-                        button(text("Elimina").size(12))
+                        button(text(t("Delete", "Elimina")).size(12))
                             .on_press(Message::VaultDeleteItem(id))
                             .padding([5, 10]),
                     );
@@ -3770,7 +4051,8 @@ impl CachyAllApp {
                             ]
                             .spacing(8)
                             .align_y(Alignment::Center),
-                            text(format!(
+                            text(tr!(
+                                "{}  •  Folder: {}",
                                 "{}  •  Cartella: {}",
                                 format_bytes(item.size_bytes),
                                 item.dest_dir.display()
@@ -3791,12 +4073,101 @@ impl CachyAllApp {
         col.height(Length::Fill).into()
     }
 
+    /// The confirmation being edited, and below it all the others that wait.
+    fn view_confirmations<'a>(&'a self, draft: &'a ConfirmDraft) -> Element<'a, Message> {
+        let mut col = column![self.view_confirm_dialog(draft)].spacing(8);
+        if !self.confirm_queue.is_empty() {
+            let total = self.confirm_queue.len() + 1;
+            let action = |label: String, message: Message| {
+                button(text(label).size(12))
+                    .on_press(message)
+                    .padding([5, 10])
+            };
+            col = col.push(
+                row![
+                    text(format!(
+                        "{} ({})",
+                        t("Other downloads to confirm", "Altri download da confermare"),
+                        self.confirm_queue.len()
+                    ))
+                    .size(14),
+                    Space::with_width(Length::Fill),
+                    action(
+                        format!("{} ({total})", t("Download all", "Scarica tutti")),
+                        Message::ConfirmStartAll
+                    ),
+                    action(
+                        format!("{} ({total})", t("Cancel all", "Annulla tutti")),
+                        Message::ConfirmCancelAll
+                    )
+                    .style(button::secondary),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+            for d in &self.confirm_queue {
+                let size = d.probe.as_ref().and_then(|p| p.total_size);
+                let kind = match size {
+                    Some(size) => format_bytes(size),
+                    None if d.is_media => "Video / Audio".into(),
+                    None => t("Unknown size", "Dimensione sconosciuta").into(),
+                };
+                col = col.push(
+                    container(
+                        row![
+                            column![
+                                text(&d.filename).size(14),
+                                text(format!("{kind}  •  {}", d.dest_dir))
+                                    .size(11)
+                                    .color(Color::from_rgb(0.65, 0.7, 0.75)),
+                            ]
+                            .spacing(2)
+                            .push_maybe(self.folder_note(&d.dest_dir))
+                            .width(Length::Fill),
+                            action(
+                                t("Download", "Scarica").into(),
+                                Message::ConfirmStartQueued(d.key)
+                            ),
+                            action(
+                                t("Edit", "Modifica").into(),
+                                Message::ConfirmOpenQueued(d.key)
+                            )
+                            .style(button::secondary),
+                            action(
+                                t("Cancel", "Annulla").into(),
+                                Message::ConfirmCancelQueued(d.key)
+                            )
+                            .style(button::secondary),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(8)
+                    .width(Length::Fill)
+                    .style(card_style),
+                );
+            }
+        }
+        scrollable(col.padding(iced::Padding::ZERO.right(14)))
+            .height(Length::Fill)
+            .into()
+    }
+
     fn view_confirm_dialog<'a>(&'a self, draft: &'a ConfirmDraft) -> Element<'a, Message> {
+        let is_gallery = draft.is_media && draft.media_mode == MediaModeChoice::Gallery;
         let mut content = column![
-            text(if draft.is_media {
-                "Conferma Download Video / Audio"
+            text(if is_gallery {
+                t(
+                    "Download a blog or a gallery",
+                    "Scarica un blog o una galleria",
+                )
+            } else if draft.is_media {
+                t(
+                    "Confirm Video / Audio Download",
+                    "Conferma Download Video / Audio",
+                )
             } else {
-                "Conferma Download"
+                t("Confirm Download", "Conferma Download")
             })
             .size(17),
             text(truncate_url(&draft.url, 88))
@@ -3806,7 +4177,14 @@ impl CachyAllApp {
         .spacing(10);
 
         if draft.is_media {
-            if !self.has_ytdlp || !self.has_ffmpeg {
+            if is_gallery && !self.has_gallery_dl {
+                content = content.push(
+                    text(t("⚠ gallery-dl is required. Install it on CachyOS: sudo pacman -S gallery-dl", "⚠ Serve gallery-dl. Installalo su CachyOS: sudo pacman -S gallery-dl"))
+                    .size(12)
+                    .color(Color::from_rgb(1.0, 0.68, 0.45)),
+                );
+            }
+            if !is_gallery && (!self.has_ytdlp || !self.has_ffmpeg) {
                 let missing = match (self.has_ytdlp, self.has_ffmpeg) {
                     (false, false) => "yt-dlp & ffmpeg",
                     (false, true) => "yt-dlp",
@@ -3814,7 +4192,8 @@ impl CachyAllApp {
                     (true, true) => "",
                 };
                 content = content.push(
-                    text(format!(
+                    text(tr!(
+                        "⚠ {} not found. Install it on CachyOS: sudo pacman -S yt-dlp ffmpeg",
                         "⚠ {} non trovato. Installalo su CachyOS: sudo pacman -S yt-dlp ffmpeg",
                         missing
                     ))
@@ -3828,17 +4207,32 @@ impl CachyAllApp {
                     info_parts.push(up.clone());
                 }
                 if let Some(dur) = mp.duration_secs {
-                    info_parts.push(format!("Durata: {}", format_duration(dur)));
+                    info_parts.push(tr!("Length: {}", "Durata: {}", format_duration(dur)));
                 }
                 if !mp.available_heights.is_empty() {
                     let max_h = mp.available_heights[0];
-                    info_parts.push(format!("Max rilevata: {max_h}p"));
+                    info_parts.push(tr!("Highest found: {max_h}p", "Max rilevata: {max_h}p"));
                 }
                 if mp.is_playlist {
-                    info_parts.push(format!("Playlist ({} elementi)", mp.entries.len()));
+                    info_parts.push(tr!(
+                        "Playlist ({} items)",
+                        "Playlist ({} elementi)",
+                        mp.entries.len()
+                    ));
                 }
+            } else if is_gallery {
+                info_parts.push(
+                    t("Every image and video, in a folder named after the blog. Files already there are skipped.", "Tutte le immagini e i video, in una cartella con il nome del blog. I file già presenti vengono saltati.")
+                        .into(),
+                );
             } else {
-                info_parts.push("Stream media rilevato (yt-dlp + ffmpeg)".into());
+                info_parts.push(
+                    t(
+                        "Media stream detected (yt-dlp + ffmpeg)",
+                        "Stream media rilevato (yt-dlp + ffmpeg)",
+                    )
+                    .into(),
+                );
             }
 
             content = content.push(
@@ -3854,9 +4248,11 @@ impl CachyAllApp {
             };
 
             let mut media_row = row![
-                text("Modalità:").size(13).width(Length::Fixed(105.0)),
+                text(t("Mode:", "Modalità:"))
+                    .size(13)
+                    .width(Length::Fixed(105.0)),
                 pick_list(
-                    MEDIA_MODES,
+                    MEDIA_MODES_AND_GALLERY,
                     Some(draft.media_mode),
                     Message::ConfirmMediaModeChanged
                 )
@@ -3898,15 +4294,26 @@ impl CachyAllApp {
                 );
             }
 
-            content = content.push(media_row).push(
+            content = content.push(media_row);
+            if is_tumblr(&draft.url) && is_gallery {
+                content = content.push(
+                    checkbox(self.originals_label(), draft.originals_only)
+                        .on_toggle(Message::ConfirmOriginalsToggled),
+                );
+            }
+        }
+        if draft.is_media && !is_gallery {
+            content = content.push(
                 row![
-                    checkbox("Metadati + Copertina", draft.embed_metadata)
-                        .on_toggle(Message::ConfirmEmbedMetadataToggled),
+                    checkbox(
+                        t("Metadata + Cover", "Metadati + Copertina"),
+                        draft.embed_metadata
+                    )
+                    .on_toggle(Message::ConfirmEmbedMetadataToggled),
                     checkbox("SponsorBlock", draft.sponsorblock_remove)
                         .on_toggle(Message::ConfirmSponsorBlockToggled),
                     checkbox(
-                        self.lang()
-                            .t("Prefisso data (YYYY-MM-DD)", "Date prefix (YYYY-MM-DD)"),
+                        t("Date prefix (YYYY-MM-DD)", "Prefisso data (YYYY-MM-DD)"),
                         draft.prefix_upload_date
                     )
                     .on_toggle(Message::ConfirmPrefixDateToggled),
@@ -3920,15 +4327,21 @@ impl CachyAllApp {
                 .spacing(8)
                 .align_y(Alignment::Center),
             );
-        } else {
+        } else if !draft.is_media {
             let size_info = match draft.probe.as_ref().and_then(|p| p.total_size) {
                 Some(sz) => format_bytes(sz),
-                None => "Dimensione sconosciuta".into(),
+                None => t("Unknown size", "Dimensione sconosciuta").into(),
             };
             let resume_badge = match draft.probe.as_ref().map(|p| p.supports_ranges) {
-                Some(true) => "Resume: Supportato (multi-connessione)",
-                Some(false) => "Resume: Non dichiarato dal server",
-                None => "Resume: In verifica all'avvio",
+                Some(true) => t(
+                    "Resume: supported (several connections)",
+                    "Resume: Supportato (multi-connessione)",
+                ),
+                Some(false) => t(
+                    "Resume: not declared by the server",
+                    "Resume: Non dichiarato dal server",
+                ),
+                None => t("Resume: checked at start", "Resume: In verifica all'avvio"),
             };
             content = content.push(
                 text(format!("{size_info}  •  {resume_badge}"))
@@ -3937,38 +4350,50 @@ impl CachyAllApp {
             );
         }
 
-        content = content
-            .push(
+        if !is_gallery {
+            content = content.push(
                 row![
-                    text("Nome file:").size(13).width(Length::Fixed(105.0)),
+                    text(t("File name:", "Nome file:"))
+                        .size(13)
+                        .width(Length::Fixed(105.0)),
                     text_input("nome_file.ext", &draft.filename)
                         .on_input(Message::ConfirmFilenameChanged)
                         .padding(6),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-            )
-            .push(
-                row![
-                    text("Destinazione:").size(13).width(Length::Fixed(105.0)),
+            );
+        }
+        content = content.push(
+            row![
+                text(t("Destination:", "Destinazione:"))
+                    .size(13)
+                    .width(Length::Fixed(105.0)),
+                column![
                     text_input("/home/user/Downloads", &draft.dest_dir)
                         .on_input(Message::ConfirmDestChanged)
-                        .padding(6),
-                    button(text("Sfoglia...").size(13))
-                        .on_press(Message::BrowseFolder(FolderPickTarget::ConfirmDest))
-                        .padding([6, 12]),
+                        .padding(6)
                 ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            );
+                .spacing(3)
+                .push_maybe(self.folder_note(&draft.dest_dir)),
+                button(text(t("Browse...", "Sfoglia...")).size(13))
+                    .on_press(Message::BrowseFolder(FolderPickTarget::ConfirmDest))
+                    .padding([6, 12]),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
 
         if !draft.is_media {
             content = content.push(
                 row![
                     text("Checksum:").size(13).width(Length::Fixed(105.0)),
-                    text_input("Opzionale (SHA256 o MD5)", &draft.checksum)
-                        .on_input(Message::ConfirmChecksumChanged)
-                        .padding(6),
+                    text_input(
+                        t("Optional (SHA256 or MD5)", "Opzionale (SHA256 o MD5)"),
+                        &draft.checksum
+                    )
+                    .on_input(Message::ConfirmChecksumChanged)
+                    .padding(6),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -3978,9 +4403,14 @@ impl CachyAllApp {
         if self.settings.privacy.mode == PrivacyMode::VaultEncrypted {
             content = content.push(
                 row![
-                    text("Password file:").size(13).width(Length::Fixed(105.0)),
+                    text(t("File password:", "Password file:"))
+                        .size(13)
+                        .width(Length::Fixed(105.0)),
                     text_input(
-                        "Opzionale (vuoto = usa Master Passphrase)",
+                        t(
+                            "Optional (empty = use the Master Passphrase)",
+                            "Opzionale (vuoto = usa Master Passphrase)"
+                        ),
                         &draft.file_password
                     )
                     .secure(true)
@@ -3993,12 +4423,12 @@ impl CachyAllApp {
         }
 
         let mut btn_row = row![
-            button(text("Scarica ora").size(14))
+            button(text(t("Download now", "Scarica ora")).size(14))
                 .on_press(Message::ConfirmSubmit {
                     start_immediately: true
                 })
                 .padding([7, 16]),
-            button(text("Aggiungi in pausa").size(14))
+            button(text(t("Add paused", "Aggiungi in pausa")).size(14))
                 .on_press(Message::ConfirmSubmit {
                     start_immediately: false
                 })
@@ -4012,21 +4442,27 @@ impl CachyAllApp {
             .is_some_and(|m| m.is_playlist && !m.entries.is_empty())
         {
             btn_row = btn_row.push(
-                button(text("Apri playlist in LinkGrabber").size(13))
-                    .on_press(Message::ConfirmSendPlaylistToGrabber)
-                    .padding([7, 12]),
+                button(
+                    text(t(
+                        "Open playlist in LinkGrabber",
+                        "Apri playlist in LinkGrabber",
+                    ))
+                    .size(13),
+                )
+                .on_press(Message::ConfirmSendPlaylistToGrabber)
+                .padding([7, 12]),
             );
         }
 
         btn_row = btn_row.push(Space::with_width(Length::Fill)).push(
-            button(text("Annulla").size(14))
+            button(text(t("Cancel", "Annulla")).size(14))
                 .on_press(Message::ConfirmCancel)
                 .padding([7, 14]),
         );
 
         content = content.push(btn_row);
 
-        container(scrollable(content.padding(4)))
+        container(content.padding(4))
             .padding(12)
             .width(Length::Fill)
             .style(modal_style)
@@ -4035,16 +4471,20 @@ impl CachyAllApp {
 
     fn view_add_url_panel(&self) -> Element<'_, Message> {
         let submit_btn = if self.probing_manual {
-            button(text("Analisi in corso...").size(14)).padding([7, 14])
+            button(text(t("Analyzing...", "Analisi in corso...")).size(14)).padding([7, 14])
         } else {
-            button(text("Analizza & Conferma").size(14))
+            button(text(t("Analyze & Confirm", "Analizza & Conferma")).size(14))
                 .on_press(Message::ProbeManualUrl)
                 .padding([7, 14])
         };
 
         container(
             column![
-                text("Aggiungi nuovo URL (file diretto o video YouTube/HLS)").size(16),
+                text(t(
+                    "Add a new URL (direct file or YouTube/HLS video)",
+                    "Aggiungi nuovo URL (file diretto o video YouTube/HLS)"
+                ))
+                .size(16),
                 row![
                     text_input("https://...", &self.add_url_input)
                         .id(ADD_URL_INPUT_ID)
@@ -4052,7 +4492,7 @@ impl CachyAllApp {
                         .on_submit(Message::ProbeManualUrl)
                         .padding(7),
                     submit_btn,
-                    button(text("Chiudi").size(14))
+                    button(text(t("Close", "Chiudi")).size(14))
                         .on_press(Message::CloseAddUrlModal)
                         .padding([7, 12]),
                 ]
@@ -4070,19 +4510,33 @@ impl CachyAllApp {
     fn view_update_link_panel<'a>(&'a self, draft: &'a UpdateLinkDraft) -> Element<'a, Message> {
         container(
             column![
-                text(format!("Aggiorna link scaduto per: {}", draft.filename)).size(15),
-                text("I byte già scaricati nel file .part verranno mantenuti.")
-                    .size(12)
-                    .color(Color::from_rgb(0.65, 0.85, 0.7)),
+                text(tr!(
+                    "Update the expired link for: {}",
+                    "Aggiorna link scaduto per: {}",
+                    draft.filename
+                ))
+                .size(15),
+                text(t(
+                    "What was already downloaded in the .part file is kept.",
+                    "I byte già scaricati nel file .part verranno mantenuti."
+                ))
+                .size(12)
+                .color(Color::from_rgb(0.65, 0.85, 0.7)),
                 row![
-                    text_input("Incolla il nuovo URL valido...", &draft.new_url)
-                        .on_input(Message::UpdateLinkInputChanged)
-                        .on_submit(Message::SubmitUpdateLink)
-                        .padding(7),
-                    button(text("Aggiorna e Riprendi").size(14))
+                    text_input(
+                        t(
+                            "Paste the new valid URL...",
+                            "Incolla il nuovo URL valido..."
+                        ),
+                        &draft.new_url
+                    )
+                    .on_input(Message::UpdateLinkInputChanged)
+                    .on_submit(Message::SubmitUpdateLink)
+                    .padding(7),
+                    button(text(t("Update and Resume", "Aggiorna e Riprendi")).size(14))
                         .on_press(Message::SubmitUpdateLink)
                         .padding([7, 14]),
-                    button(text("Annulla").size(14))
+                    button(text(t("Cancel", "Annulla")).size(14))
                         .on_press(Message::CloseUpdateLinkModal)
                         .padding([7, 12]),
                 ]
@@ -4098,13 +4552,13 @@ impl CachyAllApp {
 
     fn view_settings_panel(&self) -> Element<'_, Message> {
         let header = row![
-            text("Impostazioni").size(16),
+            text(t("Settings", "Impostazioni")).size(16),
             Space::with_width(Length::Fixed(16.0)),
             button(
                 text(if self.settings_tab == SettingsTab::Folders {
-                    "• Cartelle"
+                    t("• Folders", "• Cartelle")
                 } else {
-                    "Cartelle"
+                    t("Folders", "Cartelle")
                 })
                 .size(13),
             )
@@ -4112,9 +4566,9 @@ impl CachyAllApp {
             .padding([5, 12]),
             button(
                 text(if self.settings_tab == SettingsTab::Network {
-                    "• Download & Rete"
+                    t("• Download & Network", "• Download & Rete")
                 } else {
-                    "Download & Rete"
+                    t("Download & Network", "Download & Rete")
                 })
                 .size(13),
             )
@@ -4142,9 +4596,9 @@ impl CachyAllApp {
             .padding([5, 12]),
             button(
                 text(if self.settings_tab == SettingsTab::Appearance {
-                    "• Aspetto"
+                    t("• Appearance", "• Aspetto")
                 } else {
-                    "Aspetto"
+                    t("Appearance", "Aspetto")
                 })
                 .size(13),
             )
@@ -4175,11 +4629,11 @@ impl CachyAllApp {
                 tab_body = tab_body
                     .push(
                         row![
-                            text("Cartella .part:").size(13).width(Length::Fixed(190.0)),
-                            text_input("", &self.settings_partials_input)
+                            text(t(".part folder:", "Cartella .part:")).size(13).width(Length::Fixed(190.0)),
+                            column![text_input("", &self.settings_partials_input)
                                 .on_input(Message::SettingsPartialsChanged)
-                                .padding(6),
-                            button(text("Sfoglia...").size(13))
+                                .padding(6)].spacing(3).push_maybe(self.folder_note(&self.settings_partials_input)),
+                            button(text(t("Browse...", "Sfoglia...")).size(13))
                                 .on_press(Message::BrowseFolder(FolderPickTarget::SettingsPartials))
                                 .padding([6, 12]),
                         ]
@@ -4188,13 +4642,13 @@ impl CachyAllApp {
                     )
                     .push(
                         row![
-                            text("Cartella generica (Catch-All):")
+                            text(t("General folder (Catch-All):", "Cartella generica (Catch-All):"))
                                 .size(13)
                                 .width(Length::Fixed(190.0)),
-                            text_input("", &self.settings_default_dest_input)
+                            column![text_input("", &self.settings_default_dest_input)
                                 .on_input(Message::SettingsDefaultDestChanged)
-                                .padding(6),
-                            button(text("Sfoglia...").size(13))
+                                .padding(6)].spacing(3).push_maybe(self.folder_note(&self.settings_default_dest_input)),
+                            button(text(t("Browse...", "Sfoglia...")).size(13))
                                 .on_press(Message::BrowseFolder(
                                     FolderPickTarget::SettingsDefaultDest
                                 ))
@@ -4204,7 +4658,7 @@ impl CachyAllApp {
                         .align_y(Alignment::Center),
                     )
                     .push(
-                        text("Cartelle specifiche per tipologia (lascia vuoto per usare la cartella Catch-All):")
+                        text(t("Folders for each file type (leave empty to use the Catch-All folder):", "Cartelle specifiche per tipologia (lascia vuoto per usare la cartella Catch-All):"))
                             .size(12)
                             .color(Color::from_rgb(0.65, 0.72, 0.8)),
                     );
@@ -4213,14 +4667,21 @@ impl CachyAllApp {
                     tab_body = tab_body.push(
                         row![
                             column![
-                                text(name).size(13),
+                                text(category_label(name)).size(13),
                                 text(exts).size(10).color(Color::from_rgb(0.55, 0.6, 0.68)),
                             ]
                             .width(Length::Fixed(190.0)),
-                            text_input("Usa cartella Catch-All", dest)
+                            column![
+                                text_input(
+                                    t("Use the Catch-All folder", "Usa cartella Catch-All"),
+                                    dest
+                                )
                                 .on_input(move |s| Message::SettingsCategoryDestChanged(idx, s))
-                                .padding(5),
-                            button(text("Sfoglia...").size(12))
+                                .padding(5)
+                            ]
+                            .spacing(3)
+                            .push_maybe(self.folder_note(dest)),
+                            button(text(t("Browse...", "Sfoglia...")).size(12))
                                 .on_press(Message::BrowseFolder(
                                     FolderPickTarget::SettingsCategory(idx)
                                 ))
@@ -4236,7 +4697,7 @@ impl CachyAllApp {
 
                 tab_body = tab_body.push(
                     row![
-                        text(self.lang().t("Se il file esiste già:", "If file exists:"))
+                        text(t("If file exists:", "Se il file esiste già:"))
                             .size(13)
                             .width(Length::Fixed(190.0)),
                         pick_list(
@@ -4255,10 +4716,7 @@ impl CachyAllApp {
                 tab_body = tab_body
                     .push(
                         checkbox(
-                            self.lang().t(
-                                "Verifica automaticamente i file se il sito pubblica un checksum",
-                                "Verify files automatically when the site publishes a checksum",
-                            ),
+                            t("Verify files automatically when the site publishes a checksum", "Verifica automaticamente i file se il sito pubblica un checksum"),
                             self.settings.auto_verify_checksum,
                         )
                         .size(15)
@@ -4267,7 +4725,7 @@ impl CachyAllApp {
                     .push(self.view_network_rules())
                     .push(
                         row![
-                            text(self.lang().t("Download simultanei:", "Max concurrent:"))
+                            text(t("Max concurrent:", "Download simultanei:"))
                                 .size(13)
                                 .width(Length::Fixed(190.0)),
                             text_input("3", &self.settings_max_concurrent_input)
@@ -4283,14 +4741,14 @@ impl CachyAllApp {
                     )
                     .push(
                         row![
-                            text(self.lang().t("Connessioni per file:", "Connections per file:"))
+                            text(t("Connections per file:", "Connessioni per file:"))
                                 .size(13)
                                 .width(Length::Fixed(190.0)),
                             text_input("6", &self.settings_conns_input)
                                 .on_input(Message::SettingsConnsChanged)
                                 .width(Length::Fixed(80.0))
                                 .padding(6),
-                            text("(chunk paralleli con work-stealing, 1–16)")
+                            text(t("(parallel parts with work-stealing, 1–16)", "(chunk paralleli con work-stealing, 1–16)"))
                                 .size(12)
                                 .color(Color::from_rgb(0.6, 0.65, 0.72)),
                         ]
@@ -4299,11 +4757,11 @@ impl CachyAllApp {
                     )
                     .push(
                         row![
-                            text("Proxy HTTP / SOCKS5:")
+                            text(t("HTTP / SOCKS5 proxy:", "Proxy HTTP / SOCKS5:"))
                                 .size(13)
                                 .width(Length::Fixed(190.0)),
                             text_input(
-                                "es. http://127.0.0.1:8080 (vuoto = connessione diretta)",
+                                t("e.g. http://127.0.0.1:8080 (empty = direct connection)", "es. http://127.0.0.1:8080 (vuoto = connessione diretta)"),
                                 &self.settings_proxy_input
                             )
                             .on_input(Message::SettingsProxyChanged)
@@ -4314,7 +4772,7 @@ impl CachyAllApp {
                     )
                     .push(
                         row![
-                            text(self.lang().t("Cookie browser (yt-dlp):", "Browser cookies (yt-dlp):"))
+                            text(t("Browser cookies (yt-dlp):", "Cookie browser (yt-dlp):"))
                                 .size(13)
                                 .width(Length::Fixed(190.0)),
                             pick_list(
@@ -4323,10 +4781,7 @@ impl CachyAllApp {
                                 Message::SettingsCookiesBrowserSelected
                             )
                             .padding([5, 10]),
-                            text(self.lang().t(
-                                "(video privati / limite d'età)",
-                                "(login / age-restricted videos)"
-                            ))
+                            text(t("(login / age-restricted videos)", "(video privati / limite d'età)"))
                             .size(12)
                             .color(Color::from_rgb(0.6, 0.65, 0.72)),
                         ]
@@ -4336,19 +4791,16 @@ impl CachyAllApp {
                     .push(
                         row![
                             checkbox(
-                                self.lang().t(
-                                    "Scheduler orario (fascia attiva):",
-                                    "Hourly scheduler (active window):"
-                                ),
+                                t("Hourly scheduler (active window):", "Scheduler orario (fascia attiva):"),
                                 self.settings_sched_enabled
                             )
                             .on_toggle(Message::SettingsScheduleEnabledToggled),
-                            text(self.lang().t("Dalle", "From")).size(12),
+                            text(t("From", "Dalle")).size(12),
                             text_input("1", &self.settings_sched_start)
                                 .on_input(Message::SettingsScheduleStartChanged)
                                 .width(Length::Fixed(48.0))
                                 .padding(4),
-                            text(self.lang().t("alle", "to")).size(12),
+                            text(t("to", "alle")).size(12),
                             text_input("7", &self.settings_sched_end)
                                 .on_input(Message::SettingsScheduleEndChanged)
                                 .width(Length::Fixed(48.0))
@@ -4362,20 +4814,14 @@ impl CachyAllApp {
                     )
                     .push(
                         checkbox(
-                            self.lang().t(
-                                "Metti in pausa fuori dalla fascia (altrimenti rimuove il limite velocità nella fascia)",
-                                "Pause downloads outside window (otherwise lift speed limit inside window)"
-                            ),
+                            t("Pause downloads outside window (otherwise lift speed limit inside window)", "Metti in pausa fuori dalla fascia (altrimenti rimuove il limite velocità nella fascia)"),
                             self.settings_sched_pause_outside,
                         )
                         .on_toggle(Message::SettingsSchedulePauseOutsideToggled),
                     )
                     .push(
                         checkbox(
-                            self.lang().t(
-                                "Monitoraggio appunti (cattura link copiati nel LinkGrabber — commutabile anche dalla systray)",
-                                "Clipboard monitor (send copied URLs to LinkGrabber — also toggleable from systray)"
-                            ),
+                            t("Clipboard monitor (send copied URLs to LinkGrabber — also toggleable from systray)", "Monitoraggio appunti (cattura link copiati nel LinkGrabber — commutabile anche dalla systray)"),
                             self.clipboard_watch,
                         )
                         .on_toggle(|_| Message::ToggleClipboardWatch),
@@ -4384,16 +4830,13 @@ impl CachyAllApp {
             SettingsTab::Debrid => {
                 tab_body = tab_body
                     .push(
-                        text(self.lang().t(
-                            "Sblocca automaticamente i link dei filehoster (Rapidgator, 1fichier, Mega, MediaFire, Nitroflare, Turbobit, ecc.) a piena banda e con resume.",
-                            "Automatically unlocks filehoster links (Rapidgator, 1fichier, Mega, MediaFire, Nitroflare, Turbobit, etc.) at full speed with resume."
-                        ))
+                        text(t("Automatically unlocks filehoster links (Rapidgator, 1fichier, Mega, MediaFire, Nitroflare, Turbobit, etc.) at full speed with resume.", "Sblocca automaticamente i link dei filehoster (Rapidgator, 1fichier, Mega, MediaFire, Nitroflare, Turbobit, ecc.) a piena banda e con resume."))
                         .size(12)
                         .color(Color::from_rgb(0.65, 0.72, 0.8)),
                     )
                     .push(
                         row![
-                            text("Provider Debrid:")
+                            text(t("Debrid provider:", "Provider Debrid:"))
                                 .size(13)
                                 .width(Length::Fixed(190.0)),
                             pick_list(
@@ -4413,10 +4856,13 @@ impl CachyAllApp {
                             text("API Key / Token:")
                                 .size(13)
                                 .width(Length::Fixed(190.0)),
-                            text_input("Incolla API Key...", &self.settings_debrid_api_key)
-                                .on_input(Message::SettingsDebridApiKeyChanged)
-                                .secure(true)
-                                .padding(6),
+                            text_input(
+                                t("Paste the API key...", "Incolla API Key..."),
+                                &self.settings_debrid_api_key
+                            )
+                            .on_input(Message::SettingsDebridApiKeyChanged)
+                            .secure(true)
+                            .padding(6),
                             button(text("Test").size(13))
                                 .on_press(Message::TestDebridConnection)
                                 .padding([6, 12]),
@@ -4451,7 +4897,10 @@ impl CachyAllApp {
                                 row![
                                     text("Header Auth:").size(13).width(Length::Fixed(190.0)),
                                     text_input(
-                                        "Opzionale, es. Authorization: Bearer {key}",
+                                        t(
+                                            "Optional, e.g. Authorization: Bearer {key}",
+                                            "Opzionale, es. Authorization: Bearer {key}"
+                                        ),
                                         &self.settings_debrid_auth_header
                                     )
                                     .on_input(Message::SettingsDebridAuthHeaderChanged)
@@ -4462,11 +4911,14 @@ impl CachyAllApp {
                             )
                             .push(
                                 row![
-                                    text("Campo JSON link:")
+                                    text(t("JSON link field:", "Campo JSON link:"))
                                         .size(13)
                                         .width(Length::Fixed(190.0)),
                                     text_input(
-                                        "Opzionale (auto), es. data.link o download",
+                                        t(
+                                            "Optional (auto), e.g. data.link or download",
+                                            "Opzionale (auto), es. data.link o download"
+                                        ),
                                         &self.settings_debrid_json_path
                                     )
                                     .on_input(Message::SettingsDebridJsonPathChanged)
@@ -4492,16 +4944,17 @@ impl CachyAllApp {
                 let current_mode_str =
                     PrivacyChoice::from_core(self.settings.privacy.mode).to_string();
                 let session_str = if !has_master {
-                    "Non configurata"
+                    t("Not configured", "Non configurata")
                 } else if self.privacy_unlocked {
-                    "Sbloccata in RAM"
+                    t("Unlocked in RAM", "Sbloccata in RAM")
                 } else {
-                    "Bloccata"
+                    t("Locked", "Bloccata")
                 };
 
                 tab_body = tab_body
                     .push(
-                        text(format!(
+                        text(tr!(
+                            "Current state: {}  •  Session: {}  •  Items in the Vault: {}",
                             "Stato attuale: {}  •  Sessione: {}  •  Elementi nel Vault: {}",
                             current_mode_str,
                             session_str,
@@ -4512,7 +4965,7 @@ impl CachyAllApp {
                     )
                     .push(
                         row![
-                            text("Modalità Privacy:")
+                            text(t("Privacy mode:", "Modalità Privacy:"))
                                 .size(13)
                                 .width(Length::Fixed(160.0)),
                             pick_list(
@@ -4530,15 +4983,21 @@ impl CachyAllApp {
                             text(if has_master {
                                 "Master Passphrase:"
                             } else {
-                                "Imposta Master:"
+                                t("Set Master:", "Imposta Master:")
                             })
                             .size(13)
                             .width(Length::Fixed(160.0)),
                             text_input(
                                 if has_master {
-                                    "Inserisci Master Passphrase per confermare..."
+                                    t(
+                                        "Enter the Master Passphrase to confirm...",
+                                        "Inserisci Master Passphrase per confermare...",
+                                    )
                                 } else {
-                                    "Scegli una nuova Master Passphrase..."
+                                    t(
+                                        "Choose a new Master Passphrase...",
+                                        "Scegli una nuova Master Passphrase...",
+                                    )
                                 },
                                 &self.privacy_passphrase_input
                             )
@@ -4546,7 +5005,7 @@ impl CachyAllApp {
                             .on_input(Message::PrivacyPassphraseChanged)
                             .on_submit(Message::PrivacyApplyMode)
                             .padding(6),
-                            button(text("Carica file chiave...").size(12))
+                            button(text(t("Load key file...", "Carica file chiave...")).size(12))
                                 .on_press(Message::PrivacyPickKeyfile(
                                     KeyfileTarget::MainPassphrase
                                 ))
@@ -4559,11 +5018,14 @@ impl CachyAllApp {
                 if !has_master {
                     tab_body = tab_body.push(
                         row![
-                            text("Conferma Master:")
+                            text(t("Confirm Master:", "Conferma Master:"))
                                 .size(13)
                                 .width(Length::Fixed(160.0)),
                             text_input(
-                                "Ripeti la Master Passphrase per conferma...",
+                                t(
+                                    "Repeat the Master Passphrase to confirm...",
+                                    "Ripeti la Master Passphrase per conferma..."
+                                ),
                                 &self.privacy_passphrase_confirm_input
                             )
                             .secure(true)
@@ -4577,7 +5039,7 @@ impl CachyAllApp {
                 }
 
                 let mut action_row = row![
-                    button(text("Applica modalità Privacy").size(13))
+                    button(text(t("Apply Privacy mode", "Applica modalità Privacy")).size(13))
                         .on_press(Message::PrivacyApplyMode)
                         .padding([6, 14]),
                 ]
@@ -4587,13 +5049,19 @@ impl CachyAllApp {
                 if has_master {
                     if self.privacy_unlocked {
                         action_row = action_row.push(
-                            button(text("Blocca sessione (azzera RAM)").size(12))
-                                .on_press(Message::PrivacyLockSession)
-                                .padding([6, 12]),
+                            button(
+                                text(t(
+                                    "Lock session (clears RAM)",
+                                    "Blocca sessione (azzera RAM)",
+                                ))
+                                .size(12),
+                            )
+                            .on_press(Message::PrivacyLockSession)
+                            .padding([6, 12]),
                         );
                     } else {
                         action_row = action_row.push(
-                            button(text("Sblocca sessione").size(12))
+                            button(text(t("Unlock session", "Sblocca sessione")).size(12))
                                 .on_press(Message::PrivacyUnlockSession)
                                 .padding([6, 12]),
                         );
@@ -4602,9 +5070,9 @@ impl CachyAllApp {
                         .push(
                             button(
                                 text(if self.privacy_show_change_master {
-                                    "Chiudi cambio Master"
+                                    t("Close Master change", "Chiudi cambio Master")
                                 } else {
-                                    "Cambia Master"
+                                    t("Change Master", "Cambia Master")
                                 })
                                 .size(12),
                             )
@@ -4612,7 +5080,7 @@ impl CachyAllApp {
                             .padding([6, 12]),
                         )
                         .push(
-                            button(text("Elimina Master").size(12))
+                            button(text(t("Delete Master", "Elimina Master")).size(12))
                                 .on_press(Message::PrivacyRequestResetMaster)
                                 .padding([6, 12]),
                         );
@@ -4622,7 +5090,7 @@ impl CachyAllApp {
                 if has_master {
                     tab_body = tab_body.push(
                         row![
-                            text(self.lang().t("Blocco automatico:", "Automatic lock:"))
+                            text(t("Automatic lock:", "Blocco automatico:"))
                                 .size(13)
                                 .width(Length::Fixed(160.0)),
                             pick_list(
@@ -4632,9 +5100,9 @@ impl CachyAllApp {
                             )
                             .padding([5, 10]),
                             checkbox(
-                                self.lang().t(
-                                    "Anche quando blocchi lo schermo",
-                                    "Also when you lock the screen"
+                                t(
+                                    "Also when you lock the screen",
+                                    "Anche quando blocchi lo schermo"
                                 ),
                                 self.settings.vault_lock_with_screen
                             )
@@ -4653,11 +5121,12 @@ impl CachyAllApp {
                         .filter(|v| !v.uses_file_password)
                         .count();
                     let reset_msg = if master_vault_count > 0 {
-                        format!(
+                        tr!(
+                            "Warning: there are {master_vault_count} files in the Vault protected with the Master. Deleting the Master first unlocks and restores them all, and turns Privacy off.",
                             "Attenzione: ci sono {master_vault_count} file nel Vault protetti con la Master. Eliminando la Master verranno prima sbloccati e ripristinati tutti, e la Privacy verrà disattivata."
                         )
                     } else {
-                        "Confermi di voler eliminare la Master Passphrase? La modalità Privacy verrà disattivata e potrai impostarne una nuova da zero in futuro.".into()
+                        t("Do you really want to delete the Master Passphrase? Privacy mode is turned off, and you can set a new one from scratch later.", "Confermi di voler eliminare la Master Passphrase? La modalità Privacy verrà disattivata e potrai impostarne una nuova da zero in futuro.").into()
                     };
                     tab_body = tab_body.push(
                         container(
@@ -4668,9 +5137,15 @@ impl CachyAllApp {
                                 row![
                                     button(
                                         text(if master_vault_count > 0 {
-                                            "Sblocca Vault ed elimina Master"
+                                            t(
+                                                "Unlock the Vault and delete the Master",
+                                                "Sblocca Vault ed elimina Master",
+                                            )
                                         } else {
-                                            "Conferma elimina Master"
+                                            t(
+                                                "Confirm: delete the Master",
+                                                "Conferma elimina Master",
+                                            )
                                         })
                                         .size(12),
                                     )
@@ -4678,7 +5153,7 @@ impl CachyAllApp {
                                         unlock_all: master_vault_count > 0
                                     })
                                     .padding([6, 12]),
-                                    button(text("Annulla").size(12))
+                                    button(text(t("Cancel", "Annulla")).size(12))
                                         .on_press(Message::PrivacyCancelResetMaster)
                                         .padding([6, 10]),
                                 ]
@@ -4696,42 +5171,42 @@ impl CachyAllApp {
                     tab_body = tab_body.push(
                         container(
                             column![
-                                text("Cambia Master Passphrase (tutti i file nel Vault protetti con Master verranno ri-cifrati automaticamente):")
+                                text(t("Change the Master Passphrase (all the Vault files protected with it are re-encrypted automatically):", "Cambia Master Passphrase (tutti i file nel Vault protetti con Master verranno ri-cifrati automaticamente):"))
                                     .size(12)
                                     .color(Color::from_rgb(0.75, 0.85, 0.95)),
                                 row![
-                                    text("Passphrase attuale:")
+                                    text(t("Current passphrase:", "Passphrase attuale:"))
                                         .size(12)
                                         .width(Length::Fixed(150.0)),
-                                    text_input("Master attuale...", &self.privacy_change_current_input)
+                                    text_input(t("Current Master...", "Master attuale..."), &self.privacy_change_current_input)
                                         .secure(true)
                                         .on_input(Message::PrivacyChangeCurrentChanged)
                                         .padding(6),
-                                    button(text("Carica file chiave...").size(11))
+                                    button(text(t("Load key file...", "Carica file chiave...")).size(11))
                                         .on_press(Message::PrivacyPickKeyfile(KeyfileTarget::ChangeCurrent))
                                         .padding([5, 9]),
                                 ]
                                 .spacing(8)
                                 .align_y(Alignment::Center),
                                 row![
-                                    text("Nuova passphrase:")
+                                    text(t("New passphrase:", "Nuova passphrase:"))
                                         .size(12)
                                         .width(Length::Fixed(150.0)),
-                                    text_input("Nuova Master...", &self.privacy_change_new_input)
+                                    text_input(t("New Master...", "Nuova Master..."), &self.privacy_change_new_input)
                                         .secure(true)
                                         .on_input(Message::PrivacyChangeNewChanged)
                                         .padding(6),
-                                    button(text("Carica file chiave...").size(11))
+                                    button(text(t("Load key file...", "Carica file chiave...")).size(11))
                                         .on_press(Message::PrivacyPickKeyfile(KeyfileTarget::ChangeNew))
                                         .padding([5, 9]),
                                 ]
                                 .spacing(8)
                                 .align_y(Alignment::Center),
                                 row![
-                                    text("Conferma nuova:")
+                                    text(t("Confirm new:", "Conferma nuova:"))
                                         .size(12)
                                         .width(Length::Fixed(150.0)),
-                                    text_input("Ripeti nuova Master...", &self.privacy_change_confirm_input)
+                                    text_input(t("Repeat the new Master...", "Ripeti nuova Master..."), &self.privacy_change_confirm_input)
                                         .secure(true)
                                         .on_input(Message::PrivacyChangeConfirmChanged)
                                         .on_submit(Message::PrivacySubmitChangeMaster)
@@ -4740,10 +5215,10 @@ impl CachyAllApp {
                                 .spacing(8)
                                 .align_y(Alignment::Center),
                                 row![
-                                    button(text("Salva nuova Master Passphrase").size(12))
+                                    button(text(t("Save the new Master Passphrase", "Salva nuova Master Passphrase")).size(12))
                                         .on_press(Message::PrivacySubmitChangeMaster)
                                         .padding([6, 12]),
-                                    button(text("Annulla").size(12))
+                                    button(text(t("Cancel", "Annulla")).size(12))
                                         .on_press(Message::PrivacyToggleChangeMaster)
                                         .padding([6, 10]),
                                 ]
@@ -4761,20 +5236,19 @@ impl CachyAllApp {
                     tab_body = tab_body.push(
                         container(
                             column![
-                                text(format!(
-                                    "Ci sono {} elementi bloccati nel Vault. Come vuoi procedere disattivando la modalità Privacy?",
+                                text(tr!("There are {} locked items in the Vault. What should happen to them when Privacy mode is turned off?", "Ci sono {} elementi bloccati nel Vault. Come vuoi procedere disattivando la modalità Privacy?",
                                     self.vault_items.len()
                                 ))
                                 .size(13)
                                 .color(Color::from_rgb(1.0, 0.78, 0.45)),
                                 row![
-                                    button(text("Sblocca e ripristina tutto (con Master)").size(12))
+                                    button(text(t("Unlock and restore everything (with the Master)", "Sblocca e ripristina tutto (con Master)")).size(12))
                                         .on_press(Message::PrivacyConfirmDisable { unlock_all: true })
                                         .padding([6, 12]),
-                                    button(text("Conserva i Vault bloccati").size(12))
+                                    button(text(t("Keep them locked", "Conserva i Vault bloccati")).size(12))
                                         .on_press(Message::PrivacyConfirmDisable { unlock_all: false })
                                         .padding([6, 12]),
-                                    button(text("Annulla").size(12))
+                                    button(text(t("Cancel", "Annulla")).size(12))
                                         .on_press(Message::PrivacyCancelDisable)
                                         .padding([6, 10]),
                                 ]
@@ -4790,10 +5264,14 @@ impl CachyAllApp {
 
                 tab_body = tab_body.push(
                     text(
-                        "• A1 (Discreto): maschera nomi in UI e notifiche KDE; ripristina il nome reale al completamento.\n\
+                        t("• A1 (Discreet): hides the names in the interface and in notifications; the real name is back once finished.\n\
+                         • A2 (Name Vault): finished files stay anonymous (ca_*.dat) until you unlock them in the Vault tab.\n\
+                         • B (Total Privacy): also encrypts the content with AES-256-GCM (.cachyvault), using the Master Passphrase (or a .txt file) or a dedicated password for each file.\n\
+                         • Security: the passphrase is never saved to disk; the key only stays in RAM until 'Lock session' or 'Quit'.",
+"• A1 (Discreto): maschera nomi in UI e notifiche KDE; ripristina il nome reale al completamento.\n\
                          • A2 (Vault Nomi): i file completati restano anonimi (ca_*.dat) finché non li sblocchi dal tab Vault.\n\
                          • B (Total Privacy): cifra anche il contenuto in streaming AES-256-GCM (.cachyvault), con Master Passphrase (o file .txt) oppure password dedicata per singolo file.\n\
-                         • Sicurezza: la passphrase non viene mai salvata su disco; la chiave resta solo in RAM fino a 'Blocca sessione' o 'Esci'."
+                         • Sicurezza: la passphrase non viene mai salvata su disco; la chiave resta solo in RAM fino a 'Blocca sessione' o 'Esci'.")
                     )
                     .size(11)
                     .color(Color::from_rgb(0.62, 0.68, 0.76)),
@@ -4803,7 +5281,7 @@ impl CachyAllApp {
                 tab_body = tab_body
                     .push(
                         row![
-                            text(self.lang().t("Lingua / Language:", "Language / Lingua:"))
+                            text(t("Language:", "Lingua:"))
                                 .size(13)
                                 .width(Length::Fixed(190.0)),
                             pick_list(
@@ -4818,7 +5296,7 @@ impl CachyAllApp {
                     )
                     .push(
                         row![
-                            text(self.lang().t("Tema interfaccia:", "Interface theme:"))
+                            text(t("Interface theme:", "Tema interfaccia:"))
                                 .size(13)
                                 .width(Length::Fixed(190.0)),
                             pick_list(
@@ -4832,25 +5310,24 @@ impl CachyAllApp {
                         .align_y(Alignment::Center),
                     )
                     .push(
-                        text(self.lang().t(
-                            "Privacy: CachyAll non salva la cronologia dei download completati o annullati (solo parziali e in coda).",
-                            "Privacy: CachyAll stores zero history for completed or cancelled downloads (partials and queued only)."
-                        ))
+                        text(t("Privacy: CachyAll stores zero history for completed or cancelled downloads (partials and queued only).", "Privacy: CachyAll non salva la cronologia dei download completati o annullati (solo parziali e in coda)."))
                         .size(12)
                         .color(Color::from_rgb(0.6, 0.65, 0.72)),
                     )
                     .push(
-                        text(self.lang().t(
-                            "Avvio: nessun autostart al boot. Chiudere con X riduce nella tray KDE; 'Esci' arresta anche il daemon.",
-                            "Lifecycle: no boot autostart. Closing with X minimizes to KDE tray; 'Quit' also stops the daemon."
-                        ))
+                        text(t("Lifecycle: no boot autostart. Closing with X minimizes to KDE tray; 'Quit' also stops the daemon.", "Avvio: nessun autostart al boot. Chiudere con X riduce nella tray KDE; 'Esci' arresta anche il daemon."))
                         .size(12)
                         .color(Color::from_rgb(0.6, 0.65, 0.72)),
                     )
                     .push(
-                        text(format!(
-                            "Diagnostica: yt-dlp ({})  •  ffmpeg ({})",
-                            self.ytdlp_version_label, self.ffmpeg_version_label
+                        text(tr!("Diagnostics: yt-dlp ({})  •  ffmpeg ({})  •  {}", "Diagnostica: yt-dlp ({})  •  ffmpeg ({})  •  {}",
+                            self.ytdlp_version_label,
+                            self.ffmpeg_version_label,
+                            if cachyall_core::sandbox::is_available() {
+                                t("sandbox active", "isolamento attivo")
+                            } else {
+                                t("no sandbox support in this kernel", "isolamento non disponibile in questo kernel")
+                            }
                         ))
                         .size(12)
                         .color(Color::from_rgb(0.55, 0.85, 0.75)),
@@ -4860,17 +5337,11 @@ impl CachyAllApp {
                 let snippet = mcp_config_snippet();
                 tab_body = tab_body
                     .push(
-                        text(self.lang().t(
-                            "Ponte AI nativo via Model Context Protocol (MCP stdio — 0 MB di RAM a riposo).",
-                            "Native AI bridge via Model Context Protocol (MCP stdio — 0 MB RAM when idle)."
-                        ))
+                        text(t("Native AI bridge via Model Context Protocol (MCP stdio — 0 MB RAM when idle).", "Ponte AI nativo via Model Context Protocol (MCP stdio — 0 MB di RAM a riposo)."))
                         .size(13),
                     )
                     .push(
-                        text(self.lang().t(
-                            "Incolla questa configurazione nel tuo client AI (Antigravity, Claude Desktop, Cursor, Gemini CLI, Claude Code):",
-                            "Paste this configuration into your AI client (Antigravity, Claude Desktop, Cursor, Gemini CLI, Claude Code):"
-                        ))
+                        text(t("Paste this configuration into your AI client (Antigravity, Claude Desktop, Cursor, Gemini CLI, Claude Code):", "Incolla questa configurazione nel tuo client AI (Antigravity, Claude Desktop, Cursor, Gemini CLI, Claude Code):"))
                         .size(12)
                         .color(Color::from_rgb(0.65, 0.72, 0.8)),
                     )
@@ -4883,18 +5354,12 @@ impl CachyAllApp {
                     .push(
                         row![
                             button(
-                                text(self.lang().t(
-                                    "Copia configurazione JSON",
-                                    "Copy JSON configuration"
-                                ))
+                                text(t("Copy JSON configuration", "Copia configurazione JSON"))
                                 .size(13)
                             )
                             .on_press(Message::CopyMcpConfig)
                             .padding([6, 14]),
-                            text(self.lang().t(
-                                "Tool esposti: list_downloads, add_download, grab_links, pause/resume/cancel, set_speed_limit",
-                                "Exposed tools: list_downloads, add_download, grab_links, pause/resume/cancel, set_speed_limit"
-                            ))
+                            text(t("Exposed tools: list_downloads, add_download, grab_links, pause/resume/cancel, set_speed_limit", "Tool esposti: list_downloads, add_download, grab_links, pause/resume/cancel, set_speed_limit"))
                             .size(11)
                             .color(Color::from_rgb(0.6, 0.65, 0.72)),
                         ]
@@ -4906,10 +5371,10 @@ impl CachyAllApp {
 
         let footer = row![
             Space::with_width(Length::Fill),
-            button(text("Annulla").size(13))
+            button(text(t("Cancel", "Annulla")).size(13))
                 .on_press(Message::CloseSettings)
                 .padding([7, 14]),
-            button(text("Salva impostazioni").size(13))
+            button(text(t("Save settings", "Salva impostazioni")).size(13))
                 .on_press(Message::SaveSettings)
                 .padding([7, 16]),
         ]
@@ -4941,16 +5406,16 @@ impl CachyAllApp {
         };
 
         let status_label = match dl.status {
-            DownloadStatus::Queued => "In coda",
-            DownloadStatus::Probing => "Verifica...",
-            DownloadStatus::Downloading => "In scaricamento",
-            DownloadStatus::Paused => "In pausa",
-            DownloadStatus::Finalizing => "Finalizzazione / merge...",
-            DownloadStatus::Completed => "Completato",
-            DownloadStatus::Error => "Errore",
-            DownloadStatus::LinkExpired => "Link scaduto",
-            DownloadStatus::WaitingVault => "In attesa del vault",
-            DownloadStatus::WaitingNetwork => "In attesa della rete",
+            DownloadStatus::Queued => t("Queued", "In coda"),
+            DownloadStatus::Probing => t("Checking...", "Verifica..."),
+            DownloadStatus::Downloading => t("Downloading", "In scaricamento"),
+            DownloadStatus::Paused => t("Paused", "In pausa"),
+            DownloadStatus::Finalizing => t("Finishing / merging...", "Finalizzazione / merge..."),
+            DownloadStatus::Completed => t("Completed", "Completato"),
+            DownloadStatus::Error => t("Error", "Errore"),
+            DownloadStatus::LinkExpired => t("Link expired", "Link scaduto"),
+            DownloadStatus::WaitingVault => t("Waiting for the vault", "In attesa del vault"),
+            DownloadStatus::WaitingNetwork => t("Waiting for the network", "In attesa della rete"),
         };
 
         let size_str = match dl.total_size {
@@ -4962,13 +5427,19 @@ impl CachyAllApp {
             ),
             None => format_bytes(dl.downloaded_bytes),
         };
+        let size_str = match dl.files {
+            Some(n) => tr!("{n} files  •  {size_str}", "{n} file  •  {size_str}"),
+            None => size_str,
+        };
 
         let speed_eta = if dl.status == DownloadStatus::Downloading {
             let eta = dl
                 .eta_secs
                 .map(format_duration)
                 .unwrap_or_else(|| "--".into());
-            if dl.kind == DownloadKind::Media {
+            if dl.files.is_some() {
+                format!("{}/s  •  gallery-dl", format_bytes(dl.speed_bps))
+            } else if dl.kind == DownloadKind::Media {
                 format!(
                     "{}/s  •  ETA {}  •  yt-dlp",
                     format_bytes(dl.speed_bps),
@@ -4976,10 +5447,14 @@ impl CachyAllApp {
                 )
             } else {
                 format!(
-                    "{}/s  •  ETA {}  •  {} conn",
+                    "{}/s  •  ETA {}  •  {} conn{}",
                     format_bytes(dl.speed_bps),
                     eta,
-                    dl.active_chunks.max(1)
+                    dl.active_chunks.max(1),
+                    match dl.servers {
+                        0 | 1 => String::new(),
+                        n => tr!(" / {n} servers", " / {n} server"),
+                    }
                 )
             }
         } else {
@@ -5003,18 +5478,14 @@ impl CachyAllApp {
         match dl.status {
             DownloadStatus::Downloading | DownloadStatus::Queued | DownloadStatus::Probing => {
                 actions = actions.push(
-                    button(text("Pausa").size(12))
+                    button(text(t("Pause", "Pausa")).size(12))
                         .on_press(Message::PauseDownload(dl.id))
                         .padding([5, 10]),
                 );
                 if let Some(mount) = &dl.vault_mount {
                     actions = actions.push(
                         button(
-                            text(
-                                self.lang()
-                                    .t("Pausa e libera il vault", "Pause and free the vault"),
-                            )
-                            .size(12),
+                            text(t("Pause and free the vault", "Pausa e libera il vault")).size(12),
                         )
                         .on_press(Message::ReleaseVault(mount.clone()))
                         .padding([5, 10]),
@@ -5026,9 +5497,9 @@ impl CachyAllApp {
             | DownloadStatus::WaitingVault
             | DownloadStatus::WaitingNetwork => {
                 let label = if dl.checksum_failed {
-                    self.lang().t("Scarica di nuovo", "Download again")
+                    t("Download again", "Scarica di nuovo")
                 } else {
-                    "Riprendi"
+                    t("Resume", "Riprendi")
                 };
                 actions = actions.push(
                     button(text(label).size(12))
@@ -5037,7 +5508,7 @@ impl CachyAllApp {
                 );
                 if dl.checksum_failed {
                     actions = actions.push(
-                        button(text(self.lang().t("Tieni comunque", "Keep anyway")).size(12))
+                        button(text(t("Keep anyway", "Tieni comunque")).size(12))
                             .on_press(Message::KeepDespiteChecksum(dl.id))
                             .padding([5, 10]),
                     );
@@ -5045,7 +5516,7 @@ impl CachyAllApp {
             }
             DownloadStatus::LinkExpired => {
                 actions = actions.push(
-                    button(text("Aggiorna link").size(12))
+                    button(text(t("Update link", "Aggiorna link")).size(12))
                         .on_press(Message::OpenUpdateLinkModal(dl.id, dl.filename.clone()))
                         .padding([5, 10]),
                 );
@@ -5053,14 +5524,33 @@ impl CachyAllApp {
             _ => {}
         }
 
+        let is_masked =
+            self.settings.privacy.mode != PrivacyMode::Off && !self.privacy_reveal_names;
+        if dl.kind == DownloadKind::Http
+            && dl.vault_mount.is_none()
+            && !is_masked
+            && !dl.checksum_failed
+            && matches!(
+                dl.status,
+                DownloadStatus::Downloading | DownloadStatus::Paused
+            )
+            && cachyall_core::watch::is_playable(&dl.filename)
+        {
+            actions = actions.push(
+                button(text(t("Watch", "Guarda")).size(12))
+                    .on_press(Message::Watch(dl.id))
+                    .padding([5, 10]),
+            );
+        }
+
         actions = actions
             .push(
-                button(text(self.lang().t("Copia URL", "Copy URL")).size(12))
+                button(text(t("Copy URL", "Copia URL")).size(12))
                     .on_press(Message::CopyDownloadUrl(dl.url.clone()))
                     .padding([5, 9]),
             )
             .push(
-                button(text(self.lang().t("Annulla", "Cancel")).size(12))
+                button(text(t("Cancel", "Annulla")).size(12))
                     .on_press(Message::CancelDownload(dl.id))
                     .padding([5, 10]),
             );
@@ -5076,11 +5566,9 @@ impl CachyAllApp {
             String::new()
         };
 
-        let is_masked =
-            self.settings.privacy.mode != PrivacyMode::Off && !self.privacy_reveal_names;
         let display_filename = if is_masked {
             let short = &dl.id.to_string()[..6];
-            format!("Elemento #{short}")
+            tr!("Item #{short}", "Elemento #{short}")
         } else {
             dl.filename.clone()
         };
@@ -5107,9 +5595,12 @@ impl CachyAllApp {
                     .size(12)
                     .color(Color::from_rgb(0.55, 0.85, 0.95)),
             ],
-            text(format!("Destinazione: {display_dest}"))
-                .size(11)
-                .color(Color::from_rgb(0.55, 0.58, 0.64)),
+            text(tr!(
+                "Destination: {display_dest}",
+                "Destinazione: {display_dest}"
+            ))
+            .size(11)
+            .color(Color::from_rgb(0.55, 0.58, 0.64)),
         ]
         .spacing(6);
 
@@ -5127,9 +5618,9 @@ impl CachyAllApp {
             card_col = card_col.push(
                 row![
                     text_input(
-                        self.lang().t(
-                            "Password dedicata del file...",
-                            "Dedicated file password..."
+                        t(
+                            "Dedicated file password...",
+                            "Password dedicata del file..."
                         ),
                         pw_val
                     )
@@ -5138,11 +5629,9 @@ impl CachyAllApp {
                     .on_submit(Message::DownloadPasswordSubmit(id))
                     .width(Length::Fixed(240.0))
                     .padding(5),
-                    button(
-                        text(self.lang().t("Conferma e riprendi", "Confirm and resume")).size(12)
-                    )
-                    .on_press(Message::DownloadPasswordSubmit(id))
-                    .padding([5, 10]),
+                    button(text(t("Confirm and resume", "Conferma e riprendi")).size(12))
+                        .on_press(Message::DownloadPasswordSubmit(id))
+                        .padding([5, 10]),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -5163,27 +5652,20 @@ impl CachyAllApp {
     }
 
     fn vpn_auto_label(&self) -> String {
-        self.lang().t("Automatica", "Automatic").to_string()
+        t("Automatic", "Automatica").to_string()
     }
 
     /// Network rules, saved as soon as they are changed.
     fn view_network_rules(&self) -> Element<'_, Message> {
-        let l = self.lang();
         let mut rules = column![
             checkbox(
-                l.t(
-                    "Metti in attesa i download se la connessione è a consumo (hotspot, rete mobile)",
-                    "Hold downloads while the connection is metered (hotspot, mobile data)",
-                ),
+                t("Hold downloads while the connection is metered (hotspot, mobile data)", "Metti in attesa i download se la connessione è a consumo (hotspot, rete mobile)"),
                 self.settings.pause_on_metered,
             )
             .size(15)
             .on_toggle(Message::PauseOnMeteredToggled),
             checkbox(
-                l.t(
-                    "Scarica solo con la VPN attiva",
-                    "Download only while a VPN is active"
-                ),
+                t("Download only while a VPN is active", "Scarica solo con la VPN attiva"),
                 self.settings.vpn_only,
             )
             .size(15)
@@ -5202,14 +5684,14 @@ impl CachyAllApp {
                 choices.push(name.clone());
             }
             let (status, color) = match cachyall_core::network::active_vpn(chosen.as_deref()) {
-                Some(t) => (
-                    format!("{} {}", l.t("VPN attiva:", "VPN active:"), t.interface),
+                Some(tunnel) => (
+                    format!("{} {}", t("VPN active:", "VPN attiva:"), tunnel.interface),
                     Color::from_rgb(0.45, 0.9, 0.7),
                 ),
                 None => (
-                    l.t(
-                        "Nessuna VPN attiva: i download aspettano",
+                    t(
                         "No active VPN: downloads are on hold",
+                        "Nessuna VPN attiva: i download aspettano",
                     )
                     .to_string(),
                     Color::from_rgb(1.0, 0.72, 0.42),
@@ -5217,7 +5699,7 @@ impl CachyAllApp {
             };
             rules = rules.push(
                 row![
-                    text(l.t("Interfaccia VPN:", "VPN interface:"))
+                    text(t("VPN interface:", "Interfaccia VPN:"))
                         .size(13)
                         .width(Length::Fixed(190.0)),
                     pick_list(
@@ -5235,14 +5717,101 @@ impl CachyAllApp {
         rules.into()
     }
 
+    /// Asks where to save a whole blog or gallery.
+    fn confirm_gallery(&mut self, url: String) {
+        self.has_gallery_dl = gallery::version().is_some();
+        let url = gallery::gallery_url(&url).unwrap_or(url);
+        let filename = gallery::gallery_name(&url);
+        let dest_dir = cachyall_core::config::suggest_dest_dir(
+            &filename,
+            true,
+            Some(MediaMode::Gallery),
+            &self.settings,
+        );
+        self.confirm_now(ConfirmDraft {
+            is_media: true,
+            media_mode: MediaModeChoice::Gallery,
+            ..ConfirmDraft::new(url, filename, dest_dir.to_string_lossy().into_owned())
+        });
+    }
+
+    fn set_follow_url(&mut self, url: String) {
+        if gallery::gallery_url(&url).is_some() {
+            self.follow_media_mode = MediaModeChoice::Gallery;
+        } else if self.follow_media_mode == MediaModeChoice::Gallery
+            && cachyall_core::ytdlp::is_media_url(&url)
+        {
+            self.follow_media_mode = MediaModeChoice::VideoAudio;
+            self.follow_format = "mp4".into();
+        }
+        self.follow_url = url;
+    }
+
+    /// Gives a readable name to a video or audio file, with the help of the page it comes from.
+    fn name_after_page(&self, item: &mut GrabbedLink, order: usize) {
+        let Some((orders, page)) = self
+            .grabber_pages_of_origin
+            .iter()
+            .find(|(orders, _)| orders.contains(&order))
+        else {
+            return;
+        };
+        let is_stream = cachyall_core::ytdlp::is_stream_url(&item.url);
+        let (stem, ext) = match item.filename.rsplit_once('.') {
+            Some((stem, ext)) if cachyall_core::watch::is_playable(&item.filename) => {
+                (stem.to_string(), format!(".{ext}"))
+            }
+            _ if is_stream => (String::new(), String::new()),
+            _ => return,
+        };
+        let title = page.page_title.as_deref();
+        let base = if page.titled && title.is_some_and(|t| !t.trim().is_empty()) {
+            cachyall_core::engine::filename_from_title(title.unwrap_or_default())
+        } else {
+            // The address may have changed after a redirect
+            let asked = page.urls.get(order - orders.start);
+            let label = asked.and_then(|u| page.labels.get(u)).map(String::as_str);
+            let url = asked.map_or(item.url.as_str(), String::as_str);
+            cachyall_core::names::media_name(&stem, url, label, title)
+        };
+        if base.is_empty() {
+            return;
+        }
+        // yt-dlp adds the extension by itself
+        let ext = if item.is_media { String::new() } else { ext };
+        let mut name = format!("{base}{ext}");
+        let mut n = 2;
+        while self.grabber_items.iter().any(|i| i.filename == name) {
+            name = format!("{base} ({n}){ext}");
+            n += 1;
+        }
+        item.filename = name;
+    }
+
     /// Adds links to the ones being analysed.
     fn analyze_links(&mut self, urls: Vec<String>) -> Task<Message> {
+        let plain = |url| (url, DownloadHeaders::default());
+        self.analyze_links_with(urls.into_iter().map(plain).collect(), None)
+    }
+
+    fn analyze_links_with(
+        &mut self,
+        links: Vec<(String, DownloadHeaders)>,
+        page: Option<GrabRequest>,
+    ) -> Task<Message> {
         if !self.is_analyzing() {
             (self.grabber_done, self.grabber_total) = (0, 0);
+            self.grabber_pages = 0;
+            self.grabber_pages_of_origin.clear();
         }
-        self.grabber_total += urls.len();
-        for url in urls {
-            self.grabber_queue.push_back((self.grabber_next_order, url));
+        self.grabber_total += links.len();
+        if let Some(page) = page {
+            let orders = self.grabber_next_order..self.grabber_next_order + links.len();
+            self.grabber_pages_of_origin.push((orders, page));
+        }
+        for (url, headers) in links {
+            self.grabber_queue
+                .push_back((self.grabber_next_order, url, headers));
             self.grabber_next_order += 1;
         }
         self.analyze_next()
@@ -5257,7 +5826,7 @@ impl CachyAllApp {
         const PARALLEL: usize = 8;
         let mut tasks = Vec::new();
         while self.grabber_running < PARALLEL
-            && let Some((order, url)) = self.grabber_queue.pop_front()
+            && let Some((order, url, headers)) = self.grabber_queue.pop_front()
         {
             self.grabber_running += 1;
             let sock = self.paths.socket_path.clone();
@@ -5266,12 +5835,16 @@ impl CachyAllApp {
                 async move {
                     let request = IpcRequest::GrabLinks {
                         urls: vec![url],
-                        headers: DownloadHeaders::default(),
+                        headers,
                     };
                     match send_request(&sock, &request).await {
                         Ok(IpcResponse::Grabbed { items }) => Ok(items),
                         Ok(IpcResponse::Error { message }) => Err(message),
-                        Ok(_) => Err("Risposta inattesa dal daemon".into()),
+                        Ok(_) => Err(t(
+                            "Unexpected reply from the daemon",
+                            "Risposta inattesa dal daemon",
+                        )
+                        .into()),
                         Err(e) => Err(e.to_string()),
                     }
                 },
@@ -5315,71 +5888,100 @@ impl CachyAllApp {
         }
     }
 
+    /// Shows a confirmation the user has just asked for; the one that was open waits its turn.
+    fn confirm_now(&mut self, draft: ConfirmDraft) {
+        if let Some(open) = self.active_confirm.replace(draft) {
+            self.confirm_queue.push_front(open);
+        }
+        self.go_to(Screen::Confirm);
+    }
+
+    /// Adds a download sent by the browser to those to confirm.
     fn enqueue_confirmation(&mut self, conf: PendingConfirmation) {
+        let is_known = self
+            .active_confirm
+            .iter()
+            .chain(&self.confirm_queue)
+            .any(|d| d.request_id == Some(conf.request_id));
+        if is_known {
+            return;
+        }
+        self.confirm_queue.push_back(ConfirmDraft::from(conf));
         if self.active_confirm.is_none() {
-            let q_opts = quality_presets_from_probe(conf.media_probe.as_ref());
-            self.active_confirm = Some(ConfirmDraft {
-                request_id: Some(conf.request_id),
-                url: conf.url,
-                filename: conf.suggested_filename,
-                dest_dir: conf.dest_dir.to_string_lossy().into_owned(),
-                checksum: String::new(),
-                headers: conf.headers,
-                probe: conf.probe,
-                is_media: conf.is_media,
-                media_probe: conf.media_probe,
-                media_mode: MediaModeChoice::VideoAudio,
-                quality: best_quality_preset(),
-                quality_options: q_opts,
-                format: "mp4".into(),
-                sub_lang: SUB_LANG_PRESETS[0],
-                embed_metadata: true,
-                sponsorblock_remove: false,
-                clip_range: String::new(),
-                prefix_upload_date: false,
-                file_password: String::new(),
-            });
-            // Settings may have unsaved changes: the toolbar button is enough there
-            if self.screen != Screen::Settings {
-                self.go_to(Screen::Confirm);
-            }
-        } else {
-            let already = self.active_confirm.as_ref().and_then(|d| d.request_id)
-                == Some(conf.request_id)
-                || self
-                    .confirm_queue
-                    .iter()
-                    .any(|c| c.request_id == conf.request_id);
-            if !already {
-                self.confirm_queue.push_back(conf);
-            }
+            self.pop_next_confirmation();
+        }
+        // Settings may have unsaved changes: the toolbar button is enough there
+        if self.screen != Screen::Settings {
+            self.go_to(Screen::Confirm);
         }
     }
 
     fn pop_next_confirmation(&mut self) {
-        if let Some(conf) = self.confirm_queue.pop_front() {
-            let q_opts = quality_presets_from_probe(conf.media_probe.as_ref());
-            self.active_confirm = Some(ConfirmDraft {
-                request_id: Some(conf.request_id),
-                url: conf.url,
-                filename: conf.suggested_filename,
-                dest_dir: conf.dest_dir.to_string_lossy().into_owned(),
-                checksum: String::new(),
-                headers: conf.headers,
-                probe: conf.probe,
-                is_media: conf.is_media,
-                media_probe: conf.media_probe,
-                media_mode: MediaModeChoice::VideoAudio,
-                quality: best_quality_preset(),
-                quality_options: q_opts,
-                format: "mp4".into(),
-                sub_lang: SUB_LANG_PRESETS[0],
-                embed_metadata: true,
-                sponsorblock_remove: false,
-                clip_range: String::new(),
-                prefix_upload_date: false,
-                file_password: String::new(),
-            });
+        self.active_confirm = self.confirm_queue.pop_front();
+    }
+
+    fn take_queued(&mut self, key: Uuid) -> Option<ConfirmDraft> {
+        let at = self.confirm_queue.iter().position(|d| d.key == key)?;
+        self.confirm_queue.remove(at)
+    }
+
+    fn submit_draft(&self, draft: ConfirmDraft, start_immediately: bool) -> Task<Message> {
+        let (kind, media_options) = if draft.is_media {
+            (
+                DownloadKind::Media,
+                Some(MediaOptions {
+                    mode: draft.media_mode.to_core(),
+                    max_height: draft.quality.max_height,
+                    format: draft.format,
+                    sub_lang: if draft.media_mode.has_subtitles() {
+                        Some(draft.sub_lang.value.to_string())
+                    } else {
+                        None
+                    },
+                    embed_metadata: draft.embed_metadata,
+                    sponsorblock_remove: draft.sponsorblock_remove,
+                    clip_range: {
+                        let r = draft.clip_range.trim().to_string();
+                        if r.is_empty() { None } else { Some(r) }
+                    },
+                    prefix_upload_date: draft.prefix_upload_date,
+                    originals_only: draft.originals_only,
+                }),
+            )
+        } else {
+            (DownloadKind::Http, None)
+        };
+        let expected_checksum = if !draft.is_media && !draft.checksum.trim().is_empty() {
+            Some(draft.checksum.trim().to_string())
+        } else {
+            None
+        };
+        let params = AddDownloadParams {
+            url: draft.url,
+            filename: Some(draft.filename),
+            dest_dir: Some(PathBuf::from(draft.dest_dir)),
+            headers: draft.headers,
+            start_immediately,
+            probe: draft.probe,
+            confirmation_id: draft.request_id,
+            kind,
+            media_options,
+            expected_checksum,
+            file_password: {
+                if draft.file_password.is_empty() {
+                    None
+                } else {
+                    Some(draft.file_password)
+                }
+            },
+        };
+        self.send_ipc(IpcRequest::AddDownload { params })
+    }
+
+    fn dismiss_draft(&self, draft: &ConfirmDraft) -> Task<Message> {
+        match draft.request_id {
+            Some(request_id) => self.send_ipc(IpcRequest::DismissConfirmation { request_id }),
+            None => Task::none(),
         }
     }
 
@@ -5464,13 +6066,11 @@ impl CachyAllApp {
     }
 
     fn sync_tray_state(&mut self) {
-        let lang = self.lang();
         let window_open = self.window_id.is_some();
         let clipboard_watch = self.clipboard_watch;
-        let tooltip = self.build_tray_tooltip(lang);
+        let tooltip = self.build_tray_tooltip();
         self.last_tray_tooltip = tooltip.clone();
         self.tray_handle.update(move |tray| {
-            tray.lang = lang;
             tray.window_open = window_open;
             tray.clipboard_watch = clipboard_watch;
             tray.tooltip_desc = tooltip;
@@ -5509,8 +6109,7 @@ impl CachyAllApp {
     }
 
     fn sync_tray_tooltip(&mut self) {
-        let lang = self.lang();
-        let tooltip = self.build_tray_tooltip(lang);
+        let tooltip = self.build_tray_tooltip();
         if tooltip != self.last_tray_tooltip {
             self.last_tray_tooltip = tooltip.clone();
             self.tray_handle.update(move |tray| {
@@ -5519,14 +6118,13 @@ impl CachyAllApp {
         }
     }
 
-    fn build_tray_tooltip(&self, l: ResolvedLang) -> String {
+    fn build_tray_tooltip(&self) -> String {
         if self.downloads.is_empty() {
-            return l
-                .t(
-                    "In attesa — nessun download attivo",
-                    "Idle — no active downloads",
-                )
-                .to_string();
+            return t(
+                "Idle — no active downloads",
+                "In attesa — nessun download attivo",
+            )
+            .to_string();
         }
         let active = self
             .downloads
@@ -5556,23 +6154,23 @@ impl CachyAllApp {
             parts.push(format!(
                 "{} {}",
                 active,
-                l.t("in scaricamento", "downloading")
+                t("downloading", "in scaricamento")
             ));
             if self.total_speed_bps > 0 {
                 parts.push(format!("{}/s", format_bytes(self.total_speed_bps)));
             }
         }
         if queued > 0 {
-            parts.push(format!("{} {}", queued, l.t("in coda", "queued")));
+            parts.push(format!("{} {}", queued, t("queued", "in coda")));
         }
         if paused > 0 {
-            parts.push(format!("{} {}", paused, l.t("in pausa", "paused")));
+            parts.push(format!("{} {}", paused, t("paused", "in pausa")));
         }
         if parts.is_empty() {
             format!(
                 "{} {}",
                 self.downloads.len(),
-                l.t("download in lista", "downloads in list")
+                t("downloads in list", "download in lista")
             )
         } else {
             parts.join(" • ")

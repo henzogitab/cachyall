@@ -3,6 +3,8 @@ mod metered;
 
 use anyhow::{Context, Result};
 use cachyall_core::config::validate_http_url;
+use cachyall_core::i18n::t;
+use cachyall_core::tr;
 use cachyall_core::{
     AppPaths, DaemonEvent, DownloadEngine, DownloadHeaders, GuiAction, IpcRequest, IpcResponse,
     PendingConfirmation, PrivacyMode,
@@ -196,14 +198,17 @@ async fn follow_events(engine: Arc<DownloadEngine>) {
 fn news_text(source: &str, titles: &[String], started: bool, private: bool) -> (String, String) {
     let n = titles.len();
     let what = if n == 1 {
-        "1 novità".to_string()
+        t("1 new item", "1 novità").to_string()
     } else {
-        format!("{n} novità")
+        tr!("{n} new items", "{n} novità")
     };
     let then = if started {
-        "Download avviato"
+        t("Download started", "Download avviato")
     } else {
-        "In pausa: apri CachyAll e premi Riprendi per scaricare"
+        t(
+            "Paused: open CachyAll and press Resume to download",
+            "In pausa: apri CachyAll e premi Riprendi per scaricare",
+        )
     };
     if private {
         return (format!("CachyAll: {what}"), then.into());
@@ -329,7 +334,11 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
         }
         if n as u64 > MAX_IPC_LINE_BYTES {
             let resp = IpcResponse::Error {
-                message: "IPC request exceeds maximum allowed size".into(),
+                message: t(
+                    "IPC request exceeds maximum allowed size",
+                    "Richiesta troppo grande",
+                )
+                .into(),
             };
             let _ = write_json_line(&mut write_half, &resp).await;
             break;
@@ -454,7 +463,11 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                     }
                     Err(_) => {
                         return IpcResponse::Error {
-                            message: "Analisi media (yt-dlp) scaduta".into(),
+                            message: t(
+                                "Media analysis (yt-dlp) timed out",
+                                "Analisi media (yt-dlp) scaduta",
+                            )
+                            .into(),
                         };
                     }
                 }
@@ -470,7 +483,7 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                     message: e.to_string(),
                 },
                 Err(_) => IpcResponse::Error {
-                    message: "Probe timed out".into(),
+                    message: t("Probe timed out", "Analisi scaduta").into(),
                 },
             }
         }
@@ -491,7 +504,11 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                     message: e.to_string(),
                 },
                 Err(_) => IpcResponse::Error {
-                    message: "Analisi media (yt-dlp) scaduta".into(),
+                    message: t(
+                        "Media analysis (yt-dlp) timed out",
+                        "Analisi media (yt-dlp) scaduta",
+                    )
+                    .into(),
                 },
             }
         }
@@ -507,7 +524,7 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
             }
             if state.pending_confirmations.lock().await.len() >= MAX_PENDING_CONFIRMATIONS {
                 return IpcResponse::Error {
-                    message: "Coda conferme piena (max 50 elementi). Conferma o annulla i download in attesa.".into(),
+                    message: t("The confirmation queue is full (50 items at most). Confirm or cancel the waiting downloads.", "Coda conferme piena (max 50 elementi). Conferma o annulla i download in attesa.").into(),
                 };
             }
             let headers = DownloadHeaders {
@@ -531,8 +548,12 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                 let probe_title = media_probe
                     .as_ref()
                     .map(|m| m.title.clone())
-                    .filter(|t| !is_generic_media_title(t));
-                let tab_title = payload.page_title.filter(|s| !s.trim().is_empty());
+                    .filter(|t| !is_generic_media_title(t))
+                    .map(|t| cachyall_core::engine::filename_from_title(&t));
+                let tab_title = payload
+                    .page_title
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|t| cachyall_core::engine::filename_from_title(&t));
 
                 // For direct CDN stream URLs (.m3u8, .mpd, .mp4, .webm), yt-dlp only sees the CDN
                 // path (e.g. "master" or "240p.av1.mp4"), so always prefer the browser tab title
@@ -601,7 +622,12 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                 .filter(|s| !cachyall_core::engine::is_dynamic_script_name(s));
 
             // Prefer Brave's resolved filename from onDeterminingFilename (Content-Disposition)
+            // For a Metalink the browser only knows the name of the list of servers
+            let is_list = probe
+                .as_ref()
+                .is_some_and(|p| p.checksum.is_some() || !p.mirrors.is_empty());
             let suggested_filename = browser_name
+                .filter(|_| !is_list)
                 .or(probe_name)
                 .unwrap_or_else(|| cachyall_core::engine::filename_from_url(&payload.url));
 
@@ -623,6 +649,8 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                     etag: None,
                     last_modified: None,
                     content_type: None,
+                    mirrors: Vec::new(),
+                    checksum: None,
                 }),
                 (None, None) => None,
             };
@@ -802,9 +830,16 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
         {
             Ok(migrated) => IpcResponse::Ok {
                 message: Some(if migrated > 0 {
-                    format!("Master Passphrase aggiornata ({migrated} elementi Vault ri-cifrati)")
+                    tr!(
+                        "Master Passphrase updated ({migrated} Vault items re-encrypted)",
+                        "Master Passphrase aggiornata ({migrated} elementi Vault ri-cifrati)"
+                    )
                 } else {
-                    "Master Passphrase aggiornata con successo".into()
+                    t(
+                        "Master Passphrase updated",
+                        "Master Passphrase aggiornata con successo",
+                    )
+                    .into()
                 }),
             },
             Err(e) => IpcResponse::Error {
@@ -814,22 +849,29 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
         IpcRequest::ResetMasterPassphrase {
             current_passphrase,
             unlock_existing_vault,
-        } => match state
-            .engine
-            .reset_master_passphrase(current_passphrase, unlock_existing_vault)
-            .await
-        {
-            Ok(unlocked) => IpcResponse::Ok {
-                message: Some(if unlocked > 0 {
-                    format!("Master Passphrase eliminata ({unlocked} elementi Vault ripristinati)")
-                } else {
-                    "Master Passphrase eliminata: puoi impostarne una nuova quando vuoi".into()
-                }),
-            },
-            Err(e) => IpcResponse::Error {
-                message: e.to_string(),
-            },
-        },
+        } => {
+            match state
+                .engine
+                .reset_master_passphrase(current_passphrase, unlock_existing_vault)
+                .await
+            {
+                Ok(unlocked) => {
+                    IpcResponse::Ok {
+                        message: Some(if unlocked > 0 {
+                            tr!(
+                                "Master Passphrase deleted ({unlocked} Vault items restored)",
+                                "Master Passphrase eliminata ({unlocked} elementi Vault ripristinati)"
+                            )
+                        } else {
+                            t("Master Passphrase deleted: you can set a new one whenever you like", "Master Passphrase eliminata: puoi impostarne una nuova quando vuoi").into()
+                        }),
+                    }
+                }
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
         IpcRequest::UnlockPrivacySession { passphrase } => {
             match state.engine.unlock_privacy_session(passphrase).await {
                 Ok(()) => IpcResponse::Ok { message: None },
@@ -842,6 +884,9 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
             state.engine.lock_privacy_session().await;
             IpcResponse::Ok { message: None }
         }
+        IpcRequest::CheckFolders { dirs } => IpcResponse::Folders {
+            states: state.engine.check_folders(dirs).await,
+        },
         IpcRequest::ScreenLocked => {
             state.engine.screen_locked().await;
             IpcResponse::Ok { message: None }
@@ -866,6 +911,12 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                 .update_follow(id, interval_minutes, auto_download, paused),
         ),
         IpcRequest::RemoveFollow { id } => unit_reply(state.engine.remove_follow(id)),
+        IpcRequest::Watch { id } => match state.engine.watch(id).await {
+            Ok(url) => IpcResponse::Ok { message: Some(url) },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
         IpcRequest::CheckFollow { id } => unit_reply(state.engine.check_follow_now(id)),
         IpcRequest::OpenInGui { action } => {
             if state.gui_count.load(Ordering::SeqCst) > 0 {
@@ -933,6 +984,11 @@ fn is_direct_stream_url(url: &str) -> bool {
 
 fn is_generic_media_title(title: &str) -> bool {
     let t = title.trim().to_ascii_lowercase();
+    // `_tpl_.av1.mp4`: only the beginning counts
+    let t = match t.split_once('.') {
+        Some((start, _)) if !start.contains(' ') => start.to_string(),
+        _ => t,
+    };
     if t.is_empty() {
         return true;
     }
@@ -947,6 +1003,8 @@ fn is_generic_media_title(title: &str) -> bool {
             | "media"
             | "hls"
             | "dash"
+            | "tpl"
+            | "_tpl_"
     ) || t.starts_with("index-")
         || t.starts_with("master-")
         || t.starts_with("chunklist")
@@ -969,12 +1027,27 @@ mod tests {
     use super::news_text;
 
     #[test]
+    fn technical_names_are_not_titles() {
+        for name in [
+            "_TPL_.av1.mp4 2026-12-23 17:12",
+            "master",
+            "index-v1-a1",
+            "",
+        ] {
+            assert!(super::is_generic_media_title(name), "{name}");
+        }
+        for name in ["A nice video", "A video. Part 2", "Interview"] {
+            assert!(!super::is_generic_media_title(name), "{name}");
+        }
+    }
+
+    #[test]
     fn notifications_respect_privacy() {
         let titles: Vec<String> = (1..=5).map(|i| format!("Video {i}")).collect();
-        let (summary, body) = news_text("Canale", &titles, true, false);
-        assert_eq!(summary, "Canale: 5 novità");
+        let (summary, body) = news_text("Channel", &titles, true, false);
+        assert_eq!(summary, "Channel: 5 new items");
         assert!(body.contains("Video 3") && !body.contains("Video 4"));
-        let (summary, body) = news_text("Canale", &titles[..1], false, true);
-        assert!(!summary.contains("Canale") && !body.contains("Video"));
+        let (summary, body) = news_text("Channel", &titles[..1], false, true);
+        assert!(!summary.contains("Channel") && !body.contains("Video"));
     }
 }

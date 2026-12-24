@@ -97,17 +97,20 @@ function formatSize(bytes) {
     : ` · ${Math.round(bytes / 1024)} KB`;
 }
 
-function renderMedia(items) {
+function renderMedia(items, title) {
   $("media").hidden = items.length === 0;
   for (const item of items) {
     const row = document.createElement("li");
     const info = document.createElement("div");
     const name = document.createElement("span");
-    name.textContent = item.label;
-    name.title = item.url;
+    // The address of a video is rarely readable: it stays in the tooltip
+    name.textContent = title || item.label;
+    name.title = `${name.textContent}\n${item.url}`;
+    // The size of a stream is only the one of its index
+    const isStream = /^(HLS|DASH)/.test(item.kind);
     const detail = document.createElement("span");
     detail.className = "detail";
-    detail.textContent = item.kind + formatSize(item.size);
+    detail.textContent = item.kind + (isStream ? "" : formatSize(item.size));
     info.append(name, detail);
     const button = document.createElement("button");
     button.textContent = t("download");
@@ -126,12 +129,13 @@ function browserName() {
 }
 
 async function checkConnection() {
+  const { version } = chrome.runtime.getManifest();
   $("connection").textContent = t("checking");
   try {
     await ask("ping");
-    $("connection").textContent = `${t("connected")} · ${chrome.runtime.id}`;
+    $("connection").textContent = `${t("connected")} · ${version} · ${chrome.runtime.id}`;
   } catch (err) {
-    $("connection").textContent = `${t("notConnected")} · ${chrome.runtime.id}`;
+    $("connection").textContent = `${t("notConnected")} · ${version} · ${chrome.runtime.id}`;
     $("setupCommand").textContent = `cachyall setup-${browserName()}`;
     $("setupError").textContent = err.message;
     $("setup").hidden = false;
@@ -146,8 +150,17 @@ async function renderPage() {
   if (follow) showButton("followPage", t(follow), "follow");
   $("page").hidden = !(video || follow);
 
-  const { media, links } = await ask("tab_info");
-  renderMedia(media);
+  const { title, media, links, labels, pictures, gallery } = await ask("tab_info");
+  if (title === undefined) {
+    // This panel is read from the disk each time, the rest only when the extension is reloaded
+    showMessage(t("reloadExtension"), true);
+  }
+  if (gallery) {
+    showButton("grabGallery", t("grabGallery"), "gallery");
+    if (!follow) showButton("followPage", t("followGallery"), "follow");
+    $("page").hidden = false;
+  }
+  renderMedia(media, title);
   if (hostMatches(host, "youtube.com")) {
     // The other links are menus and channels, each with thousands of videos
     const here = new URL(tab.url).searchParams.get("v");
@@ -165,12 +178,23 @@ async function renderPage() {
   }
   const files = links.filter((u) => FILE_LINK.test(new URL(u).pathname));
   if (files.length > 0) {
-    showButton("grabFiles", t("grabFiles", files.length), "grab", { urls: files });
+    showButton("grabFiles", t("grabFiles", files.length), "grab", {
+      urls: files,
+      labels,
+      signedIn: true
+    });
+  }
+  if (pictures.length > 0) {
+    showButton("grabMedia", t("grabMedia", pictures.length), "grab", {
+      urls: pictures,
+      signedIn: true,
+      titled: true
+    });
   }
   if (links.length > files.length) {
-    showButton("grabAll", t("grabAll", links.length), "grab", { urls: links });
+    showButton("grabAll", t("grabAll", links.length), "grab", { urls: links, labels });
   }
-  if (links.length > 0) $("page").hidden = false;
+  if (links.length > 0 || pictures.length > 0) $("page").hidden = false;
 }
 
 $("enabled").addEventListener("change", () => save({ enabled: $("enabled").checked }));

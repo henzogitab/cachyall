@@ -1,4 +1,6 @@
+use crate::i18n::t;
 use crate::models::{CategoryRule, MediaMode, Settings};
+use crate::tr;
 use anyhow::{Result, bail};
 use directories::{BaseDirs, UserDirs};
 use std::os::unix::fs::PermissionsExt;
@@ -10,15 +12,19 @@ use url::Url;
 pub fn validate_http_url(raw: &str) -> Result<Url> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') {
-        bail!("URL non valido");
+        bail!(t("Invalid URL", "URL non valido"));
     }
-    let parsed = Url::parse(trimmed).map_err(|_| anyhow::anyhow!("URL non valido"))?;
+    let parsed =
+        Url::parse(trimmed).map_err(|_| anyhow::anyhow!(t("Invalid URL", "URL non valido")))?;
     match parsed.scheme() {
         "http" | "https" => {}
-        other => bail!("Schema URL non supportato: {other}"),
+        other => bail!(tr!(
+            "Unsupported URL scheme: {other}",
+            "Schema URL non supportato: {other}"
+        )),
     }
     if parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
-        bail!("URL privo di host valido");
+        bail!(t("URL without a valid host", "URL privo di host valido"));
     }
     Ok(parsed)
 }
@@ -68,12 +74,12 @@ impl AppPaths {
         let default_audio_dir = user
             .as_ref()
             .and_then(|u| u.audio_dir().map(PathBuf::from))
-            .unwrap_or_else(|| default_download_dir.join("Musica"));
+            .unwrap_or_else(|| default_download_dir.join("Music"));
 
         let default_document_dir = user
             .as_ref()
             .and_then(|u| u.document_dir().map(PathBuf::from))
-            .unwrap_or_else(|| default_download_dir.join("Documenti"));
+            .unwrap_or_else(|| default_download_dir.join("Documents"));
 
         Self {
             data_dir,
@@ -111,7 +117,7 @@ impl AppPaths {
                 dest_dir: None,
             },
             CategoryRule {
-                name: "Archivi".into(),
+                name: "Archives".into(),
                 extensions: vec!["zip", "tar", "gz", "tgz", "xz", "zst", "bz2", "7z", "rar"]
                     .into_iter()
                     .map(String::from)
@@ -119,7 +125,7 @@ impl AppPaths {
                 dest_dir: None,
             },
             CategoryRule {
-                name: "Documenti".into(),
+                name: "Documents".into(),
                 extensions: vec!["pdf", "doc", "docx", "xls", "xlsx", "epub", "odt"]
                     .into_iter()
                     .map(String::from)
@@ -145,6 +151,16 @@ pub fn suggest_dest_dir(
     media_mode: Option<MediaMode>,
     settings: &Settings,
 ) -> PathBuf {
+    if media_mode == Some(MediaMode::Gallery) {
+        return settings
+            .categories
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case("Images"))
+            .and_then(|c| c.dest_dir.clone())
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| Some(directories::UserDirs::new()?.picture_dir()?.to_path_buf()))
+            .unwrap_or_else(|| settings.default_download_dir.clone());
+    }
     if is_media {
         let target_cat = match media_mode {
             Some(MediaMode::AudioOnly) => "Audio",

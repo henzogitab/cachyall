@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const GOOD: &[u8] = b"contenuto del file";
-const BAD: &[u8] = b"contenuto corrotto";
+const GOOD: &[u8] = b"the right content";
+const BAD: &[u8] = b"corrupted content";
 
 fn sha256(data: &[u8]) -> String {
     cachyall_core::vault::hex_encode(ring::digest::digest(&ring::digest::SHA256, data).as_ref())
@@ -89,14 +89,16 @@ async fn add(e: &Env, url: String, original: Option<String>) -> uuid::Uuid {
         etag: None,
         last_modified: None,
         content_type: None,
+        mirrors: Vec::new(),
+        checksum: None,
     });
     e.engine
         .add_download(AddDownloadParams {
             url,
-            filename: Some("nome scelto da me.zip".into()),
+            filename: Some("name of my choice.zip".into()),
             dest_dir: Some(e.dl.clone()),
             headers: DownloadHeaders {
-                cookie: Some("sessione=segreta".into()),
+                cookie: Some("session=secret".into()),
                 ..Default::default()
             },
             start_immediately: true,
@@ -164,7 +166,7 @@ async fn published_checksum_is_verified_without_leaking_cookies() {
     for req in log.lock().unwrap().iter() {
         let path = req.split(' ').nth(1).unwrap().to_lowercase();
         if path.contains("sha") || path.contains("checksum") {
-            assert!(!req.contains("segreta"), "cookie sent: {req}");
+            assert!(!req.contains("secret"), "cookie sent: {req}");
         }
     }
     let _ = std::fs::remove_dir_all(&e.base);
@@ -176,7 +178,7 @@ async fn corrupted_file_can_be_downloaded_again_or_kept() {
     let (base, _) = server(files.clone()).await;
     let e = env();
     let mut rx = e.engine.subscribe();
-    let target = e.dl.join("nome scelto da me.zip");
+    let target = e.dl.join("name of my choice.zip");
     files.lock().unwrap().insert("/f.zip", BAD.into());
     files
         .lock()

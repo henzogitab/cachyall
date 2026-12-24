@@ -79,7 +79,7 @@
     }
   },
   "grabAll": {
-    "message": "Invia tutti i link ($P1$)",
+    "message": "Cerca file in tutti i link ($P1$)",
     "placeholders": {
       "p1": {
         "content": "$1"
@@ -175,5 +175,31 @@
         "content": "$1"
       }
     }
+  },
+  "grabMedia": {
+    "message": "Invia immagini e video ($P1$)",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "menuGallery": {
+    "message": "Scarica tutto il blog o la galleria"
+  },
+  "grabGallery": {
+    "message": "Scarica tutto il blog o la galleria"
+  },
+  "followGallery": {
+    "message": "Segui: scarica i nuovi post"
+  },
+  "sentGallery": {
+    "message": "Inviato: scegli la cartella nella finestra di CachyAll."
+  },
+  "noGallery": {
+    "message": "Qui non c'è un blog o una galleria: apri la pagina del blog."
+  },
+  "reloadExtension": {
+    "message": "L'estensione è stata aggiornata: ricaricala dalla pagina delle estensioni del browser."
   }
 }

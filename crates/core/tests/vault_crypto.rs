@@ -5,16 +5,16 @@ use cachyall_core::vault::{
 
 #[test]
 fn master_passphrase_and_metadata_roundtrip() {
-    let (salt, verifier, key) = init_master_passphrase("super-segreta-2026").unwrap();
-    let verified = verify_master_passphrase("super-segreta-2026", &salt, &verifier).unwrap();
+    let (salt, verifier, key) = init_master_passphrase("super-secret-2026").unwrap();
+    let verified = verify_master_passphrase("super-secret-2026", &salt, &verifier).unwrap();
     assert_eq!(key, verified);
 
     // Wrong passphrase must fail
-    assert!(verify_master_passphrase("password-errata", &salt, &verifier).is_err());
+    assert!(verify_master_passphrase("wrong-password", &salt, &verifier).is_err());
 
     // Metadata encryption roundtrip
     let meta = VaultMetadata {
-        original_filename: "documento_riservato_2026.pdf".into(),
+        original_filename: "confidential_document_2026.pdf".into(),
     };
     let (nonce_hex, cipher_hex) = encrypt_metadata(&key, &meta).unwrap();
     let decoded = decrypt_metadata(&key, &nonce_hex, &cipher_hex).unwrap();
@@ -22,7 +22,7 @@ fn master_passphrase_and_metadata_roundtrip() {
 
     // Wrong key must fail metadata decryption
     let wrong_salt: [u8; 16] = random_bytes().unwrap();
-    let wrong_key = derive_key("altra-password", &wrong_salt);
+    let wrong_key = derive_key("other-password", &wrong_salt);
     assert!(decrypt_metadata(&wrong_key, &nonce_hex, &cipher_hex).is_err());
 }
 
@@ -45,8 +45,8 @@ fn streaming_file_encryption_multichunk_and_tamper_detection() {
     std::fs::write(&plain_path, &payload).unwrap();
 
     let salt: [u8; 16] = random_bytes().unwrap();
-    let key = derive_key("chiave-per-file-123", &salt);
-    let wrong_key = derive_key("chiave-sbagliata", &salt);
+    let key = derive_key("key-for-file-123", &salt);
+    let wrong_key = derive_key("wrong-key", &salt);
 
     let enc_len = encrypt_file_streaming(&plain_path, &vault_path, &key, true, &salt).unwrap();
     assert_eq!(enc_len, payload.len() as u64);

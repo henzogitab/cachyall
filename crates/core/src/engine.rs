@@ -1,17 +1,25 @@
 use crate::config::{AppPaths, validate_http_url};
 use crate::db::Database;
 use crate::debrid;
+use crate::folders::{self, FolderState};
+use crate::gallery;
+use crate::i18n::{set_language, t};
 use crate::integrity;
+use crate::metalink::{self, MetalinkFile, Sources};
 use crate::models::{
     AddDownloadParams, ChunkState, ConflictPolicy, DaemonEvent, DebridConfig, DebridProvider,
     DownloadHeaders, DownloadKind, DownloadRecord, DownloadSnapshot, DownloadStatus, GrabbedLink,
-    PostQueueAction, PrivacyConfig, PrivacyMode, ProbeResult, ScheduleConfig, Settings,
-    VaultRecord, VaultSnapshot,
+    MediaMode, MediaOptions, PostQueueAction, PrivacyConfig, PrivacyMode, ProbeResult,
+    ScheduleConfig, Settings, VaultRecord, VaultSnapshot,
 };
 use crate::mounts::{self, MountRoot, MountWatcher};
 use crate::network;
+use crate::pieces::{Piece, Pieces, Playhead};
 use crate::throttle::BandwidthLimiter;
+use crate::tr;
 use crate::vault;
+use crate::vault_config;
+use crate::watch::{Session, WatchServer};
 use crate::ytdlp;
 use anyhow::{Context, Result, anyhow};
 use chrono::{Local, Timelike, Utc};
@@ -35,23 +43,53 @@ use uuid::Uuid;
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MIN_MULTI_CONN_SIZE: u64 = 512 * 1024; // 512 KiB
-const MIN_STEAL_BYTES: u64 = 512 * 1024; // Steal half of a chunk if >= 512 KiB remains
+/// Smaller files are not worth looking for other servers.
+const MIN_MIRRORED_SIZE: u64 = 20 * 1024 * 1024;
 const MAX_RETRY_ATTEMPTS: usize = 3;
 const RETRY_BACKOFF_SECS: [u64; 3] = [1, 3, 6];
 
-struct LiveMetrics {
-    downloaded: AtomicU64,
+pub(crate) struct LiveMetrics {
+    pub(crate) downloaded: AtomicU64,
     total_override: AtomicU64,
     active_chunks: AtomicU32,
     speed_bps: AtomicU64,
     cancel_flag: AtomicBool,
-    delete_on_cancel: AtomicBool,
+    pub(crate) delete_on_cancel: AtomicBool,
     cancel_tx: watch::Sender<bool>,
     /// A worker is still running, possibly winding down after a pause: do not start another one.
     running: AtomicBool,
+    /// All the bytes are in the partial file (which keeps its content even once moved).
+    pub(crate) completed: AtomicBool,
+    pub(crate) playhead: Playhead,
+    /// The parts arrive in any order.
+    multi_part: AtomicBool,
+    /// Files of a gallery, and what it is waiting for.
+    files: AtomicU32,
+    note: std::sync::Mutex<Option<String>>,
+    /// Parts of the running download, if it uses more than one connection.
+    pub(crate) pieces: std::sync::Mutex<Option<Arc<Pieces>>>,
 }
 
 impl LiveMetrics {
+    fn new(downloaded: u64, total: Option<u64>) -> Self {
+        Self {
+            downloaded: AtomicU64::new(downloaded),
+            total_override: AtomicU64::new(total.unwrap_or(0)),
+            active_chunks: AtomicU32::new(0),
+            speed_bps: AtomicU64::new(0),
+            cancel_flag: AtomicBool::new(false),
+            delete_on_cancel: AtomicBool::new(false),
+            cancel_tx: watch::channel(false).0,
+            running: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
+            playhead: Playhead::default(),
+            multi_part: AtomicBool::new(false),
+            files: AtomicU32::new(0),
+            note: std::sync::Mutex::new(None),
+            pieces: std::sync::Mutex::new(None),
+        }
+    }
+
     /// Completes when the worker has to stop.
     async fn cancelled(&self) {
         let mut rx = self.cancel_tx.subscribe();
@@ -70,6 +108,9 @@ struct DownloadEntry {
 
 /// LinkGrabber: links analysed at once, how many of them with yt-dlp, and for how long.
 const GRAB_PARALLEL: usize = 8;
+/// A server that sends nothing for this long is left, if there are others.
+const STALLED_MIRROR: Duration = Duration::from_secs(20);
+const METALINK_TIMEOUT: Duration = Duration::from_secs(8);
 const GRAB_MEDIA_PARALLEL: usize = 3;
 const GRAB_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const GRAB_MEDIA_TIMEOUT: Duration = Duration::from_secs(90);
@@ -93,6 +134,8 @@ pub struct DownloadEngine {
     /// Every encrypted mount point ever used: when nothing is mounted there it is a locked vault,
     /// not an ordinary folder.
     known_vault_mounts: std::sync::Mutex<HashSet<PathBuf>>,
+    /// Remote folders used as a destination, to recognize them when they are not mounted.
+    known_remote_mounts: std::sync::Mutex<HashSet<PathBuf>>,
     /// Mounts released on request: not touched again until they have been locked and reopened.
     released_mounts: std::sync::Mutex<HashSet<PathBuf>>,
     mounts_recheck: AtomicBool,
@@ -107,6 +150,10 @@ pub struct DownloadEngine {
     pub(crate) follow_notify: tokio::sync::Notify,
     pub(crate) follow_checking: AtomicBool,
     grab_media_slots: tokio::sync::Semaphore,
+    /// Started the first time something is watched.
+    watch_server: tokio::sync::OnceCell<Arc<WatchServer>>,
+    /// Private folder of yt-dlp and ffmpeg.
+    media_cache_dir: PathBuf,
     /// Only downloads added from this moment on (milliseconds since the epoch) can start.
     queue_from: AtomicI64,
     file_passwords: Mutex<HashMap<Uuid, String>>,
@@ -129,8 +176,12 @@ fn boot_time_secs() -> i64 {
 const VAULT_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 const VAULT_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
 
-const FILE_PASSWORD_MISSING: &str =
-    "Password dedicata richiesta: dopo un riavvio va inserita di nuovo per proteggere questo file";
+fn file_password_missing() -> &'static str {
+    t(
+        "Dedicated password required: after a restart it must be entered again to protect this file",
+        "Password dedicata richiesta: dopo un riavvio va inserita di nuovo per proteggere questo file",
+    )
+}
 
 /// What the network rules allow right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,8 +195,11 @@ enum NetworkState {
 fn network_state(s: &Settings, metered: bool) -> NetworkState {
     if s.pause_on_metered && metered {
         return NetworkState::Blocked(
-            "In attesa: la connessione è a consumo (regola in Impostazioni → Download & Rete)"
-                .into(),
+            t(
+                "Waiting: the connection is metered (rule in Settings → Download & Network)",
+                "In attesa: la connessione è a consumo (regola in Impostazioni → Download & Rete)",
+            )
+            .into(),
         );
     }
     if !s.vpn_only {
@@ -153,12 +207,22 @@ fn network_state(s: &Settings, metered: bool) -> NetworkState {
     }
     if s.proxy_url.as_deref().is_some_and(network::is_local_proxy) {
         return NetworkState::Blocked(
-            "«Solo con la VPN» non può funzionare con un proxy su questo computer".into(),
+            t(
+                "“Only with the VPN” cannot work with a proxy on this computer",
+                "«Solo con la VPN» non può funzionare con un proxy su questo computer",
+            )
+            .into(),
         );
     }
     match network::active_vpn(s.vpn_interface.as_deref()) {
         Some(tunnel) => NetworkState::Vpn(tunnel),
-        None => NetworkState::Blocked("In attesa: la VPN non è attiva".into()),
+        None => NetworkState::Blocked(
+            t(
+                "Waiting: the VPN is not active",
+                "In attesa: la VPN non è attiva",
+            )
+            .into(),
+        ),
     }
 }
 
@@ -183,8 +247,12 @@ fn build_http_client(proxy_url: Option<&str>, interface: Option<&str>) -> Result
     }
 
     if let Some(proxy_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
-        let proxy = reqwest::Proxy::all(proxy_str)
-            .with_context(|| format!("Invalid proxy URL: {proxy_str}"))?;
+        let proxy = reqwest::Proxy::all(proxy_str).with_context(|| {
+            tr!(
+                "Invalid proxy URL: {proxy_str}",
+                "Indirizzo del proxy non valido: {proxy_str}"
+            )
+        })?;
         builder = builder.proxy(proxy);
     }
 
@@ -231,7 +299,10 @@ fn vault_message(mount: &Path) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    format!("In attesa: apri il vault «{name}» per continuare")
+    tr!(
+        "Waiting: open the vault “{name}” to continue",
+        "In attesa: apri il vault «{name}» per continuare"
+    )
 }
 
 impl DownloadEngine {
@@ -269,12 +340,15 @@ impl DownloadEngine {
         }
 
         let settings = db.load_settings(paths)?;
+        set_language(settings.language);
         let known_vault_mounts: HashSet<PathBuf> =
             db.list_known_vault_mounts()?.into_iter().collect();
+        let known_remote_mounts: HashSet<PathBuf> =
+            db.list_known_remote_mounts()?.into_iter().collect();
         // Never create folders where a locked vault would be mounted
-        if !known_vault_mounts
-            .iter()
-            .any(|m| mounts::resolve(&settings.partials_dir).starts_with(m))
+        let partials = mounts::resolve(&settings.partials_dir);
+        if !known_vault_mounts.iter().any(|m| partials.starts_with(m))
+            && vault_config::declared_vault(&partials).is_none()
         {
             std::fs::create_dir_all(&settings.partials_dir)?;
         }
@@ -289,17 +363,7 @@ impl DownloadEngine {
         let existing = db.list_downloads()?;
         let mut map = HashMap::new();
         for rec in existing {
-            let (tx, _) = watch::channel(false);
-            let metrics = Arc::new(LiveMetrics {
-                downloaded: AtomicU64::new(rec.downloaded_bytes),
-                total_override: AtomicU64::new(rec.total_size.unwrap_or(0)),
-                active_chunks: AtomicU32::new(0),
-                speed_bps: AtomicU64::new(0),
-                cancel_flag: AtomicBool::new(false),
-                delete_on_cancel: AtomicBool::new(false),
-                cancel_tx: tx,
-                running: AtomicBool::new(false),
-            });
+            let metrics = Arc::new(LiveMetrics::new(rec.downloaded_bytes, rec.total_size));
             map.insert(
                 rec.id,
                 DownloadEntry {
@@ -321,6 +385,7 @@ impl DownloadEngine {
             vault_last_used: AtomicI64::new(boot_time_secs()),
             vault_lock_pending: AtomicBool::new(false),
             known_vault_mounts: std::sync::Mutex::new(known_vault_mounts),
+            known_remote_mounts: std::sync::Mutex::new(known_remote_mounts),
             released_mounts: std::sync::Mutex::new(HashSet::new()),
             mounts_recheck: AtomicBool::new(true),
             network: std::sync::Mutex::new(network),
@@ -331,6 +396,8 @@ impl DownloadEngine {
             follow_notify: tokio::sync::Notify::new(),
             follow_checking: AtomicBool::new(false),
             grab_media_slots: tokio::sync::Semaphore::new(GRAB_MEDIA_PARALLEL),
+            watch_server: tokio::sync::OnceCell::new(),
+            media_cache_dir: paths.data_dir.join("media-cache"),
             queue_from: AtomicI64::new(if only_new {
                 Utc::now().timestamp_millis()
             } else {
@@ -389,13 +456,18 @@ impl DownloadEngine {
                 .iter()
                 .filter_map(|c| c.dest_dir.as_ref()),
         ) {
-            let _ = self.vault_containing(&mounts::resolve(dir));
+            let dir = mounts::resolve(dir);
+            if self.vault_containing(&dir).is_none() {
+                let _ = self.missing_disk(&dir);
+            }
         }
         if self
             .vault_containing(&mounts::resolve(&new_settings.partials_dir))
             .is_none()
         {
-            std::fs::create_dir_all(&new_settings.partials_dir)?;
+            let dir = &new_settings.partials_dir;
+            std::fs::create_dir_all(dir)
+                .map_err(|e| anyhow!(folders::save_error(dir, &e.into())))?;
         }
         let network = network_state(&new_settings, self.metered.load(Ordering::Relaxed));
         let new_client = build_client_for(new_settings.proxy_url.as_deref(), &network)?;
@@ -403,6 +475,7 @@ impl DownloadEngine {
         // Privacy config can only be mutated via set_privacy_mode (requires Master Passphrase)
         new_settings.privacy = self.settings.read().await.privacy.clone();
         self.db.save_settings(&new_settings)?;
+        set_language(new_settings.language);
         self.limiter.set_limit(new_settings.speed_limit_bps);
         *self.client.write().await = new_client;
         *self.network.lock().unwrap() = network;
@@ -437,7 +510,12 @@ impl DownloadEngine {
                 .unwrap_or(vault::PBKDF2_ITERATIONS_LEGACY);
             let key =
                 vault::verify_master_passphrase_with_iters(&passphrase, salt, verifier, iters)
-                    .map_err(|_| anyhow!("Master Passphrase non valida"))?;
+                    .map_err(|_| {
+                        anyhow!(t(
+                            "Invalid Master Passphrase",
+                            "Master Passphrase non valida"
+                        ))
+                    })?;
             *self.master_key.write().await = Some(key);
         } else if mode != PrivacyMode::Off {
             let (salt_hex, verifier_hex, key) = vault::init_master_passphrase(&passphrase)?;
@@ -477,7 +555,10 @@ impl DownloadEngine {
     ) -> Result<usize> {
         let _vault_guard = self.vault_op_lock.lock().await;
         if new_passphrase.is_empty() {
-            return Err(anyhow!("La nuova Master Passphrase non può essere vuota"));
+            return Err(anyhow!(t(
+                "The new Master Passphrase cannot be empty",
+                "La nuova Master Passphrase non può essere vuota"
+            )));
         }
 
         let settings = self.settings.read().await.clone();
@@ -486,7 +567,12 @@ impl DownloadEngine {
             &settings.privacy.master_verifier,
         ) {
             (Some(s), Some(v)) => (s.as_str(), v.as_str()),
-            _ => return Err(anyhow!("Nessuna Master Passphrase configurata")),
+            _ => {
+                return Err(anyhow!(t(
+                    "No Master Passphrase configured",
+                    "Nessuna Master Passphrase configurata"
+                )));
+            }
         };
 
         let old_iters = settings
@@ -499,7 +585,12 @@ impl DownloadEngine {
             old_verifier,
             old_iters,
         )
-        .map_err(|_| anyhow!("Master Passphrase attuale non valida"))?;
+        .map_err(|_| {
+            anyhow!(t(
+                "The current Master Passphrase is not valid",
+                "Master Passphrase attuale non valida"
+            ))
+        })?;
 
         let (new_salt_hex, new_verifier_hex, new_key) =
             vault::init_master_passphrase(&new_passphrase)?;
@@ -510,10 +601,11 @@ impl DownloadEngine {
         // Renames left pending by a previous rotation come first: their `.reenc` is the only
         // valid copy and Phase 1 would overwrite it.
         if let Some(path) = complete_pending_vault_renames(&self.db)?.iter().next() {
-            return Err(anyhow!(
+            return Err(anyhow!(tr!(
+                "A previous Master change is still pending for {}: connect the disk and try again",
                 "Un cambio Master precedente è ancora in sospeso per {}: collega il disco e riprova",
                 path.display()
-            ));
+            )));
         }
         let items = self.db.list_vault_items()?;
         let mut staged_renames: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -527,14 +619,16 @@ impl DownloadEngine {
                 for (tmp, _) in &staged_renames {
                     let _ = tokio::fs::remove_file(tmp).await;
                 }
-                return Err(anyhow!(
+                return Err(anyhow!(tr!(
+                    "Vault file not reachable: {} (connect the disk before changing the Master)",
                     "File Vault non raggiungibile: {} (collega il disco prima di cambiare Master)",
                     item.vault_path.display()
-                ));
+                )));
             }
             let meta = vault::decrypt_metadata(&old_key, &item.nonce_hex, &item.meta_cipher_hex)
                 .with_context(|| {
-                    format!(
+                    tr!(
+                        "Cannot decrypt the Vault metadata {}",
                         "Impossibile decifrare metadati Vault {}",
                         item.vault_path.display()
                     )
@@ -618,7 +712,12 @@ impl DownloadEngine {
             &settings.privacy.master_verifier,
         ) {
             (Some(s), Some(v)) => (s.as_str(), v.as_str()),
-            _ => return Err(anyhow!("Nessuna Master Passphrase configurata")),
+            _ => {
+                return Err(anyhow!(t(
+                    "No Master Passphrase configured",
+                    "Nessuna Master Passphrase configurata"
+                )));
+            }
         };
 
         let iters = settings
@@ -627,7 +726,12 @@ impl DownloadEngine {
             .unwrap_or(vault::PBKDF2_ITERATIONS_LEGACY);
         let key =
             vault::verify_master_passphrase_with_iters(&current_passphrase, salt, verifier, iters)
-                .map_err(|_| anyhow!("Master Passphrase attuale non valida"))?;
+                .map_err(|_| {
+                    anyhow!(t(
+                        "The current Master Passphrase is not valid",
+                        "Master Passphrase attuale non valida"
+                    ))
+                })?;
 
         // Put verified key in RAM briefly if we need to unlock existing master-protected items
         *self.master_key.write().await = Some(key);
@@ -641,9 +745,10 @@ impl DownloadEngine {
 
         let unlocked = if master_items_count > 0 {
             if !unlock_existing_vault {
-                return Err(anyhow!(
+                return Err(anyhow!(tr!(
+                    "There are {master_items_count} Vault items protected with the Master: unlock them before deleting it",
                     "Ci sono {master_items_count} elementi nel Vault protetti con la Master: sbloccali prima di eliminarla"
-                ));
+                )));
             }
             self.unlock_all_vault_locked().await?
         } else {
@@ -658,9 +763,10 @@ impl DownloadEngine {
             .filter(|i| !i.uses_file_password)
             .count();
         if remaining_master > 0 {
-            return Err(anyhow!(
+            return Err(anyhow!(tr!(
+                "Cannot delete the Master Passphrase: {remaining_master} Vault items were not unlocked (check that all the disks are connected)",
                 "Impossibile eliminare la Master Passphrase: {remaining_master} elementi Vault non sono stati sbloccati (controlla che tutti i dischi siano collegati)"
-            ));
+            )));
         }
 
         // Zero key in RAM and wipe master credentials from settings
@@ -685,20 +791,31 @@ impl DownloadEngine {
         let privacy = self.settings.read().await.privacy.clone();
         let (salt, verifier) = match (&privacy.master_salt, &privacy.master_verifier) {
             (Some(s), Some(v)) => (s.as_str(), v.as_str()),
-            _ => return Err(anyhow!("Nessuna Master Passphrase configurata")),
+            _ => {
+                return Err(anyhow!(t(
+                    "No Master Passphrase configured",
+                    "Nessuna Master Passphrase configurata"
+                )));
+            }
         };
         let iters = privacy
             .pbkdf2_iterations
             .unwrap_or(vault::PBKDF2_ITERATIONS_LEGACY);
         let key = vault::verify_master_passphrase_with_iters(&passphrase, salt, verifier, iters)
-            .map_err(|_| anyhow!("Master Passphrase non valida"))?;
+            .map_err(|_| {
+                anyhow!(t(
+                    "Invalid Master Passphrase",
+                    "Master Passphrase non valida"
+                ))
+            })?;
         {
             // The Master may have been changed while the key was being derived.
             let _settings_guard = self.settings_write_lock.lock().await;
             if self.settings.read().await.privacy.master_verifier != privacy.master_verifier {
-                return Err(anyhow!(
+                return Err(anyhow!(t(
+                    "The Master Passphrase has just been changed: enter the new one",
                     "La Master Passphrase è appena stata cambiata: inserisci quella nuova"
-                ));
+                )));
             }
             *self.master_key.write().await = Some(key);
             self.touch_vault();
@@ -766,8 +883,12 @@ impl DownloadEngine {
                         && running
                         && status != DownloadStatus::Queued =>
                 {
-                    self.suspend(id, DownloadStatus::WaitingNetwork, "La VPN è cambiata")
-                        .await;
+                    self.suspend(
+                        id,
+                        DownloadStatus::WaitingNetwork,
+                        t("The VPN has changed", "La VPN è cambiata"),
+                    )
+                    .await;
                 }
                 NetworkState::Free | NetworkState::Vpn(_)
                     if status == DownloadStatus::WaitingNetwork =>
@@ -776,6 +897,16 @@ impl DownloadEngine {
                 }
                 _ => {}
             }
+        }
+    }
+
+    async fn media_context(&self) -> ytdlp::MediaContext {
+        let s = self.settings.read().await;
+        ytdlp::MediaContext {
+            proxy_url: s.proxy_url.clone(),
+            cookies_browser: s.ytdlp_cookies_browser.clone(),
+            source_address: self.vpn_address(),
+            cache_dir: self.media_cache_dir.clone(),
         }
     }
 
@@ -788,15 +919,19 @@ impl DownloadEngine {
         if let Some(reason) = self.network_block() {
             return Err(anyhow!(reason));
         }
-        let s = self.settings.read().await.clone();
-        ytdlp::list_feed(
-            url,
-            s.proxy_url.as_deref(),
-            s.ytdlp_cookies_browser.as_deref(),
-            self.vpn_address(),
-            max_entries,
-        )
-        .await
+        ytdlp::list_feed(url, &self.media_context().await, max_entries).await
+    }
+
+    pub(crate) async fn list_gallery_feed(
+        &self,
+        url: &str,
+        options: &MediaOptions,
+        max_entries: usize,
+    ) -> Result<ytdlp::Feed> {
+        if let Some(reason) = self.network_block() {
+            return Err(anyhow!(reason));
+        }
+        gallery::list_feed(url, options, &self.media_context().await, max_entries).await
     }
 
     /// Analyses a media page with yt-dlp, within the network rules.
@@ -808,15 +943,33 @@ impl DownloadEngine {
         if let Some(reason) = self.network_block() {
             return Err(anyhow!(reason));
         }
-        let s = self.settings.read().await.clone();
-        ytdlp::probe_media(
-            url,
-            headers,
-            s.proxy_url.as_deref(),
-            s.ytdlp_cookies_browser.as_deref(),
-            self.vpn_address(),
-        )
+        ytdlp::probe_media(url, headers, &self.media_context().await).await
+    }
+
+    /// Where downloads can be saved. A closed vault is fine: they wait for it.
+    pub async fn check_folders(self: &Arc<Self>, dirs: Vec<PathBuf>) -> Vec<FolderState> {
+        let engine = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            dirs.iter().map(|dir| engine.folder_state(dir)).collect()
+        })
         .await
+        .unwrap_or_default()
+    }
+
+    fn folder_state(&self, dir: &Path) -> FolderState {
+        if dir.is_absolute() {
+            let resolved = mounts::resolve(dir);
+            match self.vault_containing(&resolved) {
+                Some(mount) if !mounts::is_open(&mount) => return FolderState::VaultClosed,
+                Some(_) => {}
+                None => {
+                    if let Some(mount) = self.missing_disk(&resolved) {
+                        return FolderState::DiskMissing(mount);
+                    }
+                }
+            }
+        }
+        folders::check(dir)
     }
 
     /// The encrypted mount `path` (already resolved) belongs to, even if it is locked now.
@@ -830,7 +983,31 @@ impl DownloadEngine {
             }
             return Some(m.mount_point);
         }
-        known.iter().find(|m| path.starts_with(m)).cloned()
+        known
+            .iter()
+            .find(|m| path.starts_with(m))
+            .cloned()
+            .or_else(|| vault_config::declared_vault(path))
+    }
+
+    /// The disk or the remote folder `path` (already resolved) belongs to, if it is not mounted.
+    fn missing_disk(&self, path: &Path) -> Option<PathBuf> {
+        let mut known = self.known_remote_mounts.lock().unwrap();
+        if let Some(m) = mounts::mount_containing(path)
+            && m.is_detachable()
+        {
+            if known.insert(m.mount_point.clone()) {
+                let _ = self.db.add_known_remote_mount(&m.mount_point);
+            }
+            return None;
+        }
+        known
+            .iter()
+            .filter(|m| path.starts_with(m) && !mounts::is_mounted(m))
+            // With something inside it has become a folder like any other
+            .find(|m| std::fs::read_dir(m).map_or(true, |mut files| files.next().is_none()))
+            .cloned()
+            .or_else(|| folders::missing_disk(path))
     }
 
     async fn wait_for_vault(&self, id: Uuid, mount: &Path) {
@@ -1058,28 +1235,34 @@ impl DownloadEngine {
         let item = self
             .db
             .get_vault_item(id)?
-            .ok_or_else(|| anyhow!("Elemento Vault non trovato"))?;
+            .ok_or_else(|| anyhow!(t("Vault item not found", "Elemento Vault non trovato")))?;
 
         if item.content_encrypted
             && complete_pending_vault_renames(&self.db)?.contains(&item.vault_path)
         {
-            return Err(anyhow!(
+            return Err(anyhow!(tr!(
+                "Vault file not reachable: {} (connect the disk and try again)",
                 "File Vault non raggiungibile: {} (collega il disco e riprova)",
                 item.vault_path.display()
-            ));
+            )));
         }
 
         let (key, meta) = if item.uses_file_password {
-            let pw = passphrase
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("Inserisci la password dedicata di questo file"))?;
-            let salt_hex = item
-                .salt_hex
-                .as_deref()
-                .ok_or_else(|| anyhow!("Salt mancante per file cifrato"))?;
+            let pw = passphrase.filter(|s| !s.is_empty()).ok_or_else(|| {
+                anyhow!(t(
+                    "Enter the dedicated password of this file",
+                    "Inserisci la password dedicata di questo file"
+                ))
+            })?;
+            let salt_hex = item.salt_hex.as_deref().ok_or_else(|| {
+                anyhow!(t(
+                    "Missing salt for an encrypted file",
+                    "Salt mancante per file cifrato"
+                ))
+            })?;
             let salt_vec = vault::hex_decode(salt_hex)?;
             if salt_vec.len() != 16 {
-                return Err(anyhow!("Salt non valido"));
+                return Err(anyhow!(t("Invalid salt", "Salt non valido")));
             }
             let mut salt = [0u8; 16];
             salt.copy_from_slice(&salt_vec);
@@ -1095,7 +1278,12 @@ impl DownloadEngine {
                     vault::derive_key_with_iters(&pw, &salt, vault::PBKDF2_ITERATIONS_LEGACY);
                 let m =
                     vault::decrypt_metadata(&key_legacy, &item.nonce_hex, &item.meta_cipher_hex)
-                        .map_err(|_| anyhow!("Password errata o metadati danneggiati"))?;
+                        .map_err(|_| {
+                            anyhow!(t(
+                                "Wrong password or damaged metadata",
+                                "Password errata o metadati danneggiati"
+                            ))
+                        })?;
                 (key_legacy, m)
             }
         } else {
@@ -1106,14 +1294,21 @@ impl DownloadEngine {
                 self.master_key
                     .read()
                     .await
-                    .ok_or_else(|| anyhow!("Sessione bloccata"))?
+                    .ok_or_else(|| anyhow!(t("Session locked", "Sessione bloccata")))?
             } else {
-                return Err(anyhow!(
+                return Err(anyhow!(t(
+                    "Privacy session locked: enter the Master Passphrase",
                     "Sessione Privacy bloccata: inserisci la Master Passphrase"
-                ));
+                )));
             };
-            let m = vault::decrypt_metadata(&k, &item.nonce_hex, &item.meta_cipher_hex)
-                .map_err(|_| anyhow!("Password errata o metadati danneggiati"))?;
+            let m = vault::decrypt_metadata(&k, &item.nonce_hex, &item.meta_cipher_hex).map_err(
+                |_| {
+                    anyhow!(t(
+                        "Wrong password or damaged metadata",
+                        "Password errata o metadati danneggiati"
+                    ))
+                },
+            )?;
             (k, m)
         };
 
@@ -1125,10 +1320,11 @@ impl DownloadEngine {
             other => other,
         };
         if !item.vault_path.exists() {
-            return Err(anyhow!(
+            return Err(anyhow!(tr!(
+                "Vault file not reachable: {} (connect the disk or open the vault)",
                 "File Vault non raggiungibile: {} (collega il disco o apri il vault)",
                 item.vault_path.display()
-            ));
+            )));
         }
         let final_path = if item.content_encrypted {
             tokio::fs::create_dir_all(&item.dest_dir).await?;
@@ -1203,10 +1399,16 @@ impl DownloadEngine {
     /// resumes it.
     pub async fn set_file_password(self: &Arc<Self>, id: Uuid, password: String) -> Result<()> {
         if password.is_empty() {
-            return Err(anyhow!("Inserisci la password dedicata di questo file"));
+            return Err(anyhow!(t(
+                "Enter the dedicated password of this file",
+                "Inserisci la password dedicata di questo file"
+            )));
         }
         if !self.requires_file_password(id).await {
-            return Err(anyhow!("Questo download non usa una password dedicata"));
+            return Err(anyhow!(t(
+                "This download does not use a dedicated password",
+                "Questo download non usa una password dedicata"
+            )));
         }
         self.file_passwords.lock().await.insert(id, password);
         self.resume(id).await
@@ -1225,12 +1427,13 @@ impl DownloadEngine {
         // Without its disk the destination is just a folder of the disk below
         if vault_root.is_none()
             && let Some(mount) = &record.dest_mount
-            && !mounts::is_open(mount)
+            && !mounts::is_mounted(mount)
         {
-            return Err(anyhow!(
+            return Err(anyhow!(tr!(
+                "the destination disk {} is not connected",
                 "il disco di destinazione {} non è collegato",
                 mount.display()
-            ));
+            )));
         }
         // `dest_dir` goes through the vault handle; `real` gives back the path to show and store
         let mapped_dest = vault_root.map_or_else(
@@ -1246,7 +1449,7 @@ impl DownloadEngine {
             && file_pw.is_none()
             && self.requires_file_password(download_id).await
         {
-            return Err(anyhow!(FILE_PASSWORD_MISSING));
+            return Err(anyhow!(file_password_missing()));
         }
 
         match privacy_mode {
@@ -1257,7 +1460,10 @@ impl DownloadEngine {
             }
             PrivacyMode::VaultNames => {
                 let key = self.master_key.read().await.ok_or_else(|| {
-                    anyhow!("Sessione Privacy bloccata: sblocca per salvare nel Vault")
+                    anyhow!(t(
+                        "Privacy session locked: unlock it to save to the Vault",
+                        "Sessione Privacy bloccata: sblocca per salvare nel Vault"
+                    ))
                 })?;
                 let vault_id = Uuid::new_v4();
                 let short = &vault_id.to_string()[..8];
@@ -1299,7 +1505,10 @@ impl DownloadEngine {
                     (k, true, s, Some(vault::hex_encode(&s)))
                 } else {
                     let k = self.master_key.read().await.ok_or_else(|| {
-                        anyhow!("Sessione Privacy bloccata: sblocca per cifrare nel Vault")
+                        anyhow!(t(
+                            "Privacy session locked: unlock it to encrypt to the Vault",
+                            "Sessione Privacy bloccata: sblocca per cifrare nel Vault"
+                        ))
                     })?;
                     (k, false, [0u8; 16], None)
                 };
@@ -1403,13 +1612,19 @@ impl DownloadEngine {
                     active_chunks: e.metrics.active_chunks.load(Ordering::Relaxed),
                     supports_ranges: e.record.supports_ranges,
                     status: e.record.status,
-                    error_message: e.record.error_message.clone(),
+                    error_message: e
+                        .record
+                        .error_message
+                        .clone()
+                        .or_else(|| e.metrics.note.lock().unwrap().clone()),
                     priority: e.record.priority,
                     file_password_missing: vault_encrypted
                         && e.record.requires_file_password
                         && !with_password.contains(&e.record.id),
                     vault_mount: e.record.vault_mount.clone(),
                     checksum_failed: checksum_failed.contains(&e.record.id),
+                    servers: e.record.mirrors.len() as u32 + 1,
+                    files: is_gallery(&e.record).then(|| e.metrics.files.load(Ordering::Relaxed)),
                 }
             })
             .collect()
@@ -1420,7 +1635,101 @@ impl DownloadEngine {
         debrid::test_connection(&client, config).await
     }
 
+    /// Asks the server about a file. If the link is a Metalink, the answer is about the (first)
+    /// file it describes.
     pub async fn probe_url(&self, url: &str, headers: &DownloadHeaders) -> Result<ProbeResult> {
+        let mut found = self.probe_files(url, headers).await?;
+        Ok(found.swap_remove(0))
+    }
+
+    /// Like `probe_url`, with all the files of a Metalink. Never empty.
+    async fn probe_files(&self, url: &str, headers: &DownloadHeaders) -> Result<Vec<ProbeResult>> {
+        let probe = self.probe_http(url, headers).await?;
+        if metalink::is_metalink(&probe.final_url, probe.content_type.as_deref()) {
+            let mut found = Vec::new();
+            for file in self.fetch_metalink(&probe.final_url, headers).await? {
+                if let Some(p) = self.probe_mirrors(file).await {
+                    found.push(p);
+                }
+            }
+            if !found.is_empty() {
+                return Ok(found);
+            }
+            warn!("No server of a Metalink answered: downloading the Metalink itself");
+        }
+        Ok(vec![probe])
+    }
+
+    async fn fetch_metalink(
+        &self,
+        url: &str,
+        headers: &DownloadHeaders,
+    ) -> Result<Vec<MetalinkFile>> {
+        validate_http_url(url)?;
+        let client = self.http_client().await;
+        let resp = self
+            .apply_headers(client.get(url), headers)
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut body = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(part) = stream.next().await {
+            body.extend_from_slice(&part?);
+            if body.len() > metalink::MAX_BYTES {
+                return Err(anyhow!(t(
+                    "The Metalink is too large",
+                    "Metalink troppo grande"
+                )));
+            }
+        }
+        metalink::parse(std::str::from_utf8(&body)?)
+    }
+
+    /// The first server that answers becomes the main one. No cookies are sent: they belong to
+    /// the site of the Metalink.
+    async fn probe_mirrors(&self, file: MetalinkFile) -> Option<ProbeResult> {
+        let headers = DownloadHeaders::default();
+        for url in &file.urls {
+            let probe = tokio::time::timeout(METALINK_TIMEOUT, self.probe_http(url, &headers));
+            let Ok(Ok(p)) = probe.await else { continue };
+            if file.size.is_some() && p.total_size != file.size {
+                continue;
+            }
+            return Some(ProbeResult {
+                url: url.clone(),
+                filename: file.name,
+                mirrors: file.urls.iter().filter(|u| *u != url).cloned().collect(),
+                checksum: file.checksum,
+                ..p
+            });
+        }
+        None
+    }
+
+    /// Sites that send each user to a different server often publish the whole list next to the
+    /// file: use it for large files.
+    async fn find_mirrors(&self, record: &DownloadRecord) -> Option<(Vec<String>, String)> {
+        let original = Url::parse(record.checksum_url.as_deref()?).ok()?;
+        let current = Url::parse(&record.url).ok()?;
+        if !record.mirrors.is_empty()
+            || !record.supports_ranges
+            || record.total_size? < MIN_MIRRORED_SIZE
+            || original.host_str() == current.host_str()
+        {
+            return None;
+        }
+        let list = format!("{original}.meta4");
+        let headers = DownloadHeaders::default();
+        let files = tokio::time::timeout(METALINK_TIMEOUT, self.fetch_metalink(&list, &headers))
+            .await
+            .ok()?
+            .ok()?;
+        let file = files.into_iter().find(|f| f.size == record.total_size)?;
+        Some((file.urls, file.checksum?))
+    }
+
+    async fn probe_http(&self, url: &str, headers: &DownloadHeaders) -> Result<ProbeResult> {
         validate_http_url(url)?;
         if let Some(reason) = self.network_block() {
             return Err(anyhow!(reason));
@@ -1487,10 +1796,18 @@ impl DownloadEngine {
                         if hr.status().is_success() {
                             (hr.url().to_string(), hr.headers().clone(), hr.status())
                         } else {
-                            return Err(anyhow!("Server returned HTTP {}", r.status().as_u16()));
+                            return Err(anyhow!(tr!(
+                                "Server returned HTTP {}",
+                                "Il server ha risposto HTTP {}",
+                                r.status().as_u16()
+                            )));
                         }
                     } else {
-                        return Err(anyhow!("Server returned HTTP {}", r.status().as_u16()));
+                        return Err(anyhow!(tr!(
+                            "Server returned HTTP {}",
+                            "Il server ha risposto HTTP {}",
+                            r.status().as_u16()
+                        )));
                     }
                 }
                 Err(e) => {
@@ -1498,10 +1815,16 @@ impl DownloadEngine {
                         if hr.status().is_success() {
                             (hr.url().to_string(), hr.headers().clone(), hr.status())
                         } else {
-                            return Err(anyhow!("Failed to probe URL: {e}"));
+                            return Err(anyhow!(tr!(
+                                "Failed to probe URL: {e}",
+                                "Impossibile analizzare l'indirizzo: {e}"
+                            )));
                         }
                     } else {
-                        return Err(anyhow!("Failed to probe URL: {e}"));
+                        return Err(anyhow!(tr!(
+                            "Failed to probe URL: {e}",
+                            "Impossibile analizzare l'indirizzo: {e}"
+                        )));
                     }
                 }
             }
@@ -1547,6 +1870,7 @@ impl DownloadEngine {
             .filter(|s| !s.trim().is_empty())
             .map(|s| sanitize_filename(&s))
             .unwrap_or_else(|| extract_filename(&resp_headers, &final_url));
+        let filename = with_image_extension(filename, content_type.as_deref());
         let total_size = total_size.or(debrid_hint_size);
 
         Ok(ProbeResult {
@@ -1558,10 +1882,27 @@ impl DownloadEngine {
             etag,
             last_modified,
             content_type,
+            mirrors: Vec::new(),
+            checksum: None,
         })
     }
 
     pub async fn add_download(self: &Arc<Self>, params: AddDownloadParams) -> Result<Uuid> {
+        let is_gallery = params
+            .media_options
+            .as_ref()
+            .is_some_and(|o| o.mode == MediaMode::Gallery);
+        if is_gallery
+            && matches!(
+                self.settings.read().await.privacy.mode,
+                PrivacyMode::VaultNames | PrivacyMode::VaultEncrypted
+            )
+        {
+            return Err(anyhow!(t(
+                "Galleries cannot be saved to the Vault: use a Cryptomator folder, a VeraCrypt volume or another privacy mode",
+                "Le gallerie non si possono salvare nel Vault: usa una cartella Cryptomator, un volume VeraCrypt o un'altra modalità di privacy"
+            )));
+        }
         validate_http_url(&params.url)?;
         let settings = self.settings.read().await.clone();
 
@@ -1587,6 +1928,7 @@ impl DownloadEngine {
         };
         let dest_mount = self
             .vault_containing(&resolved_dest)
+            .or_else(|| self.missing_disk(&resolved_dest))
             .or_else(|| mounts::mount_containing(&resolved_dest).map(|m| m.mount_point));
         let part_path = match params.kind {
             DownloadKind::Http => partials_dir.join(format!("{id}.part")),
@@ -1603,6 +1945,11 @@ impl DownloadEngine {
         )
         .map(String::from);
 
+        let (mirrors, declared_checksum) = params
+            .probe
+            .as_ref()
+            .map(|p| (p.mirrors.clone(), p.checksum.clone()))
+            .unwrap_or_default();
         let (url, filename, total_size, supports_ranges, etag, last_modified) =
             if let Some(p) = params.probe {
                 let name = params
@@ -1632,6 +1979,17 @@ impl DownloadEngine {
                 )
             };
 
+        // The cookies belong to the site of the Metalink, not to the servers it lists
+        let headers = if declared_checksum.is_some() || !mirrors.is_empty() {
+            DownloadHeaders {
+                cookie: None,
+                referer: None,
+                ..params.headers
+            }
+        } else {
+            params.headers
+        };
+
         let status = if params.start_immediately {
             DownloadStatus::Queued
         } else {
@@ -1648,7 +2006,7 @@ impl DownloadEngine {
             filename,
             dest_dir,
             part_path,
-            headers: params.headers,
+            headers,
             total_size,
             downloaded_bytes: 0,
             etag,
@@ -1658,26 +2016,20 @@ impl DownloadEngine {
             error_message: None,
             created_at: Utc::now().timestamp_millis(),
             priority: 0,
-            expected_checksum: params.expected_checksum.filter(|s| !s.trim().is_empty()),
+            expected_checksum: params
+                .expected_checksum
+                .filter(|s| !s.trim().is_empty())
+                .or(declared_checksum),
             requires_file_password: file_password.is_some(),
             dest_mount,
             vault_mount,
             checksum_url,
+            mirrors,
         };
 
         self.db.upsert_download(&record)?;
 
-        let (tx, _) = watch::channel(false);
-        let metrics = Arc::new(LiveMetrics {
-            downloaded: AtomicU64::new(0),
-            total_override: AtomicU64::new(total_size.unwrap_or(0)),
-            active_chunks: AtomicU32::new(0),
-            speed_bps: AtomicU64::new(0),
-            cancel_flag: AtomicBool::new(false),
-            delete_on_cancel: AtomicBool::new(false),
-            cancel_tx: tx,
-            running: AtomicBool::new(false),
-        });
+        let metrics = Arc::new(LiveMetrics::new(0, total_size));
 
         if let Some(pw) = file_password {
             self.file_passwords.lock().await.insert(id, pw);
@@ -1838,7 +2190,10 @@ impl DownloadEngine {
     /// Moves to its destination a complete file that does not match its checksum.
     pub async fn keep_despite_checksum(self: &Arc<Self>, id: Uuid) -> Result<()> {
         if !self.checksum_failed.lock().await.contains(&id) {
-            return Err(anyhow!("Nessun problema di checksum per questo download"));
+            return Err(anyhow!(t(
+                "This download has no checksum problem",
+                "Nessun problema di checksum per questo download"
+            )));
         }
         self.checksum_waived.lock().await.insert(id);
         self.resume(id).await
@@ -1855,7 +2210,7 @@ impl DownloadEngine {
             let mut entries = self.entries.lock().await;
             let entry = entries
                 .get_mut(&id)
-                .ok_or_else(|| anyhow!("Download not found"))?;
+                .ok_or_else(|| anyhow!(t("Download not found", "Download non trovato")))?;
             entry.record.url = new_url;
             if let Some(h) = headers {
                 entry.record.headers = h;
@@ -2138,14 +2493,14 @@ impl DownloadEngine {
             let probe = tokio::time::timeout(GRAB_MEDIA_TIMEOUT, self.probe_media(url, headers));
             match probe.await {
                 Ok(Ok(media)) if media.is_playlist && !media.entries.is_empty() => {
-                    let playlist = sanitize_filename(&media.title);
+                    let playlist = filename_from_title(&media.title);
                     return media
                         .entries
                         .into_iter()
                         .map(|entry| GrabbedLink {
                             id: Uuid::new_v4(),
                             url: entry.url,
-                            filename: sanitize_filename(&entry.title),
+                            filename: filename_from_title(&entry.title),
                             duration_secs: entry.duration_secs,
                             available_heights: media.available_heights.clone(),
                             playlist_title: Some(playlist.clone()),
@@ -2155,22 +2510,119 @@ impl DownloadEngine {
                 }
                 Ok(Ok(media)) => {
                     link.url = media.url;
-                    link.filename = sanitize_filename(&media.title);
+                    link.filename = filename_from_title(&media.title);
                     link.duration_secs = media.duration_secs;
                     link.available_heights = media.available_heights;
                 }
                 Ok(Err(e)) => warn!("Media probe failed in LinkGrabber: {e}"),
                 Err(_) => warn!("Media probe in LinkGrabber took too long"),
             }
-        } else if let Ok(Ok(p)) =
-            tokio::time::timeout(GRAB_HTTP_TIMEOUT, self.probe_url(url, headers)).await
+        } else if let Ok(Ok(found)) =
+            tokio::time::timeout(GRAB_HTTP_TIMEOUT, self.probe_files(url, headers)).await
         {
-            link.url = p.final_url.clone();
-            link.filename = p.filename.clone();
-            link.total_size = p.total_size;
-            link.probe = Some(p);
+            return found
+                .into_iter()
+                .map(|p| GrabbedLink {
+                    // After a redirect the cookies of the first site are not for the second
+                    headers: if same_origin(url, &p.final_url) {
+                        headers.clone()
+                    } else {
+                        DownloadHeaders {
+                            cookie: None,
+                            ..headers.clone()
+                        }
+                    },
+                    id: Uuid::new_v4(),
+                    url: p.final_url.clone(),
+                    filename: p.filename.clone(),
+                    total_size: p.total_size,
+                    probe: Some(p),
+                    ..link.clone()
+                })
+                .collect();
         }
         vec![link]
+    }
+
+    /// Saves what was learned about a download, without touching its status.
+    async fn replace_record(&self, record: &DownloadRecord) {
+        let mut entries = self.entries.lock().await;
+        // Not there any more: cancelled meanwhile
+        if let Some(e) = entries.get_mut(&record.id) {
+            let status = e.record.status;
+            e.record = record.clone();
+            e.record.status = status;
+            let _ = self.db.upsert_download(&e.record);
+        }
+    }
+
+    /// Address from which a video player can read a download while it is still going on. Resumes
+    /// it if needed.
+    pub async fn watch(self: &Arc<Self>, id: Uuid) -> Result<String> {
+        let status = {
+            let entries = self.entries.lock().await;
+            let e = entries.get(&id).ok_or_else(|| {
+                anyhow!(t(
+                    "The download is gone: maybe it has already finished",
+                    "Il download non c'è più: forse è già terminato"
+                ))
+            })?;
+            if e.record.kind != DownloadKind::Http || e.record.vault_mount.is_some() {
+                return Err(anyhow!(t(
+                    "This download can only be watched once finished",
+                    "Questo download si può guardare solo quando è terminato"
+                )));
+            }
+            e.record.status
+        };
+        if matches!(status, DownloadStatus::Paused | DownloadStatus::Error) {
+            self.resume(id).await?;
+        }
+        let is_private = self.settings.read().await.privacy.mode != PrivacyMode::Off;
+        // The size and the partial file are known once it has started
+        for _ in 0..150 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let entries = self.entries.lock().await;
+            let e = entries.get(&id).ok_or_else(|| {
+                anyhow!(t(
+                    "The download has already finished: open it from its folder",
+                    "Il download è già terminato: aprilo dalla cartella"
+                ))
+            })?;
+            let started = matches!(
+                e.record.status,
+                DownloadStatus::Downloading | DownloadStatus::Finalizing
+            );
+            let Some(file) = started
+                .then(|| std::fs::File::open(&e.record.part_path).ok())
+                .flatten()
+            else {
+                continue;
+            };
+            // Players remember what they open
+            let filename = match e.record.filename.rsplit_once('.') {
+                Some((_, ext)) if is_private => format!("video.{ext}"),
+                _ => e.record.filename.clone(),
+            };
+            let session = Session::new(
+                filename,
+                file,
+                e.record.total_size,
+                e.metrics.multi_part.load(Ordering::SeqCst),
+                Arc::clone(&e.metrics),
+            );
+            e.metrics.playhead.follow(0);
+            drop(entries);
+            let server = self
+                .watch_server
+                .get_or_try_init(WatchServer::start)
+                .await?;
+            return server.add(session);
+        }
+        Err(anyhow!(t(
+            "The download has not started yet: try again shortly",
+            "Il download non è ancora partito: riprova tra poco"
+        )))
     }
 
     async fn run_download(self: Arc<Self>, id: Uuid) {
@@ -2187,7 +2639,7 @@ impl DownloadEngine {
             && self.settings.read().await.privacy.mode == PrivacyMode::VaultEncrypted
             && !self.file_passwords.lock().await.contains_key(&id)
         {
-            self.mark_error(id, DownloadStatus::Error, FILE_PASSWORD_MISSING.into())
+            self.mark_error(id, DownloadStatus::Error, file_password_missing().into())
                 .await;
             return;
         }
@@ -2206,6 +2658,20 @@ impl DownloadEngine {
             None => None,
         };
 
+        if vault_root.is_none() {
+            let dir = record.dest_dir.clone();
+            let engine = Arc::clone(&self);
+            let check =
+                tokio::task::spawn_blocking(move || engine.folder_state(&dir).problem(&dir));
+            // A network disk may never answer: the save at the end decides then
+            if let Ok(Ok(Some(problem))) =
+                tokio::time::timeout(Duration::from_secs(10), check).await
+            {
+                self.mark_error(id, DownloadStatus::Error, problem).await;
+                return;
+            }
+        }
+
         if record.kind == DownloadKind::Media {
             self.run_media_download(record, metrics, vault_root).await;
             return;
@@ -2223,26 +2689,35 @@ impl DownloadEngine {
             match probe {
                 Ok(probe) => {
                     record.url = probe.final_url;
-                    if record.filename.is_empty() || record.filename == "download.bin" {
+                    // The name of a Metalink says nothing about the file it leads to
+                    if record.filename.is_empty()
+                        || record.filename == "download.bin"
+                        || probe.checksum.is_some()
+                        || !probe.mirrors.is_empty()
+                    {
                         record.filename = sanitize_filename(&probe.filename);
+                    }
+                    record.mirrors = probe.mirrors;
+                    if record.expected_checksum.is_none() {
+                        record.expected_checksum = probe.checksum;
                     }
                     record.total_size = probe.total_size;
                     record.supports_ranges = probe.supports_ranges;
                     record.etag = probe.etag;
                     record.last_modified = probe.last_modified;
-                    let _ = self.db.upsert_download(&record);
-                    let mut entries = self.entries.lock().await;
-                    if let Some(e) = entries.get_mut(&id) {
-                        let status = e.record.status;
-                        e.record = record.clone();
-                        e.record.status = status;
-                    }
+                    self.replace_record(&record).await;
                 }
                 Err(err) => {
                     warn!("Probe failed for {}: {}", record.url, err);
                     // Continue anyway; single-stream GET may still work
                 }
             }
+        }
+
+        if let Some((mirrors, checksum)) = self.find_mirrors(&record).await {
+            record.mirrors = mirrors;
+            record.expected_checksum.get_or_insert(checksum);
+            self.replace_record(&record).await;
         }
 
         if metrics.cancel_flag.load(Ordering::SeqCst) {
@@ -2280,13 +2755,20 @@ impl DownloadEngine {
         }
 
         let conns = self.settings.read().await.connections_per_download.max(1);
+        // Encrypted folders are only written in order; disks, even encrypted, have no such limit.
+        // Started with more connections: the file has holes, and only its parts tell where
+        let has_parts = self.db.load_chunks(id).is_ok_and(|c| !c.is_empty());
         let result = if waived && work.part_path.exists() {
             Ok(())
-        } else if record.vault_mount.is_none()
+        } else if record
+            .vault_mount
+            .as_deref()
+            .is_none_or(|m| mounts::mount_containing(m).is_some_and(|m| m.is_encrypted_disk()))
             && record.supports_ranges
             && record.total_size.is_some_and(|s| s >= MIN_MULTI_CONN_SIZE)
-            && conns > 1
+            && (conns > 1 || has_parts)
         {
+            metrics.multi_part.store(true, Ordering::SeqCst);
             self.download_multi_chunk(&work, &metrics, conns).await
         } else {
             self.download_single_stream(&work, &metrics).await
@@ -2294,6 +2776,8 @@ impl DownloadEngine {
 
         metrics.active_chunks.store(0, Ordering::Relaxed);
         metrics.speed_bps.store(0, Ordering::Relaxed);
+        let is_complete = result.is_ok() && !metrics.cancel_flag.load(Ordering::SeqCst);
+        metrics.completed.store(is_complete, Ordering::SeqCst);
 
         if metrics.delete_on_cancel.load(Ordering::SeqCst) {
             remove_partial(&work.part_path).await;
@@ -2334,6 +2818,12 @@ impl DownloadEngine {
                         Err(e) => {
                             error!("Checksum mismatch for {}: {}", record.filename, e);
                             self.checksum_failed.lock().await.insert(id);
+                            // One of the servers may have a different file: next time only the
+                            // main one is used
+                            if !record.mirrors.is_empty() {
+                                record.mirrors.clear();
+                                self.replace_record(&record).await;
+                            }
                             self.mark_error(id, DownloadStatus::Error, e.to_string())
                                 .await;
                             return;
@@ -2375,7 +2865,7 @@ impl DownloadEngine {
                             record.filename.clone()
                         } else {
                             info!("Completed protected download -> {}", final_path.display());
-                            "File protetto".into()
+                            t("Protected file", "File protetto").into()
                         };
                         self.emit_event(DaemonEvent::DownloadCompleted {
                             id,
@@ -2388,16 +2878,87 @@ impl DownloadEngine {
                     }
                     Err(e) => {
                         error!("Failed to finalize {}: {}", record.filename, e);
-                        self.mark_error(id, DownloadStatus::Error, format!("Move failed: {e}"))
-                            .await;
+                        self.mark_error(
+                            id,
+                            DownloadStatus::Error,
+                            folders::save_error(&record.dest_dir, &e),
+                        )
+                        .await;
                     }
                 }
             }
             Err(DownloadFailure::LinkExpired(msg)) => {
                 self.mark_error(id, DownloadStatus::LinkExpired, msg).await;
             }
-            Err(DownloadFailure::Transient(msg)) | Err(DownloadFailure::Other(msg)) => {
+            Err(
+                DownloadFailure::Transient(msg)
+                | DownloadFailure::Other(msg)
+                | DownloadFailure::Local(msg),
+            ) => {
                 self.mark_error(id, DownloadStatus::Error, msg).await;
+            }
+        }
+    }
+
+    async fn run_gallery_download(
+        self: Arc<Self>,
+        record: DownloadRecord,
+        metrics: Arc<LiveMetrics>,
+        vault_root: Option<MountRoot>,
+        options: &MediaOptions,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) {
+        let id = record.id;
+        let dest = match &vault_root {
+            Some(root) => root.map(&record.dest_dir),
+            None => record.dest_dir.clone(),
+        };
+        let result = match std::fs::create_dir_all(&dest) {
+            Ok(()) => {
+                gallery::download(
+                    &record.url,
+                    &dest,
+                    options,
+                    self.limiter.get_limit(),
+                    &self.media_context().await,
+                    gallery::GalleryProgress {
+                        files: &metrics.files,
+                        downloaded: &metrics.downloaded,
+                        speed_bps: &metrics.speed_bps,
+                        note: &metrics.note,
+                        cancel_flag: &metrics.cancel_flag,
+                        cancel_rx: &mut cancel_rx,
+                    },
+                )
+                .await
+            }
+            Err(e) => Err(anyhow!(folders::save_error(&record.dest_dir, &e.into()))),
+        };
+        metrics.active_chunks.store(0, Ordering::Relaxed);
+        metrics.speed_bps.store(0, Ordering::Relaxed);
+        *metrics.note.lock().unwrap() = None;
+        if metrics.delete_on_cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        match result {
+            _ if metrics.cancel_flag.load(Ordering::SeqCst) => self.persist_stopped(id).await,
+            Ok(None) => self.persist_stopped(id).await,
+            Ok(Some(first)) => {
+                let _ = self.db.delete_download(id);
+                self.entries.lock().await.remove(&id);
+                let files = metrics.files.load(Ordering::Relaxed);
+                self.emit_event(DaemonEvent::DownloadCompleted {
+                    id,
+                    filename: tr!("{} ({files} files)", "{} ({files} file)", record.filename),
+                    dest_path: record.dest_dir.join(first),
+                    total_bytes: metrics.downloaded.load(Ordering::Relaxed),
+                    checksum_verified: None,
+                });
+                self.check_post_queue_action().await;
+            }
+            Err(e) => {
+                self.mark_error(id, DownloadStatus::Error, e.to_string())
+                    .await;
             }
         }
     }
@@ -2431,16 +2992,9 @@ impl DownloadEngine {
             self.persist_stopped(id).await;
             return;
         }
-        let source_address = self.vpn_address();
+        let context = self.media_context().await;
         let speed_limit = self.limiter.get_limit();
-        let (proxy_url, cookies_browser, conflict_policy) = {
-            let s = self.settings.read().await;
-            (
-                s.proxy_url.clone(),
-                s.ytdlp_cookies_browser.clone(),
-                s.conflict_policy,
-            )
-        };
+        let conflict_policy = self.settings.read().await.conflict_policy;
         let options = record.media_options.clone().unwrap_or_default();
         let mut cancel_rx = metrics.cancel_tx.subscribe();
         if metrics.cancel_flag.load(Ordering::SeqCst) {
@@ -2448,6 +3002,11 @@ impl DownloadEngine {
             return;
         }
         metrics.active_chunks.store(1, Ordering::Relaxed);
+        if options.mode == MediaMode::Gallery {
+            self.run_gallery_download(record, metrics, vault_root, &options, cancel_rx)
+                .await;
+            return;
+        }
 
         let res = ytdlp::download_media_to_partial_dir(
             &record.url,
@@ -2456,9 +3015,7 @@ impl DownloadEngine {
             &record.headers,
             &options,
             speed_limit,
-            proxy_url.as_deref(),
-            cookies_browser.as_deref(),
-            source_address,
+            &context,
             ytdlp::MediaDownloadProgress {
                 downloaded: &metrics.downloaded,
                 total: &metrics.total_override,
@@ -2527,7 +3084,10 @@ impl DownloadEngine {
                                 self.mark_error(
                                     id,
                                     DownloadStatus::Error,
-                                    format!("Video salvato, ma non i sottotitoli: {e}"),
+                                    tr!(
+                                        "Video saved, but not the subtitles: {e}",
+                                        "Video salvato, ma non i sottotitoli: {e}"
+                                    ),
                                 )
                                 .await;
                                 return;
@@ -2548,7 +3108,7 @@ impl DownloadEngine {
                             final_name
                         } else {
                             info!("Completed protected media -> {}", final_path.display());
-                            "File protetto".into()
+                            t("Protected file", "File protetto").into()
                         };
                         self.emit_event(DaemonEvent::DownloadCompleted {
                             id,
@@ -2560,8 +3120,12 @@ impl DownloadEngine {
                         self.check_post_queue_action().await;
                     }
                     Err(e) => {
-                        self.mark_error(id, DownloadStatus::Error, format!("Move failed: {e}"))
-                            .await;
+                        self.mark_error(
+                            id,
+                            DownloadStatus::Error,
+                            folders::save_error(&record.dest_dir, &e),
+                        )
+                        .await;
                     }
                 }
             }
@@ -2675,10 +3239,17 @@ impl DownloadEngine {
     ) -> std::result::Result<(), DownloadFailure> {
         let total_size = record.total_size.unwrap();
         if let Some(parent) = record.part_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| DownloadFailure::Other(format!("Cannot create partials dir: {e}")))?;
+            std::fs::create_dir_all(parent).map_err(|e| {
+                DownloadFailure::Other(tr!(
+                    "Cannot create partials dir: {e}",
+                    "Impossibile creare la cartella dei file parziali: {e}"
+                ))
+            })?;
         }
 
+        // A partial file that was removed or cut has nothing to resume
+        let is_intact = std::fs::metadata(&record.part_path).is_ok_and(|m| m.len() == total_size);
+        let in_vault = record.vault_mount.is_some();
         // Open and pre-allocate .part file (keep existing bytes for resume!)
         let file = OpenOptions::new()
             .create(true)
@@ -2686,9 +3257,18 @@ impl DownloadEngine {
             .read(true)
             .write(true)
             .open(&record.part_path)
-            .map_err(|e| DownloadFailure::Other(format!("Cannot open part file: {e}")))?;
-        file.set_len(total_size)
-            .map_err(|e| DownloadFailure::Other(format!("Cannot pre-allocate part file: {e}")))?;
+            .map_err(|e| {
+                DownloadFailure::Other(tr!(
+                    "Cannot open part file: {e}",
+                    "Impossibile aprire il file parziale: {e}"
+                ))
+            })?;
+        file.set_len(total_size).map_err(|e| {
+            DownloadFailure::Other(tr!(
+                "Cannot pre-allocate part file: {e}",
+                "Impossibile riservare lo spazio per il file: {e}"
+            ))
+        })?;
         let shared_file = Arc::new(file);
 
         // Load existing chunks for resume, or create fresh chunks
@@ -2696,6 +3276,9 @@ impl DownloadEngine {
             .db
             .load_chunks(record.id)
             .map_err(|e| DownloadFailure::Other(e.to_string()))?;
+        if !is_intact {
+            chunks.clear();
+        }
 
         if chunks.is_empty() {
             let chunk_size = total_size / num_conns as u64;
@@ -2725,68 +3308,62 @@ impl DownloadEngine {
             .downloaded
             .store(already_downloaded, Ordering::Relaxed);
 
-        // Build shared work-stealing chunk pool
-        let active_chunks: Vec<Arc<ActiveChunk>> = chunks
-            .into_iter()
-            .map(|c| {
-                Arc::new(ActiveChunk {
-                    chunk_index: c.chunk_index,
-                    start_byte: c.start_byte,
-                    current_byte: AtomicU64::new(c.current_byte),
-                    end_byte: AtomicU64::new(c.end_byte),
-                    done: AtomicBool::new(c.done || c.current_byte > c.end_byte),
-                })
-            })
-            .collect();
-
-        let initial_work: Vec<Arc<ActiveChunk>> = active_chunks
-            .iter()
-            .filter(|c| !c.done.load(Ordering::Relaxed))
-            .cloned()
-            .collect();
-
-        let pool = Arc::new(Mutex::new(active_chunks));
-        let client = self.http_client().await;
+        let pieces = Arc::new(Pieces::new(
+            record.id,
+            Arc::clone(&self.db),
+            chunks,
+            !in_vault,
+        ));
+        *metrics.pieces.lock().unwrap() = Some(Arc::clone(&pieces));
+        // Without a checksum there is no way to notice a server with a different file
+        let mirrors = if record.expected_checksum.is_some() {
+            record.mirrors.as_slice()
+        } else {
+            &[]
+        };
+        let job = Arc::new(ChunkJob {
+            client: self.http_client().await,
+            db: Arc::clone(&self.db),
+            limiter: Arc::clone(&self.limiter),
+            file: Arc::clone(&shared_file),
+            metrics: Arc::clone(metrics),
+            record: record.clone(),
+            sources: Sources::new(&record.url, mirrors),
+        });
         let mut handles = Vec::new();
 
-        for first_chunk in initial_work {
-            let client = client.clone();
-            let db = Arc::clone(&self.db);
-            let limiter = Arc::clone(&self.limiter);
-            let file = Arc::clone(&shared_file);
-            let metrics = Arc::clone(metrics);
-            let rec = record.clone();
-            let pool = Arc::clone(&pool);
-
+        for _ in 0..num_conns {
+            let job = Arc::clone(&job);
+            let pieces = Arc::clone(&pieces);
             handles.push(tokio::spawn(async move {
+                let metrics = &job.metrics;
                 metrics.active_chunks.fetch_add(1, Ordering::Relaxed);
-                let mut current_task = Some(first_chunk);
                 let mut outcome = Ok(());
-
-                while let Some(chunk) = current_task {
-                    match download_chunk_with_retry(
-                        &client, &db, &limiter, &file, &metrics, &rec, &chunk,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            if metrics.cancel_flag.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            // Work-stealing: halve the largest remaining active chunk!
-                            current_task = try_steal_chunk(&pool, &db, rec.id).await;
-                        }
-                        Err(e) => {
-                            outcome = Err(e);
-                            break;
-                        }
+                while let Some(piece) = pieces.take(&metrics.playhead).await {
+                    let result = job.download_with_retry(&piece).await;
+                    pieces.release(&piece);
+                    if metrics.cancel_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if result.is_err() {
+                        outcome = result;
+                        break;
                     }
                 }
-
                 metrics.active_chunks.fetch_sub(1, Ordering::Relaxed);
                 outcome
             }));
         }
+
+        let checkpoints = in_vault.then(|| {
+            let (pieces, file) = (Arc::clone(&pieces), Arc::clone(&shared_file));
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(VAULT_CHECKPOINT_INTERVAL).await;
+                    pieces.save_synced(&file).await;
+                }
+            })
+        });
 
         let mut first_err: Option<DownloadFailure> = None;
         for h in handles {
@@ -2806,16 +3383,24 @@ impl DownloadEngine {
         }
 
         // Persist latest chunk state on pause/exit
-        let all_chunks_complete = {
-            let guard = pool.lock().await;
-            let snapshot: Vec<ChunkState> = guard.iter().map(|c| c.to_state()).collect();
-            let _ = self.db.save_chunks(record.id, &snapshot);
-            let total_dl: u64 = snapshot.iter().map(|c| c.downloaded()).sum();
-            snapshot
-                .iter()
-                .all(|c| c.done && c.current_byte > c.end_byte)
-                && total_dl == total_size
-        };
+        if let Some(task) = checkpoints {
+            // Waited for: it holds the file, and the disk could not be closed
+            task.abort();
+            let _ = task.await;
+            pieces.save_synced(&shared_file).await;
+        } else {
+            pieces.save().await;
+        }
+        let snapshot = pieces.states().await;
+        let total_dl: u64 = snapshot.iter().map(|c| c.downloaded()).sum();
+        let all_chunks_complete = snapshot
+            .iter()
+            .all(|c| c.done && c.current_byte > c.end_byte)
+            && total_dl == total_size;
+        if all_chunks_complete {
+            // A connection may have given up on a part that another one completed
+            return Ok(());
+        }
 
         if let Some(err) = first_err {
             return Err(err);
@@ -2823,8 +3408,11 @@ impl DownloadEngine {
 
         if !metrics.cancel_flag.load(Ordering::SeqCst) && !all_chunks_complete {
             return Err(DownloadFailure::Other(
-                "Download incompleto: alcuni blocchi non hanno raggiunto la dimensione attesa"
-                    .into(),
+                t(
+                    "Incomplete download: some parts did not reach the expected size",
+                    "Download incompleto: alcuni blocchi non hanno raggiunto la dimensione attesa",
+                )
+                .into(),
             ));
         }
 
@@ -2867,8 +3455,12 @@ impl DownloadEngine {
         metrics: &Arc<LiveMetrics>,
     ) -> std::result::Result<(), DownloadFailure> {
         if let Some(parent) = record.part_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| DownloadFailure::Other(format!("Cannot create partials dir: {e}")))?;
+            std::fs::create_dir_all(parent).map_err(|e| {
+                DownloadFailure::Other(tr!(
+                    "Cannot create partials dir: {e}",
+                    "Impossibile creare la cartella dei file parziali: {e}"
+                ))
+            })?;
         }
 
         let mut existing_len = std::fs::metadata(&record.part_path)
@@ -2905,27 +3497,32 @@ impl DownloadEngine {
             resp = req.send() => resp,
             () = metrics.cancelled() => return Ok(()),
         }
-        .map_err(|e| DownloadFailure::Transient(format!("Request failed: {e}")))?;
+        .map_err(|e| {
+            DownloadFailure::Transient(tr!("Request failed: {e}", "Richiesta fallita: {e}"))
+        })?;
 
         let status = resp.status();
         if matches!(
             status,
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE
         ) {
-            return Err(DownloadFailure::LinkExpired(format!(
+            return Err(DownloadFailure::LinkExpired(tr!(
                 "Server returned HTTP {} (link may have expired)",
+                "Il server ha risposto HTTP {} (il link potrebbe essere scaduto)",
                 status.as_u16()
             )));
         }
         if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-            return Err(DownloadFailure::Transient(format!(
+            return Err(DownloadFailure::Transient(tr!(
                 "Server returned HTTP {}",
+                "Il server ha risposto HTTP {}",
                 status.as_u16()
             )));
         }
         if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
-            return Err(DownloadFailure::Other(format!(
+            return Err(DownloadFailure::Other(tr!(
                 "Server returned HTTP {}",
+                "Il server ha risposto HTTP {}",
                 status.as_u16()
             )));
         }
@@ -2944,10 +3541,19 @@ impl DownloadEngine {
             .write(true)
             .truncate(offset == 0)
             .open(&record.part_path)
-            .map_err(|e| DownloadFailure::Other(format!("Cannot open part file: {e}")))?;
+            .map_err(|e| {
+                DownloadFailure::Other(tr!(
+                    "Cannot open part file: {e}",
+                    "Impossibile aprire il file parziale: {e}"
+                ))
+            })?;
         if in_vault {
-            file.set_len(offset)
-                .map_err(|e| DownloadFailure::Other(format!("Cannot trim part file: {e}")))?;
+            file.set_len(offset).map_err(|e| {
+                DownloadFailure::Other(tr!(
+                    "Cannot trim part file: {e}",
+                    "Impossibile accorciare il file parziale: {e}"
+                ))
+            })?;
         }
         let checkpoint = |offset: u64| {
             if in_vault && file.sync_all().is_ok() {
@@ -2981,8 +3587,12 @@ impl DownloadEngine {
             match next_chunk {
                 Some(Ok(bytes)) => {
                     self.limiter.acquire(bytes.len()).await;
-                    file.write_all_at(&bytes, offset)
-                        .map_err(|e| DownloadFailure::Other(format!("Disk write error: {e}")))?;
+                    file.write_all_at(&bytes, offset).map_err(|e| {
+                        DownloadFailure::Other(tr!(
+                            "Disk write error: {e}",
+                            "Errore di scrittura sul disco: {e}"
+                        ))
+                    })?;
                     offset += bytes.len() as u64;
                     metrics.downloaded.store(offset, Ordering::Relaxed);
 
@@ -3012,7 +3622,10 @@ impl DownloadEngine {
                         DownloadStatus::Downloading,
                         None,
                     );
-                    return Err(DownloadFailure::Transient(format!("Stream error: {e}")));
+                    return Err(DownloadFailure::Transient(tr!(
+                        "Stream error: {e}",
+                        "Connessione interrotta: {e}"
+                    )));
                 }
                 None => break,
             }
@@ -3030,7 +3643,8 @@ impl DownloadEngine {
                 DownloadStatus::Downloading,
                 None,
             );
-            return Err(DownloadFailure::Transient(format!(
+            return Err(DownloadFailure::Transient(tr!(
+                "The connection was closed too early ({offset} / {expected_total} bytes)",
                 "Stream interrotto prematuramente ({offset} / {expected_total} byte)"
             )));
         }
@@ -3064,293 +3678,293 @@ enum DownloadFailure {
     LinkExpired(String),
     Transient(String),
     Other(String),
+    /// Not the server's fault: another one would not help.
+    Local(String),
 }
 
-struct ActiveChunk {
-    chunk_index: u32,
-    start_byte: u64,
-    current_byte: AtomicU64,
-    end_byte: AtomicU64,
-    done: AtomicBool,
+/// What the connections of a download share.
+struct ChunkJob {
+    client: Client,
+    db: Arc<Database>,
+    limiter: Arc<BandwidthLimiter>,
+    file: Arc<std::fs::File>,
+    metrics: Arc<LiveMetrics>,
+    record: DownloadRecord,
+    sources: Sources,
 }
 
-impl ActiveChunk {
-    fn to_state(&self) -> ChunkState {
-        ChunkState {
-            chunk_index: self.chunk_index,
-            start_byte: self.start_byte,
-            current_byte: self.current_byte.load(Ordering::Relaxed),
-            end_byte: self.end_byte.load(Ordering::Relaxed),
-            done: self.done.load(Ordering::Relaxed),
-        }
-    }
-}
-
-async fn try_steal_chunk(
-    pool: &Arc<Mutex<Vec<Arc<ActiveChunk>>>>,
-    db: &Arc<Database>,
-    download_id: Uuid,
-) -> Option<Arc<ActiveChunk>> {
-    let mut guard = pool.lock().await;
-    let mut best_idx: Option<usize> = None;
-    let mut best_remaining: u64 = 0;
-
-    for (idx, c) in guard.iter().enumerate() {
-        if c.done.load(Ordering::Relaxed) {
-            continue;
-        }
-        let cur = c.current_byte.load(Ordering::Relaxed);
-        let end = c.end_byte.load(Ordering::Relaxed);
-        if end > cur {
-            let rem = end - cur;
-            if rem >= MIN_STEAL_BYTES && rem > best_remaining {
-                best_remaining = rem;
-                best_idx = Some(idx);
-            }
-        }
-    }
-
-    let victim_idx = best_idx?;
-    let victim = &guard[victim_idx];
-    let cur = victim.current_byte.load(Ordering::Relaxed);
-    let old_end = victim.end_byte.load(Ordering::Relaxed);
-    if old_end <= cur || (old_end - cur) < MIN_STEAL_BYTES {
-        return None;
-    }
-
-    let mid = cur + (old_end - cur) / 2;
-    victim.end_byte.store(mid, Ordering::SeqCst);
-
-    let next_index = guard.iter().map(|c| c.chunk_index).max().unwrap_or(0) + 1;
-    let stolen = Arc::new(ActiveChunk {
-        chunk_index: next_index,
-        start_byte: mid + 1,
-        current_byte: AtomicU64::new(mid + 1),
-        end_byte: AtomicU64::new(old_end),
-        done: AtomicBool::new(false),
-    });
-    guard.push(Arc::clone(&stolen));
-
-    let snapshot: Vec<ChunkState> = guard.iter().map(|c| c.to_state()).collect();
-    let _ = db.save_chunks(download_id, &snapshot);
-
-    Some(stolen)
-}
-
-async fn download_chunk_with_retry(
-    client: &Client,
-    db: &Arc<Database>,
-    limiter: &Arc<BandwidthLimiter>,
-    file: &Arc<std::fs::File>,
-    metrics: &Arc<LiveMetrics>,
-    record: &DownloadRecord,
-    chunk: &Arc<ActiveChunk>,
-) -> std::result::Result<(), DownloadFailure> {
-    let mut attempt = 0usize;
-    loop {
-        match download_single_chunk(client, db, limiter, file, metrics, record, chunk).await {
-            Ok(()) => return Ok(()),
-            Err(DownloadFailure::Transient(msg))
-                if attempt < MAX_RETRY_ATTEMPTS && !metrics.cancel_flag.load(Ordering::SeqCst) =>
-            {
-                let delay = RETRY_BACKOFF_SECS[attempt.min(RETRY_BACKOFF_SECS.len() - 1)];
-                attempt += 1;
-                warn!(
-                    "Chunk {} transient error (retry {}/{} in {}s): {}",
-                    chunk.chunk_index, attempt, MAX_RETRY_ATTEMPTS, delay, msg
-                );
-                tokio::time::sleep(Duration::from_secs(delay)).await;
-                if metrics.cancel_flag.load(Ordering::SeqCst) {
-                    return Ok(());
+impl ChunkJob {
+    async fn download_with_retry(&self, chunk: &Piece) -> std::result::Result<(), DownloadFailure> {
+        let cancelled = || self.metrics.cancel_flag.load(Ordering::SeqCst);
+        // Each of the other servers is worth one more attempt
+        let others = self.sources.count() - 1;
+        let mut attempt = 0usize;
+        loop {
+            let source = self.sources.pick();
+            let result = self.download_once(chunk, source).await;
+            self.sources.release(source, result.is_err());
+            let msg = match result {
+                Ok(()) => return Ok(()),
+                Err(e @ DownloadFailure::Local(_)) => return Err(e),
+                Err(DownloadFailure::Transient(msg)) if attempt < MAX_RETRY_ATTEMPTS + others => {
+                    msg
                 }
+                Err(DownloadFailure::Other(msg) | DownloadFailure::LinkExpired(msg))
+                    if attempt < others =>
+                {
+                    msg
+                }
+                Err(DownloadFailure::Transient(msg)) => return Err(DownloadFailure::Other(msg)),
+                Err(e) => return Err(e),
+            };
+            if cancelled() {
+                return Ok(());
             }
-            Err(DownloadFailure::Transient(msg)) => return Err(DownloadFailure::Other(msg)),
-            Err(e) => return Err(e),
+            // Another server can be tried at once, the same one needs some time
+            let delay = match attempt.checked_sub(others) {
+                Some(n) => RETRY_BACKOFF_SECS[n.min(RETRY_BACKOFF_SECS.len() - 1)],
+                None => 0,
+            };
+            attempt += 1;
+            warn!(
+                "Chunk {} error (retry {}/{} in {}s): {}",
+                chunk.index,
+                attempt,
+                MAX_RETRY_ATTEMPTS + others,
+                delay,
+                msg
+            );
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            if cancelled() {
+                return Ok(());
+            }
         }
     }
-}
 
-async fn download_single_chunk(
-    client: &Client,
-    db: &Arc<Database>,
-    limiter: &Arc<BandwidthLimiter>,
-    file: &Arc<std::fs::File>,
-    metrics: &Arc<LiveMetrics>,
-    record: &DownloadRecord,
-    chunk: &Arc<ActiveChunk>,
-) -> std::result::Result<(), DownloadFailure> {
-    let cur_start = chunk.current_byte.load(Ordering::Relaxed);
-    let cur_end = chunk.end_byte.load(Ordering::Relaxed);
-    if cur_start > cur_end {
-        chunk.done.store(true, Ordering::Relaxed);
-        return Ok(());
+    /// In a vault the progress is saved by the checkpoints instead.
+    fn save_progress(&self, chunk: &Piece) {
+        if self.record.vault_mount.is_none() {
+            let _ = self.db.update_chunk(self.record.id, &chunk.to_state());
+        }
     }
 
-    let mut req = client.get(&record.url).header(
-        USER_AGENT,
-        record
+    /// Returns `Ok` with the part unfinished if the download is stopped or the player jumped.
+    async fn download_once(
+        &self,
+        chunk: &Piece,
+        source: usize,
+    ) -> std::result::Result<(), DownloadFailure> {
+        let Self {
+            limiter,
+            file,
+            metrics,
+            record,
+            ..
+        } = self;
+        let url = self.sources.url(source);
+        let is_mirror = source > 0;
+        let jumps = metrics.playhead.jumps();
+        let cur_start = chunk.position();
+        let cur_end = chunk.last();
+        if cur_start > cur_end {
+            chunk.done.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let mut req = self.client.get(url).header(
+            USER_AGENT,
+            record
+                .headers
+                .user_agent
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(DEFAULT_USER_AGENT),
+        );
+        if let Some(cookie) = record
             .headers
-            .user_agent
+            .cookie
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(DEFAULT_USER_AGENT),
-    );
-    if let Some(cookie) = record
-        .headers
-        .cookie
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        req = req.header(COOKIE, cookie);
-    }
-    if let Some(referer) = record
-        .headers
-        .referer
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        req = req.header(REFERER, referer);
-    }
+            .filter(|s| !is_mirror && !s.trim().is_empty())
+        {
+            req = req.header(COOKIE, cookie);
+        }
+        if let Some(referer) = record
+            .headers
+            .referer
+            .as_deref()
+            .filter(|s| !is_mirror && !s.trim().is_empty())
+        {
+            req = req.header(REFERER, referer);
+        }
 
-    req = req.header(RANGE, format!("bytes={cur_start}-{cur_end}"));
-    if let Some(etag) = &record.etag {
-        req = req.header(IF_RANGE, etag.as_str());
-    } else if let Some(lm) = &record.last_modified {
-        req = req.header(IF_RANGE, lm.as_str());
-    }
+        req = req.header(RANGE, format!("bytes={cur_start}-{cur_end}"));
+        // The version tag of a server means nothing to the others
+        let version = record.etag.as_ref().or(record.last_modified.as_ref());
+        if let Some(version) = version.filter(|_| !is_mirror) {
+            req = req.header(IF_RANGE, version.as_str());
+        }
 
-    let resp = tokio::select! {
-        resp = req.send() => resp,
-        () = metrics.cancelled() => return Ok(()),
-    }
-    .map_err(|e| {
-        DownloadFailure::Transient(format!("Chunk {} request failed: {e}", chunk.chunk_index))
-    })?;
+        let resp = tokio::select! {
+            resp = req.send() => resp,
+            () = metrics.cancelled() => return Ok(()),
+        }
+        .map_err(|e| {
+            DownloadFailure::Transient(tr!(
+                "Chunk {} request failed: {e}",
+                "Blocco {}: richiesta fallita: {e}",
+                chunk.index
+            ))
+        })?;
 
-    let status = resp.status();
-    if matches!(
-        status,
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE
-    ) {
-        return Err(DownloadFailure::LinkExpired(format!(
-            "HTTP {} (link expired or auth required)",
-            status.as_u16()
-        )));
-    }
-    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-        return Err(DownloadFailure::Transient(format!(
-            "Chunk {} returned HTTP {}",
-            chunk.chunk_index,
-            status.as_u16()
-        )));
-    }
-    if status != StatusCode::PARTIAL_CONTENT {
-        if status == StatusCode::OK {
-            return Err(DownloadFailure::Other(format!(
-                "Chunk {} rifiutato: il server ha risposto HTTP 200 invece di 206 Partial Content (file modificato o Range non supportato)",
-                chunk.chunk_index
+        let status = resp.status();
+        if matches!(
+            status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE
+        ) {
+            return Err(DownloadFailure::LinkExpired(tr!(
+                "HTTP {} (link expired or auth required)",
+                "HTTP {} (link scaduto o accesso richiesto)",
+                status.as_u16()
             )));
         }
-        return Err(DownloadFailure::Other(format!(
-            "Chunk {} returned HTTP {}",
-            chunk.chunk_index,
-            status.as_u16()
-        )));
-    }
-    if let Some(cr) = resp
-        .headers()
-        .get(CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-    {
-        let expected_prefix = format!("bytes {cur_start}-");
-        if !cr.trim().starts_with(&expected_prefix) {
-            return Err(DownloadFailure::Other(format!(
-                "Chunk {} Content-Range inatteso: {}",
-                chunk.chunk_index, cr
+        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            return Err(DownloadFailure::Transient(tr!(
+                "Chunk {} returned HTTP {}",
+                "Blocco {}: il server ha risposto HTTP {}",
+                chunk.index,
+                status.as_u16()
             )));
         }
-    }
-
-    let mut stream = resp.bytes_stream();
-    let mut cancel_rx = metrics.cancel_tx.subscribe();
-    if metrics.cancel_flag.load(Ordering::SeqCst) {
-        return Ok(());
-    }
-    let mut last_flush = Instant::now();
-
-    loop {
-        let next = tokio::select! {
-            _ = cancel_rx.changed() => {
-                if metrics.cancel_flag.load(Ordering::SeqCst) {
-                    let _ = db.update_chunk(record.id, &chunk.to_state());
-                    return Ok(());
-                }
-                continue;
-            }
-            item = stream.next() => item,
-        };
-
-        match next {
-            Some(Ok(bytes)) => {
-                if bytes.is_empty() {
-                    continue;
-                }
-                limiter.acquire(bytes.len()).await;
-
-                // Re-read end_byte dynamically in case another worker stole our tail!
-                let cur = chunk.current_byte.load(Ordering::Relaxed);
-                let end = chunk.end_byte.load(Ordering::Relaxed);
-                if cur > end {
-                    break;
-                }
-
-                let max_writable = ((end - cur) + 1) as usize;
-                let slice = &bytes[..bytes.len().min(max_writable)];
-
-                file.write_all_at(slice, cur)
-                    .map_err(|e| DownloadFailure::Other(format!("Disk write error: {e}")))?;
-
-                let next_cur = cur + slice.len() as u64;
-                chunk.current_byte.store(next_cur, Ordering::Relaxed);
-                metrics
-                    .downloaded
-                    .fetch_add(slice.len() as u64, Ordering::Relaxed);
-
-                if last_flush.elapsed() >= Duration::from_millis(500) {
-                    let _ = db.update_chunk(record.id, &chunk.to_state());
-                    last_flush = Instant::now();
-                }
-
-                if next_cur > chunk.end_byte.load(Ordering::Relaxed) {
-                    break;
-                }
-            }
-            Some(Err(e)) => {
-                let _ = db.update_chunk(record.id, &chunk.to_state());
-                return Err(DownloadFailure::Transient(format!(
-                    "Chunk {} stream error: {e}",
-                    chunk.chunk_index
+        if status != StatusCode::PARTIAL_CONTENT {
+            if status == StatusCode::OK {
+                return Err(DownloadFailure::Other(tr!(
+                    "Part {} refused: the server replied HTTP 200 instead of 206 Partial Content (file changed or Range not supported)",
+                    "Chunk {} rifiutato: il server ha risposto HTTP 200 invece di 206 Partial Content (file modificato o Range non supportato)",
+                    chunk.index
                 )));
             }
-            None => break,
+            return Err(DownloadFailure::Other(tr!(
+                "Chunk {} returned HTTP {}",
+                "Blocco {}: il server ha risposto HTTP {}",
+                chunk.index,
+                status.as_u16()
+            )));
         }
-    }
+        if let Some(cr) = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+        {
+            let expected_prefix = format!("bytes {cur_start}-");
+            let same_size = record
+                .total_size
+                .is_none_or(|size| cr.trim().ends_with(&format!("/{size}")));
+            if !cr.trim().starts_with(&expected_prefix) || (is_mirror && !same_size) {
+                return Err(DownloadFailure::Other(tr!(
+                    "Part {}: unexpected Content-Range: {}",
+                    "Chunk {} Content-Range inatteso: {}",
+                    chunk.index,
+                    cr
+                )));
+            }
+        }
 
-    let cur = chunk.current_byte.load(Ordering::Relaxed);
-    let end = chunk.end_byte.load(Ordering::Relaxed);
-    if cur > end {
-        chunk.done.store(true, Ordering::Relaxed);
-        let _ = db.update_chunk(record.id, &chunk.to_state());
-        Ok(())
-    } else if metrics.cancel_flag.load(Ordering::SeqCst) {
-        let _ = db.update_chunk(record.id, &chunk.to_state());
-        Ok(())
-    } else {
-        let _ = db.update_chunk(record.id, &chunk.to_state());
-        Err(DownloadFailure::Transient(format!(
-            "Chunk {} chiuso prematuramente (EOF a {cur}/{end})",
-            chunk.chunk_index
-        )))
+        let mut stream = resp.bytes_stream();
+        let has_alternatives = self.sources.count() > 1;
+        let mut cancel_rx = metrics.cancel_tx.subscribe();
+        if metrics.cancel_flag.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut last_flush = Instant::now();
+
+        loop {
+            let next = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if metrics.cancel_flag.load(Ordering::SeqCst) {
+                        self.save_progress(chunk);
+                        return Ok(());
+                    }
+                    continue;
+                }
+                item = stream.next() => item,
+                () = tokio::time::sleep(STALLED_MIRROR), if has_alternatives => {
+                    self.save_progress(chunk);
+                    return Err(DownloadFailure::Transient(t("The server has stopped sending data", "Il server non invia più dati").into()));
+                }
+            };
+
+            match next {
+                Some(Ok(bytes)) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    limiter.acquire(bytes.len()).await;
+
+                    // Re-read end_byte dynamically in case another worker stole our tail!
+                    let cur = chunk.position();
+                    let end = chunk.last();
+                    if cur > end {
+                        break;
+                    }
+
+                    let max_writable = ((end - cur) + 1) as usize;
+                    let slice = &bytes[..bytes.len().min(max_writable)];
+
+                    file.write_all_at(slice, cur).map_err(|e| {
+                        DownloadFailure::Local(tr!(
+                            "Disk write error: {e}",
+                            "Errore di scrittura sul disco: {e}"
+                        ))
+                    })?;
+
+                    let next_cur = cur + slice.len() as u64;
+                    chunk.current.store(next_cur, Ordering::Relaxed);
+                    metrics
+                        .downloaded
+                        .fetch_add(slice.len() as u64, Ordering::Relaxed);
+
+                    if last_flush.elapsed() >= Duration::from_millis(500) {
+                        self.save_progress(chunk);
+                        last_flush = Instant::now();
+                    }
+
+                    if next_cur > chunk.last() {
+                        break;
+                    }
+                    if metrics.playhead.jumps() != jumps && metrics.playhead.is_far_from(next_cur) {
+                        self.save_progress(chunk);
+                        return Ok(());
+                    }
+                }
+                Some(Err(e)) => {
+                    self.save_progress(chunk);
+                    return Err(DownloadFailure::Transient(tr!(
+                        "Chunk {} stream error: {e}",
+                        "Blocco {}: connessione interrotta: {e}",
+                        chunk.index
+                    )));
+                }
+                None => break,
+            }
+        }
+
+        let cur = chunk.position();
+        let end = chunk.last();
+        if cur > end {
+            chunk.done.store(true, Ordering::Relaxed);
+            self.save_progress(chunk);
+            Ok(())
+        } else if metrics.cancel_flag.load(Ordering::SeqCst) {
+            self.save_progress(chunk);
+            Ok(())
+        } else {
+            self.save_progress(chunk);
+            Err(DownloadFailure::Transient(tr!(
+                "Part {} closed too early (EOF at {cur}/{end})",
+                "Chunk {} chiuso prematuramente (EOF a {cur}/{end})",
+                chunk.index
+            )))
+        }
     }
 }
 
@@ -3375,9 +3989,10 @@ async fn verify_file_checksum(path: &Path, expected_raw: &str) -> Result<()> {
         "sha256" => Some(&ring::digest::SHA256),
         "md5" => None,
         _ => {
-            return Err(anyhow!(
+            return Err(anyhow!(t(
+                "Invalid checksum format (use 64 hex characters for SHA256, 128 for SHA512 or 32 for MD5)",
                 "Formato checksum non valido (usa 64 caratteri hex per SHA256, 128 per SHA512 o 32 per MD5)"
-            ));
+            )));
         }
     };
 
@@ -3416,11 +4031,12 @@ async fn verify_file_checksum(path: &Path, expected_raw: &str) -> Result<()> {
     };
 
     if actual_hex != hex {
-        return Err(anyhow!(
+        return Err(anyhow!(tr!(
+            "The downloaded file is corrupted or different from the published one: expected checksum {}…, computed {}…",
             "Il file scaricato è corrotto o diverso da quello pubblicato: checksum atteso {}…, calcolato {}…",
             hex.get(..12).unwrap_or(hex),
             &actual_hex[..actual_hex.len().min(12)]
-        ));
+        )));
     }
 
     Ok(())
@@ -3532,6 +4148,38 @@ fn resolve_dest_path(dest_dir: &Path, filename: &str, policy: ConflictPolicy) ->
     }
 }
 
+fn is_gallery(record: &DownloadRecord) -> bool {
+    record
+        .media_options
+        .as_ref()
+        .is_some_and(|o| o.mode == MediaMode::Gallery)
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
+    match (Url::parse(a), Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+/// Many sites serve images from addresses with no extension, or with one that no program knows.
+fn with_image_extension(filename: String, content_type: Option<&str>) -> String {
+    let kind = content_type.unwrap_or("").split(';').next().unwrap_or("");
+    let ext = match kind.trim() {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/avif" => "avif",
+        _ => return filename,
+    };
+    match filename.rsplit_once('.') {
+        Some((stem, "pnj" | "gifv" | "bin")) => format!("{stem}.{ext}"),
+        Some((_, old)) if (1..=5).contains(&old.len()) => filename,
+        _ => format!("{filename}.{ext}"),
+    }
+}
+
 pub fn extract_filename(headers: &reqwest::header::HeaderMap, final_url: &str) -> String {
     if let Some(cd) = headers
         .get(CONTENT_DISPOSITION)
@@ -3617,6 +4265,13 @@ pub fn filename_from_url(raw_url: &str) -> String {
         }
     }
     "download.bin".to_string()
+}
+
+/// Name of a file from the title of a page: a `/` in it does not separate folders.
+pub fn filename_from_title(title: &str) -> String {
+    let title = title.replace(['/', '\\'], "-");
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    sanitize_filename(&title)
 }
 
 pub fn sanitize_filename(name: &str) -> String {

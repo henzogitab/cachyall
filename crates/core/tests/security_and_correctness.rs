@@ -116,8 +116,8 @@ async fn multi_chunk_rejects_http_200_on_range_request() {
         socket_path: base_tmp.join("test.sock"),
         default_download_dir: dest_dir.clone(),
         default_video_dir: dest_dir.join("Video"),
-        default_audio_dir: dest_dir.join("Musica"),
-        default_document_dir: dest_dir.join("Documenti"),
+        default_audio_dir: dest_dir.join("Music"),
+        default_document_dir: dest_dir.join("Documents"),
     };
 
     let engine = DownloadEngine::new(&paths).unwrap();
@@ -213,8 +213,8 @@ async fn single_stream_rejects_truncated_eof() {
         socket_path: base_tmp.join("test.sock"),
         default_download_dir: dest_dir.clone(),
         default_video_dir: dest_dir.join("Video"),
-        default_audio_dir: dest_dir.join("Musica"),
-        default_document_dir: dest_dir.join("Documenti"),
+        default_audio_dir: dest_dir.join("Music"),
+        default_document_dir: dest_dir.join("Documents"),
     };
 
     let engine = DownloadEngine::new(&paths).unwrap();
@@ -280,8 +280,8 @@ fn vault_streaming_reencrypt_zero_plaintext_roundtrip() {
 
     let s1: [u8; 16] = random_bytes().unwrap();
     let s2: [u8; 16] = random_bytes().unwrap();
-    let k1 = derive_key("vecchia-master", &s1);
-    let k2 = derive_key("nuova-master", &s2);
+    let k1 = derive_key("first-master", &s1);
+    let k2 = derive_key("second-master", &s2);
 
     encrypt_file_streaming(&plain_path, &v1_path, &k1, false, &[0u8; 16]).unwrap();
     let n = reencrypt_file_streaming(&v1_path, &v2_path, &k1, &k2).unwrap();
@@ -324,8 +324,8 @@ async fn crash_in_phase1_orphaned_reenc_is_deleted_not_applied() {
         socket_path: base_tmp.join("test.sock"),
         default_download_dir: dest_dir.clone(),
         default_video_dir: dest_dir.join("Video"),
-        default_audio_dir: dest_dir.join("Musica"),
-        default_document_dir: dest_dir.join("Documenti"),
+        default_audio_dir: dest_dir.join("Music"),
+        default_document_dir: dest_dir.join("Documents"),
     };
 
     // Setup DB with a real vault item encrypted with the OLD master key

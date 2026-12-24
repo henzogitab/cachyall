@@ -175,10 +175,42 @@ impl Database {
             )?;
             conn.pragma_update(None, "user_version", 5i64)?;
         }
+        if current_version < 6 {
+            let existing_cols = table_columns(&conn, "downloads")?;
+            if !existing_cols.iter().any(|c| c == "mirrors_json") {
+                conn.execute("ALTER TABLE downloads ADD COLUMN mirrors_json TEXT", [])?;
+            }
+            conn.pragma_update(None, "user_version", 6i64)?;
+        }
+
+        if current_version < 7 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS known_remote_mounts (path TEXT PRIMARY KEY);",
+            )?;
+            conn.pragma_update(None, "user_version", 7i64)?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// The language chosen in the settings, for the programs that do not talk to the daemon.
+    pub fn saved_language(path: &Path) -> crate::models::Language {
+        #[derive(serde::Deserialize)]
+        struct Saved {
+            language: crate::models::Language,
+        }
+        let read = || -> Result<Saved> {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+            let raw: String = Connection::open_with_flags(path, flags)?.query_row(
+                "SELECT value FROM settings WHERE key = 'app_settings'",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw)?)
+        };
+        read().map(|s| s.language).unwrap_or_default()
     }
 
     pub fn load_settings(&self, paths: &AppPaths) -> Result<Settings> {
@@ -197,6 +229,16 @@ impl Database {
             if settings.categories.is_empty() {
                 settings.categories = paths.default_categories();
             }
+            // Up to 1.1.0 these file types were saved with their Italian name
+            for rule in &mut settings.categories {
+                let name = match rule.name.as_str() {
+                    "Archivi" => "Archives",
+                    "Documenti" => "Documents",
+                    "Immagini" => "Images",
+                    _ => continue,
+                };
+                rule.name = name.into();
+            }
             return Ok(settings);
         }
 
@@ -209,7 +251,7 @@ impl Database {
             categories: paths.default_categories(),
             proxy_url: None,
             theme: crate::models::ThemeMode::Dark,
-            language: crate::models::Language::Auto,
+            language: crate::models::Language::En,
             conflict_policy: crate::models::ConflictPolicy::Rename,
             ytdlp_cookies_browser: None,
             schedule: crate::models::ScheduleConfig::default(),
@@ -260,8 +302,8 @@ impl Database {
                 total_size, downloaded_bytes, etag, last_modified,
                 supports_ranges, status, error_message, created_at,
                 kind, media_options_json, priority, expected_checksum, requires_file_password,
-                dest_mount, vault_mount, checksum_url
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                dest_mount, vault_mount, checksum_url, mirrors_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
             ON CONFLICT(id) DO UPDATE SET
                 url = excluded.url,
                 filename = excluded.filename,
@@ -282,7 +324,8 @@ impl Database {
                 requires_file_password = excluded.requires_file_password,
                 dest_mount = excluded.dest_mount,
                 vault_mount = excluded.vault_mount,
-                checksum_url = excluded.checksum_url",
+                checksum_url = excluded.checksum_url,
+                mirrors_json = excluded.mirrors_json",
             params![
                 rec.id.to_string(),
                 rec.url,
@@ -306,6 +349,7 @@ impl Database {
                 rec.dest_mount.as_ref().map(|p| p.to_string_lossy()),
                 rec.vault_mount.as_ref().map(|p| p.to_string_lossy()),
                 rec.checksum_url,
+                serde_json::to_string(&rec.mirrors)?,
             ],
         )?;
         Ok(())
@@ -349,7 +393,7 @@ impl Database {
                     total_size, downloaded_bytes, etag, last_modified,
                     supports_ranges, status, error_message, created_at,
                     kind, media_options_json, priority, expected_checksum,
-                    requires_file_password, dest_mount, vault_mount, checksum_url
+                    requires_file_password, dest_mount, vault_mount, checksum_url, mirrors_json
              FROM downloads
              ORDER BY priority DESC, created_at ASC",
         )?;
@@ -391,6 +435,10 @@ impl Database {
                 dest_mount: row.get::<_, Option<String>>(19)?.map(PathBuf::from),
                 vault_mount: row.get::<_, Option<String>>(20)?.map(PathBuf::from),
                 checksum_url: row.get(21)?,
+                mirrors: row
+                    .get::<_, Option<String>>(22)?
+                    .and_then(|m| serde_json::from_str(&m).ok())
+                    .unwrap_or_default(),
             })
         })?;
 
@@ -535,6 +583,22 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR IGNORE INTO known_vault_mounts (path) VALUES (?1)",
+            params![mount.to_string_lossy().as_ref()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_known_remote_mounts(&self) -> Result<Vec<PathBuf>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT path FROM known_remote_mounts")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_known_remote_mount(&self, mount: &Path) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO known_remote_mounts (path) VALUES (?1)",
             params![mount.to_string_lossy().as_ref()],
         )?;
         Ok(())
@@ -810,4 +874,28 @@ fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
         cols.push(r?);
     }
     Ok(cols)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_of_version_1_1_0_keep_their_folders() {
+        let file = std::env::temp_dir().join(format!("cachyall-{}.db", uuid::Uuid::new_v4()));
+        let paths = AppPaths::discover();
+        let db = Database::open(&file).unwrap();
+        let mut old = db.load_settings(&paths).unwrap();
+        let archives = &mut old.categories[3];
+        assert_eq!(archives.name, "Archives");
+        archives.name = "Archivi".into();
+        archives.dest_dir = Some("/data/zip".into());
+        db.save_settings(&old).unwrap();
+
+        let new = db.load_settings(&paths).unwrap();
+        assert_eq!(new.categories[3].name, "Archives");
+        assert_eq!(new.categories[3].dest_dir, Some("/data/zip".into()));
+        drop(db);
+        std::fs::remove_file(&file).unwrap();
+    }
 }

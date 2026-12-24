@@ -8,7 +8,7 @@ A fast, lightweight, native Wayland download & media manager written in **Rust**
 - **Multi-connection HTTP/HTTPS** with dynamic **work-stealing** across chunks and crash-safe **resume** (`Accept-Ranges`, `ETag`/`If-Range`, SQLite WAL).
 - **Auto-retry with exponential backoff** (`1s → 3s → 6s`) on transient network/5xx errors, plus expired-link URL refresh without losing downloaded bytes.
 - **Separate partials directory**: `.part` files live in `~/.local/share/cachyall/partials/` and are moved atomically (or copied cross-device) to your destination folder only at 100% completion.
-- **Lex specialis folder routing**: set a generic **Catch-All** folder (`~/Downloads`) plus optional per-type overrides (**Video**, **Audio**, **ISO**, **Archivi**, **Documenti**) — leave any category empty to use Catch-All.
+- **Lex specialis folder routing**: set a generic **Catch-All** folder (`~/Downloads`) plus optional per-type overrides (**Video**, **Audio**, **ISO**, **Archives**, **Documents**) — leave any category empty to use Catch-All.
 - **Zero history on disk**: completed and cancelled downloads are immediately deleted from SQLite; only partial and queued downloads persist across reboots.
 - **Checksum verification (SHA256 / MD5)**: optional hash check before finalizing downloads.
 - **Queue priority (`↑` / `↓`)**, **dynamic speed limiter**, **HTTP Proxy**, **hourly scheduler**, and **post-queue system actions** (*Suspend* / *Shutdown* via `systemd`) with automatic **sleep inhibition** while downloading.
@@ -17,8 +17,13 @@ A fast, lightweight, native Wayland download & media manager written in **Rust**
 ### Video, Audio & Subtitles (`yt-dlp` + `ffmpeg`)
 - **Video + Audio** with dynamically probed resolutions (`4K`, `1440p`, `1080p`, `720p`, …) and container choice (`mp4`, `mkv`, `webm`).
 - **Audio Only** extraction (`mp3`, `opus`, `m4a`, `flac`).
-- **Subtitles**: download separate `.srt` files next to the video, **burn subtitles** into the video via `ffmpeg`, or download **subtitles only (`.srt`)**, with language selector (`IT + EN`, `Italiano`, `Inglese`, `Tutte`).
+- **Subtitles**: download separate `.srt` files next to the video, **burn subtitles** into the video via `ffmpeg`, or download **subtitles only (`.srt`)**, with language selector (`IT + EN`, `Italian`, `English`, `All`).
 - **Embedded metadata, cover art & chapters** (`--embed-metadata --embed-thumbnail --embed-chapters`), **SponsorBlock**, **Clip time range** (`01:30-03:45`), and **chronological `YYYY-MM-DD` / `001` filename prefixes** for playlists & channels.
+- **Several servers at once (Metalink)**: a `.meta4` / `.metalink` link, or the list published next to a large file, spreads the connections over all the mirrors; the result is always verified with the declared checksum.
+- **Watch while downloading**: opens an unfinished video or audio file in mpv, Haruna, VLC... downloading first what is being played.
+- **Sandboxed `yt-dlp` and `ffmpeg`**: thanks to Landlock and seccomp they only reach the folder of the download, not your files.
+- **Encrypted storage**: Cryptomator, gocryptfs, Plasma Vaults, VeraCrypt volumes and external LUKS disks. Unfinished files stay inside them; if they are closed the download waits, and resumes when they are opened again.
+- **Whole blogs and galleries**: Tumblr, DeviantArt, ArtStation, Flickr... through the optional `gallery-dl` (`sudo pacman -S gallery-dl`), resumable and sandboxed.
 - **Follow a link**: periodic checks of a channel, playlist or file, downloading only what is new, even with the app closed (systemd user timer, nothing stays in memory). Only a hash of each item seen is stored.
 - **LinkGrabber tab**: analyze multiple URLs, `.txt` lists, or full playlists/channels at once with live **search filter**, **All/None** toggle, **automatic playlist subfolder**, and optional **Clipboard Watcher**.
 
@@ -29,6 +34,7 @@ A fast, lightweight, native Wayland download & media manager written in **Rust**
   - **Video DownloadHelper-style media sniffer** (read-only `webRequest`): detects HLS (`.m3u8`, auto-inspecting `#EXT-X-STREAM-INF` masters, resolution & duration), DASH (`.mpd`), and direct `.mp4`/`.webm` streams.
 - **Runs independently of the browser**: close Brave and CachyAll keeps downloading in the **KDE Plasma system tray** (`iced::daemon` + `ksni`, true close-to-tray on Wayland).
 - **On-demand lifecycle**: zero autostart at boot; launches manually or automatically when the browser sends a download.
+- **English or Italian** interface, chosen in Settings → Appearance (English by default).
 - **Dark / Light theme** selector and **full CLI** (`cachyall add`, `status`, `pause-all`, `resume-all`, `quit`).
 
 ## Install (CachyOS / Arch Linux)
@@ -36,6 +42,7 @@ A fast, lightweight, native Wayland download & media manager written in **Rust**
 Optional media dependencies:
 ```bash
 sudo pacman -S yt-dlp ffmpeg
+sudo pacman -S gallery-dl   # optional: whole blogs and galleries
 ```
 
 ### Option A — Install as an Arch/CachyOS package (`makepkg -si`)
@@ -98,6 +105,7 @@ Exposed MCP tools: `list_downloads`, `add_download` (HTTP + video/audio/subtitle
 ## Packaging (AUR & GitHub Releases)
 
 - Arch/CachyOS AUR `PKGBUILD`: [`packaging/PKGBUILD`](packaging/PKGBUILD)
+- What changed in each version: [`CHANGELOG.md`](CHANGELOG.md)
 - Package browser extensions for GitHub Releases: `./packaging/package-extensions.sh`
 
 ## License

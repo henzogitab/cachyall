@@ -1,6 +1,11 @@
 use anyhow::{Context, Result, anyhow};
 use cachyall_core::config::validate_http_url;
-use cachyall_core::{AppPaths, BrowserInterceptPayload, GuiAction, IpcRequest, IpcResponse};
+use cachyall_core::db::Database;
+use cachyall_core::i18n::{set_language, t};
+use cachyall_core::tr;
+use cachyall_core::{
+    AppPaths, BrowserInterceptPayload, GrabRequest, GuiAction, IpcRequest, IpcResponse,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -15,8 +20,9 @@ struct NativeIncoming {
     payload: Option<BrowserInterceptPayload>,
     #[serde(default)]
     url: Option<String>,
-    #[serde(default)]
-    urls: Vec<String>,
+    /// Links to analyse.
+    #[serde(flatten)]
+    grab: Option<GrabRequest>,
 }
 
 #[derive(Debug, Serialize)]
@@ -46,6 +52,7 @@ fn main() {
 fn run() -> Result<Option<String>> {
     let msg: NativeIncoming = read_native_message()?;
     let paths = AppPaths::discover();
+    set_language(Database::saved_language(&paths.db_path));
 
     match msg.action.as_str() {
         // The version tells the extension what it can ask for
@@ -63,17 +70,27 @@ fn run() -> Result<Option<String>> {
                 },
             )
         }
+        "gallery" => {
+            let url = msg.url.ok_or_else(|| anyhow!("Missing url"))?;
+            validate_http_url(&url)?;
+            send_to_daemon(
+                &paths,
+                &IpcRequest::OpenInGui {
+                    action: GuiAction::Gallery { url },
+                },
+            )
+        }
         "grab" => {
-            let mut urls = msg.urls;
-            urls.retain(|u| validate_http_url(u).is_ok());
-            urls.truncate(MAX_GRABBED_LINKS);
-            if urls.is_empty() {
-                return Err(anyhow!("Nessun link valido"));
+            let mut grab = msg.grab.unwrap_or_default();
+            grab.urls.retain(|u| validate_http_url(u).is_ok());
+            grab.urls.truncate(MAX_GRABBED_LINKS);
+            if grab.urls.is_empty() {
+                return Err(anyhow!(t("No valid links", "Nessun link valido")));
             }
             send_to_daemon(
                 &paths,
                 &IpcRequest::OpenInGui {
-                    action: GuiAction::Grab { urls },
+                    action: GuiAction::Grab(grab),
                 },
             )
         }
@@ -183,8 +200,13 @@ fn spawn_cachyall_detached() -> Result<()> {
         });
     }
 
-    cmd.spawn()
-        .with_context(|| format!("Failed to launch {}", gui_bin.display()))?;
+    cmd.spawn().with_context(|| {
+        tr!(
+            "Failed to launch {}",
+            "Impossibile avviare {}",
+            gui_bin.display()
+        )
+    })?;
     Ok(())
 }
 
