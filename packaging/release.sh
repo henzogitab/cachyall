@@ -6,7 +6,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 fail() { echo "✗ $*" >&2; exit 1; }
 step() { echo; echo "==> $*"; }
 
-repo="https://github.com/henzogitab/cachyall"
+repo="https://github.com/henzogitab/catchyall"
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 tag="v${version}"
 notes="dist/RELEASE_NOTES.md"
@@ -28,7 +28,7 @@ bash packaging/package-extensions.sh
 
 step "Publishing the tag ${tag}"
 if ! git rev-parse -q --verify "refs/tags/${tag}" > /dev/null; then
-  git tag -a "$tag" -m "CachyAll ${tag}"
+  git tag -a "$tag" -m "CatchyAll ${tag}"
 fi
 git push origin main "$tag"
 
@@ -50,16 +50,16 @@ if [[ -n "$(git status --porcelain packaging)" ]]; then
 fi
 
 step "Creating the release"
-files=(dist/cachyall-ext-chromium.zip dist/cachyall-ext-firefox.zip)
+files=(dist/catchyall-ext-chromium.zip dist/catchyall-ext-firefox.zip)
 if command -v gh > /dev/null && gh auth status > /dev/null 2>&1; then
   if gh release view "$tag" > /dev/null 2>&1; then
     gh release upload "$tag" "${files[@]}" --clobber
   else
-    gh release create "$tag" "${files[@]}" --title "CachyAll ${tag}" --notes-file "$notes" --latest
+    gh release create "$tag" "${files[@]}" --title "CatchyAll ${tag}" --notes-file "$notes" --latest
   fi
   echo "✓ ${repo}/releases/tag/${tag}"
 else
   echo "Tag and package are published. To finish by hand, open:"
-  echo "  ${repo}/releases/new?tag=${tag}&title=CachyAll%20${tag}"
+  echo "  ${repo}/releases/new?tag=${tag}&title=CatchyAll%20${tag}"
   echo "paste the text of ${notes}, attach the two .zip files of dist/ and press Publish."
 fi

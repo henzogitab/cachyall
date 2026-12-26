@@ -1,13 +1,13 @@
-use cachyall_core::db::Database;
-use cachyall_core::vault::{
+use catchyall_core::db::Database;
+use catchyall_core::vault::{
     VaultMetadata, encrypt_file_streaming, encrypt_metadata, init_master_passphrase,
 };
-use cachyall_core::{AppPaths, ConflictPolicy, DownloadEngine, PrivacyMode, VaultRecord};
+use catchyall_core::{AppPaths, ConflictPolicy, DownloadEngine, PrivacyMode, VaultRecord};
 use std::path::PathBuf;
 use uuid::Uuid;
 
 fn make_test_paths(tag: &str) -> (PathBuf, AppPaths) {
-    let base = std::env::temp_dir().join(format!("cachyall-vds-{tag}-{}", Uuid::new_v4()));
+    let base = std::env::temp_dir().join(format!("catchyall-vds-{tag}-{}", Uuid::new_v4()));
     let dest = base.join("downloads");
     std::fs::create_dir_all(&dest).unwrap();
     let paths = AppPaths {
@@ -35,7 +35,7 @@ async fn scenario1_change_master_aborts_if_vault_file_missing() {
     // Insert a vault record whose file is on a "disconnected drive" (non-existent path)
     let db = Database::open(&paths.db_path).unwrap();
     let settings = engine.get_settings().await;
-    let key = cachyall_core::vault::verify_master_passphrase(
+    let key = catchyall_core::vault::verify_master_passphrase(
         "master-old",
         settings.privacy.master_salt.as_deref().unwrap(),
         settings.privacy.master_verifier.as_deref().unwrap(),
@@ -92,7 +92,7 @@ async fn scenario2_reset_master_aborts_if_unlock_fails() {
 
     let db = Database::open(&paths.db_path).unwrap();
     let settings = engine.get_settings().await;
-    let key = cachyall_core::vault::verify_master_passphrase(
+    let key = catchyall_core::vault::verify_master_passphrase(
         "master-keep",
         settings.privacy.master_salt.as_deref().unwrap(),
         settings.privacy.master_verifier.as_deref().unwrap(),
@@ -149,7 +149,7 @@ async fn scenario4_crash_recovery_deferred_when_drive_disconnected() {
     settings.privacy.mode = PrivacyMode::VaultEncrypted;
     settings.privacy.master_salt = Some(new_salt);
     settings.privacy.master_verifier = Some(new_ver);
-    settings.privacy.pbkdf2_iterations = Some(cachyall_core::vault::PBKDF2_ITERATIONS_OWASP);
+    settings.privacy.pbkdf2_iterations = Some(catchyall_core::vault::PBKDF2_ITERATIONS_OWASP);
 
     let vault_path = drive_dir.join("ca_ext.cachyvault");
     let reenc_path = vault_path.with_extension("cachyvault.reenc");
@@ -219,7 +219,7 @@ async fn scenario5_and_6_unlock_with_skip_policy_never_overwrites_or_loses_data(
 
     let db = Database::open(&paths.db_path).unwrap();
     let settings = engine.get_settings().await;
-    let key = cachyall_core::vault::verify_master_passphrase(
+    let key = catchyall_core::vault::verify_master_passphrase(
         "master-skip",
         settings.privacy.master_salt.as_deref().unwrap(),
         settings.privacy.master_verifier.as_deref().unwrap(),

@@ -346,7 +346,7 @@ pub fn encrypted_size_matches(path: &Path, plain_bytes: u64) -> Option<bool> {
 /// Existing files at `dst` are never truncated or deleted if decryption fails.
 pub fn decrypt_file_streaming(src: &Path, dst: &Path, key: &[u8; 32]) -> Result<u64> {
     let tmp_name = format!(
-        ".{}.cachyall_dec_{}",
+        ".{}.catchyall_dec_{}",
         dst.file_name().and_then(|n| n.to_str()).unwrap_or("vault"),
         uuid::Uuid::new_v4()
     );
@@ -387,8 +387,8 @@ fn decrypt_file_inner(src: &Path, dst: &Path, key: &[u8; 32]) -> Result<u64> {
     ))?;
     if &header[..12] != VAULT_MAGIC {
         bail!(t(
-            "Not a valid CachyAll Vault file",
-            "Non è un file Vault di CachyAll valido"
+            "Not a valid CatchyAll Vault file",
+            "Non è un file Vault di CatchyAll valido"
         ));
     }
     let mut base_nonce = [0u8; 8];
@@ -504,8 +504,8 @@ fn reencrypt_file_inner(
     ))?;
     if &header[..12] != VAULT_MAGIC {
         bail!(t(
-            "Not a valid CachyAll Vault file",
-            "Non è un file Vault di CachyAll valido"
+            "Not a valid CatchyAll Vault file",
+            "Non è un file Vault di CatchyAll valido"
         ));
     }
     let flags = header[12];

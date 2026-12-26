@@ -146,7 +146,7 @@ impl TempFile {
         } else {
             std::env::temp_dir()
         };
-        let path = dir.join(format!("cachyall-{kind}-{}.txt", Uuid::new_v4()));
+        let path = dir.join(format!("catchyall-{kind}-{}.txt", Uuid::new_v4()));
         let mut file = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -649,7 +649,7 @@ async fn download_media_once(
         .arg("--newline")
         .arg("--no-warnings")
         .arg("--progress-template")
-        .arg("download:CACHYALL|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s")
+        .arg("download:CATCHYALL|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s")
         .arg("-o")
         .arg(&output_template);
 
@@ -804,7 +804,7 @@ async fn download_media_once(
         match read_res {
             Ok(0) => break,
             Ok(_) => {
-                if let Some(rest) = line.trim().strip_prefix("CACHYALL|") {
+                if let Some(rest) = line.trim().strip_prefix("CATCHYALL|") {
                     let parts: Vec<&str> = rest.split('|').collect();
                     if parts.len() >= 4 {
                         if let Some(dl) = parse_opt_u64(parts[0]) {
@@ -974,7 +974,7 @@ async fn burn_subtitles_ffmpeg(
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("srt");
-    let safe_sub_name = format!("cachyall_burn.{sub_ext}");
+    let safe_sub_name = format!("catchyall_burn.{sub_ext}");
     let safe_sub_path = work_dir.join(&safe_sub_name);
     tokio::fs::copy(sub_path, &safe_sub_path).await?;
 
@@ -982,7 +982,7 @@ async fn burn_subtitles_ffmpeg(
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or(if format.is_empty() { "mp4" } else { format });
-    let temp_out_name = format!("cachyall_burned.{video_ext}");
+    let temp_out_name = format!("catchyall_burned.{video_ext}");
     let temp_out_path = work_dir.join(&temp_out_name);
     let video_file_name = video_path
         .file_name()

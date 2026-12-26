@@ -1,6 +1,6 @@
-use cachyall_core::db::Database;
-use cachyall_core::vault::*;
-use cachyall_core::*;
+use catchyall_core::db::Database;
+use catchyall_core::vault::*;
+use catchyall_core::*;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +12,8 @@ struct Env {
     paths: AppPaths,
 }
 fn env() -> Env {
-    let base = std::env::temp_dir().join(format!("cachyall-vault-safety-{}", uuid::Uuid::new_v4()));
+    let base =
+        std::env::temp_dir().join(format!("catchyall-vault-safety-{}", uuid::Uuid::new_v4()));
     let disk = base.join("disk");
     std::fs::create_dir_all(&disk).unwrap();
     let paths = AppPaths {

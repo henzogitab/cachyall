@@ -48,8 +48,8 @@ impl AppPaths {
 
         let data_dir = base
             .as_ref()
-            .map(|b| b.data_local_dir().join("cachyall"))
-            .unwrap_or_else(|| PathBuf::from("/tmp/cachyall-data"));
+            .map(|b| b.data_local_dir().join("catchyall"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/catchyall-data"));
 
         let default_partials_dir = data_dir.join("partials");
         let db_path = data_dir.join("state.db");
@@ -58,7 +58,7 @@ impl AppPaths {
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
-        let socket_path = runtime_dir.join("cachyall.sock");
+        let socket_path = runtime_dir.join("catchyall.sock");
 
         let default_download_dir = user
             .as_ref()

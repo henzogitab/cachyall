@@ -1,5 +1,5 @@
 //! What a program confined like yt-dlp can and cannot do.
-use cachyall_core::sandbox::{Sandbox, is_available};
+use catchyall_core::sandbox::{Sandbox, is_available};
 use std::os::unix::net::UnixListener;
 use std::process::Stdio;
 
@@ -9,7 +9,7 @@ async fn only_the_work_folder_is_reachable() {
         eprintln!("skipped: no Landlock in this kernel");
         return;
     }
-    let base = std::env::temp_dir().join(format!("cachyall-sandbox-{}", uuid::Uuid::new_v4()));
+    let base = std::env::temp_dir().join(format!("catchyall-sandbox-{}", uuid::Uuid::new_v4()));
     let (work, cache) = (base.join("work"), base.join("cache"));
     std::fs::create_dir_all(&work).unwrap();
     std::fs::create_dir_all(base.join("documents")).unwrap();

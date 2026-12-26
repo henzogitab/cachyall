@@ -1,10 +1,12 @@
-use cachyall_core::config::validate_http_url;
-use cachyall_core::engine::sanitize_filename;
-use cachyall_core::vault::{
+use catchyall_core::config::validate_http_url;
+use catchyall_core::engine::sanitize_filename;
+use catchyall_core::vault::{
     decrypt_file_streaming, derive_key, encrypt_file_streaming, random_bytes,
 };
-use cachyall_core::ytdlp::is_media_url;
-use cachyall_core::{AddDownloadParams, AppPaths, DownloadEngine, DownloadHeaders, DownloadStatus};
+use catchyall_core::ytdlp::is_media_url;
+use catchyall_core::{
+    AddDownloadParams, AppPaths, DownloadEngine, DownloadHeaders, DownloadStatus,
+};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -43,7 +45,7 @@ fn sanitize_filename_blocks_traversal() {
 
 #[test]
 fn vault_decrypt_failure_preserves_existing_destination_file() {
-    let dir = std::env::temp_dir().join(format!("cachyall-atomic-dec-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("catchyall-atomic-dec-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
 
     let src = dir.join("secret.bin");
@@ -107,7 +109,8 @@ async fn multi_chunk_rejects_http_200_on_range_request() {
         }
     });
 
-    let base_tmp = std::env::temp_dir().join(format!("cachyall-200-test-{}", uuid::Uuid::new_v4()));
+    let base_tmp =
+        std::env::temp_dir().join(format!("catchyall-200-test-{}", uuid::Uuid::new_v4()));
     let dest_dir = base_tmp.join("downloads");
     let paths = AppPaths {
         data_dir: base_tmp.clone(),
@@ -136,7 +139,7 @@ async fn multi_chunk_rejects_http_200_on_range_request() {
             start_immediately: true,
             probe: Some(probe),
             confirmation_id: None,
-            kind: cachyall_core::DownloadKind::Http,
+            kind: catchyall_core::DownloadKind::Http,
             media_options: None,
             expected_checksum: None,
             file_password: None,
@@ -205,7 +208,7 @@ async fn single_stream_rejects_truncated_eof() {
     });
 
     let base_tmp =
-        std::env::temp_dir().join(format!("cachyall-trunc-test-{}", uuid::Uuid::new_v4()));
+        std::env::temp_dir().join(format!("catchyall-trunc-test-{}", uuid::Uuid::new_v4()));
     let dest_dir = base_tmp.join("downloads");
     let paths = AppPaths {
         data_dir: base_tmp.clone(),
@@ -234,7 +237,7 @@ async fn single_stream_rejects_truncated_eof() {
             start_immediately: true,
             probe: Some(probe),
             confirmation_id: None,
-            kind: cachyall_core::DownloadKind::Http,
+            kind: catchyall_core::DownloadKind::Http,
             media_options: None,
             expected_checksum: None,
             file_password: None,
@@ -266,9 +269,9 @@ async fn single_stream_rejects_truncated_eof() {
 
 #[test]
 fn vault_streaming_reencrypt_zero_plaintext_roundtrip() {
-    use cachyall_core::vault::reencrypt_file_streaming;
+    use catchyall_core::vault::reencrypt_file_streaming;
 
-    let dir = std::env::temp_dir().join(format!("cachyall-reenc-test-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("catchyall-reenc-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
 
     let payload: Vec<u8> = (0..(180 * 1024))
@@ -302,7 +305,7 @@ fn vault_streaming_reencrypt_zero_plaintext_roundtrip() {
 
 #[test]
 fn percent_decode_handles_trailing_encoded_byte() {
-    use cachyall_core::engine::filename_from_url;
+    use catchyall_core::engine::filename_from_url;
     assert_eq!(
         filename_from_url("https://example.com/archive%41"),
         "archiveA"
@@ -311,12 +314,12 @@ fn percent_decode_handles_trailing_encoded_byte() {
 
 #[tokio::test]
 async fn crash_in_phase1_orphaned_reenc_is_deleted_not_applied() {
-    use cachyall_core::VaultRecord;
-    use cachyall_core::db::Database;
-    use cachyall_core::vault::{VaultMetadata, encrypt_metadata, init_master_passphrase};
+    use catchyall_core::VaultRecord;
+    use catchyall_core::db::Database;
+    use catchyall_core::vault::{VaultMetadata, encrypt_metadata, init_master_passphrase};
 
     let base_tmp =
-        std::env::temp_dir().join(format!("cachyall-reenc-crash-{}", uuid::Uuid::new_v4()));
+        std::env::temp_dir().join(format!("catchyall-reenc-crash-{}", uuid::Uuid::new_v4()));
     let dest_dir = base_tmp.join("downloads");
     std::fs::create_dir_all(&dest_dir).unwrap();
     let paths = AppPaths {

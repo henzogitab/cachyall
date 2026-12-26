@@ -2,10 +2,10 @@ mod follow_timer;
 mod metered;
 
 use anyhow::{Context, Result};
-use cachyall_core::config::validate_http_url;
-use cachyall_core::i18n::t;
-use cachyall_core::tr;
-use cachyall_core::{
+use catchyall_core::config::validate_http_url;
+use catchyall_core::i18n::t;
+use catchyall_core::tr;
+use catchyall_core::{
     AppPaths, DaemonEvent, DownloadEngine, GuiAction, IpcRequest, IpcResponse, PendingConfirmation,
 };
 use std::collections::VecDeque;
@@ -57,7 +57,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "cachyalld=info,cachyall_core=info".into()),
+                .unwrap_or_else(|_| "catchyalld=info,catchyall_core=info".into()),
         )
         .init();
 
@@ -65,13 +65,15 @@ async fn main() -> Result<()> {
     let once = std::env::args().any(|a| a == "--once");
 
     let paths = AppPaths::discover();
+    follow_timer::remove_old();
+    catchyall_core::renamed::move_old_data(&paths)?;
     paths.ensure_dirs()?;
 
     // If another daemon is already alive on the socket, exit cleanly
     if paths.socket_path.exists() {
         if UnixStream::connect(&paths.socket_path).await.is_ok() {
             info!(
-                "cachyalld is already running at {}",
+                "catchyalld is already running at {}",
                 paths.socket_path.display()
             );
             return Ok(());
@@ -84,7 +86,7 @@ async fn main() -> Result<()> {
         .with_context(|| format!("Failed to bind Unix socket {}", paths.socket_path.display()))?;
     let _ = std::fs::set_permissions(&paths.socket_path, std::fs::Permissions::from_mode(0o600));
 
-    info!("cachyalld listening on {}", paths.socket_path.display());
+    info!("catchyalld listening on {}", paths.socket_path.display());
 
     let state = Arc::new(DaemonState {
         engine,
@@ -115,7 +117,7 @@ async fn main() -> Result<()> {
             _ = ctrl_c => {},
             _ = term.recv() => {},
         }
-        info!("Received termination signal, shutting down cachyalld...");
+        info!("Received termination signal, shutting down catchyalld...");
         state_sig.shutdown_notify.notify_one();
     });
 
@@ -156,7 +158,7 @@ async fn main() -> Result<()> {
     state.engine.emit_event(DaemonEvent::ShuttingDown);
     state.engine.shutdown().await;
     let _ = std::fs::remove_file(&paths.socket_path);
-    info!("cachyalld stopped cleanly.");
+    info!("catchyalld stopped cleanly.");
     Ok(())
 }
 
@@ -205,12 +207,12 @@ fn news_text(source: &str, titles: &[String], started: bool, private: bool) -> (
         t("Download started", "Download avviato")
     } else {
         t(
-            "Paused: open CachyAll and press Resume to download",
-            "In pausa: apri CachyAll e premi Riprendi per scaricare",
+            "Paused: open CatchyAll and press Resume to download",
+            "In pausa: apri CatchyAll e premi Riprendi per scaricare",
         )
     };
     if private {
-        return (format!("CachyAll: {what}"), then.into());
+        return (format!("CatchyAll: {what}"), then.into());
     }
     let mut lines: Vec<&str> = titles.iter().take(3).map(String::as_str).collect();
     if n > 3 {
@@ -240,9 +242,9 @@ fn notify(summary: &str, body: &str) {
         "org.freedesktop.Notifications",
         "Notify",
         (
-            "CachyAll",
+            "CatchyAll",
             0u32,
-            "org.cachyall.CachyAll",
+            "org.catchyall.CatchyAll",
             summary,
             body,
             Vec::<String>::new(),
@@ -459,7 +461,7 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                     message: e.to_string(),
                 };
             }
-            if cachyall_core::ytdlp::is_media_url(&url) {
+            if catchyall_core::ytdlp::is_media_url(&url) {
                 match tokio::time::timeout(
                     Duration::from_secs(20),
                     state.engine.probe_media(&url, &headers),
@@ -542,7 +544,7 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
             let mut headers = payload.download_headers();
 
             let settings = state.engine.get_settings().await;
-            let is_media = payload.is_media || cachyall_core::ytdlp::is_media_url(&payload.url);
+            let is_media = payload.is_media || catchyall_core::ytdlp::is_media_url(&payload.url);
 
             if is_media {
                 let (probe, media_probe) = loop {
@@ -560,7 +562,10 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                     match payload.fallback.take() {
                         // Nothing in the page: what it plays, seen by the browser
                         Some(played)
-                            if media_probe.is_none() && validate_http_url(&played.url).is_ok() =>
+                            if media_probe.is_none()
+                                // Of known sites it would only be a sound or an advertisement
+                                && !catchyall_core::ytdlp::is_media_url(&payload.url)
+                                && validate_http_url(&played.url).is_ok() =>
                         {
                             payload = *played;
                             headers = payload.download_headers();
@@ -573,11 +578,11 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                     .as_ref()
                     .map(|m| m.title.clone())
                     .filter(|t| !is_generic_media_title(t))
-                    .map(|t| cachyall_core::engine::filename_from_title(&t));
+                    .map(|t| catchyall_core::engine::filename_from_title(&t));
                 let tab_title = payload
                     .page_title
                     .filter(|s| !s.trim().is_empty())
-                    .map(|t| cachyall_core::engine::filename_from_title(&t));
+                    .map(|t| catchyall_core::engine::filename_from_title(&t));
 
                 // For direct CDN stream URLs (.m3u8, .mpd, .mp4, .webm), yt-dlp only sees the CDN
                 // path (e.g. "master" or "240p.av1.mp4"), so always prefer the browser tab title
@@ -586,20 +591,20 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                     tab_title
                         .or(probe_title)
                         .or(payload.filename.filter(|s| !s.trim().is_empty()))
-                        .unwrap_or_else(|| cachyall_core::engine::filename_from_url(&payload.url))
+                        .unwrap_or_else(|| catchyall_core::engine::filename_from_url(&payload.url))
                 } else {
                     probe_title
                         .or(tab_title)
                         .or(media_probe.as_ref().map(|m| m.title.clone()))
                         .or(payload.filename.filter(|s| !s.trim().is_empty()))
-                        .unwrap_or_else(|| cachyall_core::engine::filename_from_url(&payload.url))
+                        .unwrap_or_else(|| catchyall_core::engine::filename_from_url(&payload.url))
                 };
 
-                let clean_name = cachyall_core::engine::sanitize_filename(&suggested_filename);
-                let dest_dir = cachyall_core::config::suggest_dest_dir(
+                let clean_name = catchyall_core::engine::sanitize_filename(&suggested_filename);
+                let dest_dir = catchyall_core::config::suggest_dest_dir(
                     &clean_name,
                     true,
-                    Some(cachyall_core::MediaMode::VideoAudio),
+                    Some(catchyall_core::MediaMode::VideoAudio),
                     &settings,
                 );
 
@@ -638,12 +643,12 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
             let browser_name = payload
                 .filename
                 .filter(|s| !s.trim().is_empty())
-                .filter(|s| !cachyall_core::engine::is_dynamic_script_name(s));
+                .filter(|s| !catchyall_core::engine::is_dynamic_script_name(s));
             let probe_name = probe
                 .as_ref()
                 .map(|p| p.filename.clone())
                 .filter(|s| !s.trim().is_empty() && s != "download.bin")
-                .filter(|s| !cachyall_core::engine::is_dynamic_script_name(s));
+                .filter(|s| !catchyall_core::engine::is_dynamic_script_name(s));
 
             // Prefer Brave's resolved filename from onDeterminingFilename (Content-Disposition)
             // For a Metalink the browser only knows the name of the list of servers
@@ -653,7 +658,7 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
             let suggested_filename = browser_name
                 .filter(|_| !is_list)
                 .or(probe_name)
-                .unwrap_or_else(|| cachyall_core::engine::filename_from_url(&payload.url));
+                .unwrap_or_else(|| catchyall_core::engine::filename_from_url(&payload.url));
 
             // If probe failed or missed total_size, preserve total_bytes reported by Brave
             let mut probe = match (probe, payload.total_bytes) {
@@ -664,7 +669,7 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                     Some(p)
                 }
                 (Some(p), None) => Some(p),
-                (None, Some(tb)) => Some(cachyall_core::ProbeResult {
+                (None, Some(tb)) => Some(catchyall_core::ProbeResult {
                     url: payload.url.clone(),
                     final_url: payload.url.clone(),
                     filename: suggested_filename.clone(),
@@ -685,9 +690,9 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                 p.url = original;
             }
 
-            let clean_name = cachyall_core::engine::sanitize_filename(&suggested_filename);
+            let clean_name = catchyall_core::engine::sanitize_filename(&suggested_filename);
             let dest_dir =
-                cachyall_core::config::suggest_dest_dir(&clean_name, false, None, &settings);
+                catchyall_core::config::suggest_dest_dir(&clean_name, false, None, &settings);
 
             let confirmation = PendingConfirmation {
                 request_id: Uuid::new_v4(),
@@ -1028,6 +1033,9 @@ fn is_direct_stream_url(url: &str) -> bool {
 }
 
 fn is_generic_media_title(title: &str) -> bool {
+    if catchyall_core::names::is_placeholder(title.trim()) {
+        return true;
+    }
     let t = title.trim().to_ascii_lowercase();
     // `_tpl_.av1.mp4`: only the beginning counts
     let t = match t.split_once('.') {

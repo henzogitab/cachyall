@@ -19,7 +19,7 @@ impl Database {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path).context("Failed to open SQLite state database")?;
+        let mut conn = Connection::open(path).context("Failed to open SQLite state database")?;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -196,6 +196,10 @@ impl Database {
             }
             conn.pragma_update(None, "user_version", 8i64)?;
         }
+        if current_version < 9 {
+            crate::renamed::update_paths(&mut conn, path)?;
+        }
+        crate::renamed::remove_old_backup(path);
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -896,7 +900,7 @@ mod tests {
 
     #[test]
     fn settings_of_version_1_1_0_keep_their_folders() {
-        let file = std::env::temp_dir().join(format!("cachyall-{}.db", uuid::Uuid::new_v4()));
+        let file = std::env::temp_dir().join(format!("catchyall-{}.db", uuid::Uuid::new_v4()));
         let paths = AppPaths::discover();
         let db = Database::open(&file).unwrap();
         let mut old = db.load_settings(&paths).unwrap();

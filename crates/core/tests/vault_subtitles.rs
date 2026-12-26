@@ -1,6 +1,6 @@
 //! Separate subtitles must follow the video into the Vault. Uses stub `yt-dlp` / `ffmpeg` scripts,
 //! so this file must contain a single test: it changes PATH for the whole process.
-use cachyall_core::*;
+use catchyall_core::*;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ echo "subtitle" > "$base.it.srt"
 
 #[test]
 fn separate_subtitles_are_stored_in_vault() {
-    let base = std::env::temp_dir().join(format!("cachyall-subs-{}", uuid::Uuid::new_v4()));
+    let base = std::env::temp_dir().join(format!("catchyall-subs-{}", uuid::Uuid::new_v4()));
     let (bin, dl) = (base.join("bin"), base.join("dl"));
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(&dl).unwrap();

@@ -1,4 +1,4 @@
-use cachyall_core::{
+use catchyall_core::{
     AddDownloadParams, AppPaths, DaemonEvent, DownloadEngine, DownloadHeaders, DownloadStatus,
 };
 use std::sync::Arc;
@@ -118,7 +118,7 @@ async fn test_multiconn_pause_resume_separate_partials_and_zero_history() {
 
     let url = spawn_range_server(payload_arc, 15).await;
 
-    let base_tmp = std::env::temp_dir().join(format!("cachyall-test-{}", uuid::Uuid::new_v4()));
+    let base_tmp = std::env::temp_dir().join(format!("catchyall-test-{}", uuid::Uuid::new_v4()));
     let partials_dir = base_tmp.join("partials");
     let dest_dir = base_tmp.join("downloads");
     let paths = AppPaths {
@@ -152,7 +152,7 @@ async fn test_multiconn_pause_resume_separate_partials_and_zero_history() {
             start_immediately: true,
             probe: Some(probe),
             confirmation_id: None,
-            kind: cachyall_core::DownloadKind::Http,
+            kind: catchyall_core::DownloadKind::Http,
             media_options: None,
             expected_checksum: None,
             file_password: None,

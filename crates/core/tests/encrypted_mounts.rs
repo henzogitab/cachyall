@@ -1,6 +1,6 @@
 //! Downloads into an encrypted FUSE folder that gets locked half-way. Needs `gocryptfs` and
 //! `/dev/fuse`; where they are missing the tests are skipped.
-use cachyall_core::*;
+use catchyall_core::*;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -17,7 +17,7 @@ fn content() -> Vec<u8> {
 
 /// The slowest path to get right: MD5 is computed by another program.
 fn md5() -> String {
-    let file = std::env::temp_dir().join(format!("cachyall-md5-{}", uuid::Uuid::new_v4()));
+    let file = std::env::temp_dir().join(format!("catchyall-md5-{}", uuid::Uuid::new_v4()));
     std::fs::write(&file, content()).unwrap();
     let out = Command::new("md5sum").arg(&file).output().unwrap();
     let _ = std::fs::remove_file(&file);
@@ -38,7 +38,7 @@ struct Vault {
 
 impl Vault {
     fn new() -> Option<Self> {
-        let base = std::env::temp_dir().join(format!("cachyall-fuse-{}", uuid::Uuid::new_v4()));
+        let base = std::env::temp_dir().join(format!("catchyall-fuse-{}", uuid::Uuid::new_v4()));
         let v = Self {
             mount: base.join("Vault"),
             base,
@@ -99,7 +99,7 @@ impl Vault {
 
     /// Nothing may exist outside the vault: neither in the bare mount point nor among partials.
     fn assert_no_leak(&self) {
-        assert!(!cachyall_core::mounts::is_open(&self.mount));
+        assert!(!catchyall_core::mounts::is_open(&self.mount));
         let left: Vec<_> = std::fs::read_dir(&self.mount)
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -209,7 +209,7 @@ fn assert_complete(v: &Vault, dest: &Path) {
     );
     assert!(
         !v.mount
-            .join(cachyall_core::mounts::PARTIALS_DIR_NAME)
+            .join(catchyall_core::mounts::PARTIALS_DIR_NAME)
             .exists(),
         "hidden folder left behind"
     );
@@ -322,7 +322,7 @@ async fn added_or_cancelled_while_locked() {
     e.cancel(id).await.unwrap();
     assert!(v.open());
     secs(1.0).await;
-    assert!(!v.mount.join(".cachyall-partials").exists());
+    assert!(!v.mount.join(".catchyall-partials").exists());
 
     // Added while locked: the folder is known, so it waits instead of using the plain disk
     assert!(v.lock());

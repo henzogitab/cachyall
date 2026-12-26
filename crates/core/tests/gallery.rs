@@ -1,5 +1,5 @@
 //! Whole galleries. A stub `gallery-dl` is put in PATH, so this file must contain a single test.
-use cachyall_core::*;
+use catchyall_core::*;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -39,7 +39,7 @@ async fn wait_for(
 
 #[test]
 fn galleries_stop_resume_and_are_followed() {
-    let base = std::env::temp_dir().join(format!("cachyall-gallery-{}", uuid::Uuid::new_v4()));
+    let base = std::env::temp_dir().join(format!("catchyall-gallery-{}", uuid::Uuid::new_v4()));
     // The stub is confined too: this is a folder it can use
     let (bin, data) = (base.join("bin"), base.join("media-cache"));
     std::fs::create_dir_all(&bin).unwrap();

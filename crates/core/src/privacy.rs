@@ -83,7 +83,7 @@ mod tests {
         assert_eq!(site_of("*.example.com"), Some("example.com".into()));
         assert_eq!(site_of("not a site"), None);
 
-        let dir = std::env::temp_dir().join(format!("cachyall-{}.db", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("catchyall-{}.db", uuid::Uuid::new_v4()));
         let db = crate::db::Database::open(&dir).unwrap();
         let mut s = db.load_settings(&crate::AppPaths::discover()).unwrap();
         let rule = |site: &str, mode| PrivacyRule {

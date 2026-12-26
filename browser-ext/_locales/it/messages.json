@@ -1,6 +1,6 @@
 {
   "description": {
-    "message": "Passa a CachyAll download, video e canali da seguire."
+    "message": "Passa a CatchyAll download, video e canali da seguire."
   },
   "commandSendPage": {
     "message": "Scarica il video di questa pagina"
@@ -21,13 +21,13 @@
     "message": "Segui questo canale o playlist"
   },
   "menuGrabSelection": {
-    "message": "Invia i link selezionati a CachyAll"
+    "message": "Invia i link selezionati a CatchyAll"
   },
   "connected": {
-    "message": "Collegata a CachyAll"
+    "message": "Collegata a CatchyAll"
   },
   "notConnected": {
-    "message": "Non collegata a CachyAll"
+    "message": "Non collegata a CatchyAll"
   },
   "checking": {
     "message": "Verifica del collegamento…"
@@ -36,7 +36,7 @@
     "message": "Apri un terminale ed esegui questo comando, poi riapri questo pannello:"
   },
   "interceptOn": {
-    "message": "I download passano a CachyAll"
+    "message": "I download passano a CatchyAll"
   },
   "interceptOff": {
     "message": "I download restano al browser"
@@ -105,7 +105,7 @@
     "message": "Riprendi ora"
   },
   "excludeSite": {
-    "message": "Non usare CachyAll su $P1$",
+    "message": "Non usare CatchyAll su $P1$",
     "placeholders": {
       "p1": {
         "content": "$1"
@@ -113,7 +113,7 @@
     }
   },
   "includeSite": {
-    "message": "Usa CachyAll su $P1$",
+    "message": "Usa CatchyAll su $P1$",
     "placeholders": {
       "p1": {
         "content": "$1"
@@ -124,13 +124,13 @@
     "message": "Invio…"
   },
   "sentMedia": {
-    "message": "Inviato: scegli la qualità nella finestra di CachyAll."
+    "message": "Inviato: scegli la qualità nella finestra di CatchyAll."
   },
   "sentFollow": {
-    "message": "Inviato: scegli ogni quanto controllare nella finestra di CachyAll."
+    "message": "Inviato: scegli ogni quanto controllare nella finestra di CatchyAll."
   },
   "sentLinks": {
-    "message": "$P1$ link inviati: scegli cosa scaricare nella finestra di CachyAll.",
+    "message": "$P1$ link inviati: scegli cosa scaricare nella finestra di CatchyAll.",
     "placeholders": {
       "p1": {
         "content": "$1"
@@ -163,7 +163,7 @@
     "message": "Nessun link trovato."
   },
   "updateApp": {
-    "message": "Questa versione di CachyAll è vecchia: aggiornala."
+    "message": "Questa versione di CatchyAll è vecchia: aggiornala."
   },
   "unknownError": {
     "message": "Errore sconosciuto"
@@ -194,7 +194,7 @@
     "message": "Segui: scarica i nuovi post"
   },
   "sentGallery": {
-    "message": "Inviato: scegli la cartella nella finestra di CachyAll."
+    "message": "Inviato: scegli la cartella nella finestra di CatchyAll."
   },
   "noGallery": {
     "message": "Qui non c'è un blog o una galleria: apri la pagina del blog."
@@ -221,6 +221,6 @@
     "message": "Altre estensioni"
   },
   "leaveNote": {
-    "message": "Basta una di queste condizioni e il file lo scarica il browser. I pulsanti qui sopra e il menu del tasto destro usano sempre CachyAll."
+    "message": "Basta una di queste condizioni e il file lo scarica il browser. I pulsanti qui sopra e il menu del tasto destro usano sempre CatchyAll."
   }
 }

@@ -1,6 +1,6 @@
 //! Same as `encrypted_mounts.rs`, for yt-dlp downloads. A stub `yt-dlp` is put in PATH, so this file
 //! must contain a single test.
-use cachyall_core::*;
+use catchyall_core::*;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -25,7 +25,7 @@ fn run(cmd: &mut Command) -> bool {
 
 #[test]
 fn media_download_survives_a_forced_lock() {
-    let base = std::env::temp_dir().join(format!("cachyall-fusem-{}", uuid::Uuid::new_v4()));
+    let base = std::env::temp_dir().join(format!("catchyall-fusem-{}", uuid::Uuid::new_v4()));
     let (bin, cipher, mount) = (base.join("bin"), base.join("cipher"), base.join("Vault"));
     for d in [&bin, &cipher, &mount] {
         std::fs::create_dir_all(d).unwrap();
@@ -109,7 +109,7 @@ fn media_download_survives_a_forced_lock() {
             std::fs::read(mount.join("film/film.mp4")).unwrap().len(),
             5000
         );
-        assert!(!mount.join(".cachyall-partials").exists());
+        assert!(!mount.join(".catchyall-partials").exists());
     });
     force_lock();
     let _ = std::fs::remove_dir_all(&base);

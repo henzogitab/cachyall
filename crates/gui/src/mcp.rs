@@ -1,6 +1,6 @@
 use crate::ipc_client::{ensure_daemon_running, send_request};
 use anyhow::{Result, anyhow};
-use cachyall_core::{
+use catchyall_core::{
     AddDownloadParams, AppPaths, DownloadHeaders, DownloadKind, IpcRequest, IpcResponse, MediaMode,
     MediaOptions,
 };
@@ -64,7 +64,7 @@ pub fn run_mcp_server() -> Result<()> {
                         "tools": {}
                     },
                     "serverInfo": {
-                        "name": "cachyall",
+                        "name": "catchyall",
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }
@@ -124,7 +124,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "list_downloads",
-            "description": "List all active, queued, paused, or errored downloads in CachyAll with progress, speed, and ETA.",
+            "description": "List all active, queued, paused, or errored downloads in CatchyAll with progress, speed, and ETA.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -132,7 +132,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "add_download",
-            "description": "Add a direct HTTP/HTTPS file download or a yt-dlp media download (video, audio-only, or video with subtitles) to CachyAll.",
+            "description": "Add a direct HTTP/HTTPS file download or a yt-dlp media download (video, audio-only, or video with subtitles) to CatchyAll.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -225,14 +225,14 @@ async fn execute_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Stri
     match name {
         "list_downloads" => {
             if !paths.socket_path.exists() {
-                return Ok("cachyalld is not running (0 active downloads).".into());
+                return Ok("catchyalld is not running (0 active downloads).".into());
             }
             match send_request(&paths.socket_path, &IpcRequest::GetState).await {
                 Ok(IpcResponse::State { downloads, .. }) => {
                     Ok(serde_json::to_string_pretty(&downloads)?)
                 }
                 Ok(IpcResponse::Error { message }) => Err(anyhow!(message)),
-                Err(_) => Ok("cachyalld is not running (0 active downloads).".into()),
+                Err(_) => Ok("catchyalld is not running (0 active downloads).".into()),
                 _ => Ok("[]".into()),
             }
         }
@@ -250,7 +250,7 @@ async fn execute_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Stri
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
             if let Some(ref f) = filename {
-                let clean = cachyall_core::engine::sanitize_filename(f);
+                let clean = catchyall_core::engine::sanitize_filename(f);
                 let lower = clean.to_ascii_lowercase();
                 if clean.starts_with('.') || lower.ends_with(".desktop") {
                     return Err(anyhow!(
@@ -268,7 +268,7 @@ async fn execute_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Stri
                     IpcResponse::State { settings, .. } => settings,
                     _ => {
                         return Err(anyhow!(
-                            "Unable to read CachyAll settings for path validation"
+                            "Unable to read CatchyAll settings for path validation"
                         ));
                     }
                 };
@@ -286,7 +286,7 @@ async fn execute_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Stri
                 .map(|s| s.to_string());
 
             let explicit_mode = args.get("mode").and_then(|v| v.as_str());
-            let is_media = explicit_mode.is_some() || cachyall_core::ytdlp::is_media_url(&url);
+            let is_media = explicit_mode.is_some() || catchyall_core::ytdlp::is_media_url(&url);
 
             let media_options = if is_media {
                 let mode = match explicit_mode {
@@ -423,7 +423,7 @@ async fn execute_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Stri
                     simple_ipc(paths, IpcRequest::UpdateSettings { settings }).await
                 }
                 IpcResponse::Error { message } => Err(anyhow!(message)),
-                _ => Err(anyhow!("Unexpected response from cachyalld")),
+                _ => Err(anyhow!("Unexpected response from catchyalld")),
             }
         }
         other => Err(anyhow!("Unknown tool: {other}")),
@@ -472,7 +472,7 @@ fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
 /// Blocks SSRF from MCP agents toward localhost, loopback, IPv4-mapped IPv6, CGNAT,
 /// link-local, and private LAN hosts (including DNS resolution checks).
 async fn validate_mcp_public_url(raw: &str) -> Result<()> {
-    let parsed = cachyall_core::config::validate_http_url(raw)?;
+    let parsed = catchyall_core::config::validate_http_url(raw)?;
     let host = parsed
         .host_str()
         .ok_or_else(|| anyhow!("URL missing host"))?
@@ -522,12 +522,12 @@ async fn validate_mcp_public_url(raw: &str) -> Result<()> {
     Ok(())
 }
 
-/// Ensures MCP `dest_dir` stays strictly within CachyAll's configured download directories
+/// Ensures MCP `dest_dir` stays strictly within CatchyAll's configured download directories
 /// (default download dir or any configured category folder), preventing arbitrary file writes
 /// such as `~/.config/autostart/*.desktop` via prompt injection.
 fn validate_mcp_dest_dir(
     requested: &std::path::Path,
-    settings: &cachyall_core::Settings,
+    settings: &catchyall_core::Settings,
 ) -> Result<PathBuf> {
     use std::path::Component;
 
@@ -571,7 +571,7 @@ fn validate_mcp_dest_dir(
         Ok(resolved)
     } else {
         Err(anyhow!(
-            "Security: MCP dest_dir '{}' is outside configured CachyAll download directories",
+            "Security: MCP dest_dir '{}' is outside configured CatchyAll download directories",
             requested.display()
         ))
     }

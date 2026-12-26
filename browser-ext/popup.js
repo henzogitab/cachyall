@@ -136,7 +136,7 @@ async function checkConnection() {
     $("connection").textContent = `${t("connected")} · ${version} · ${chrome.runtime.id}`;
   } catch (err) {
     $("connection").textContent = `${t("notConnected")} · ${version} · ${chrome.runtime.id}`;
-    $("setupCommand").textContent = `cachyall setup-${browserName()}`;
+    $("setupCommand").textContent = `catchyall setup-${browserName()}`;
     $("setupError").textContent = err.message;
     $("setup").hidden = false;
     showMessage("");
@@ -171,7 +171,7 @@ async function renderPage() {
       return id ? id !== here : /^\/shorts\/./.test(u.pathname);
     });
     if (videos.length > 0) {
-      showButton("grabAll", t("grabVideos", videos.length), "grab", { urls: videos });
+      showButton("grabAll", t("grabVideos", videos.length), "grab", { urls: videos, labels });
       $("page").hidden = false;
     }
     return;

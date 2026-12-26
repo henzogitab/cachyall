@@ -4,8 +4,21 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const SERVICE: &str = "cachyall-follow.service";
-const TIMER: &str = "cachyall-follow.timer";
+const SERVICE: &str = "catchyall-follow.service";
+const TIMER: &str = "catchyall-follow.timer";
+
+/// Removes the timer of CachyAll, the old name of the app: `sync` makes a new one if needed.
+pub fn remove_old() {
+    const OLD_SERVICE: &str = "cachyall-follow.service";
+    const OLD_TIMER: &str = "cachyall-follow.timer";
+    let Some(dir) = unit_dir().filter(|d| d.join(OLD_TIMER).exists()) else {
+        return;
+    };
+    let _ = systemctl(&["disable", "--now", OLD_TIMER]);
+    let _ = std::fs::remove_file(dir.join(OLD_TIMER));
+    let _ = std::fs::remove_file(dir.join(OLD_SERVICE));
+    let _ = systemctl(&["daemon-reload"]);
+}
 
 /// Quotes a value for a unit file.
 fn quote(value: &str) -> String {
@@ -19,7 +32,7 @@ fn quote(value: &str) -> String {
 fn units(exe: &Path, path_env: &str, minutes: u32) -> (String, String) {
     let service = format!(
         "[Unit]\n\
-         Description=CachyAll: check the followed links\n\n\
+         Description=CatchyAll: check the followed links\n\n\
          [Service]\n\
          Type=exec\n\
          ExecStart={} --once\n\
@@ -31,7 +44,7 @@ fn units(exe: &Path, path_env: &str, minutes: u32) -> (String, String) {
     );
     let timer = format!(
         "[Unit]\n\
-         Description=CachyAll: check the followed links\n\n\
+         Description=CatchyAll: check the followed links\n\n\
          [Timer]\n\
          OnStartupSec=3min\n\
          OnUnitActiveSec={minutes}min\n\
@@ -105,8 +118,8 @@ mod tests {
 
     #[test]
     fn unit_files_are_escaped() {
-        let (service, timer) = units(Path::new("/home/a b/100%/cachyalld"), "/usr/bin", 30);
-        assert!(service.contains("ExecStart=\"/home/a b/100%%/cachyalld\" --once\n"));
+        let (service, timer) = units(Path::new("/home/a b/100%/catchyalld"), "/usr/bin", 30);
+        assert!(service.contains("ExecStart=\"/home/a b/100%%/catchyalld\" --once\n"));
         assert!(service.contains("Environment=\"PATH=/usr/bin\"\n"));
         assert!(timer.contains("OnUnitActiveSec=30min\n"));
     }

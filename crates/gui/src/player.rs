@@ -1,5 +1,5 @@
 //! Opens a video player on an address served by the daemon.
-use cachyall_core::i18n::t;
+use catchyall_core::i18n::t;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 

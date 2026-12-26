@@ -1,12 +1,12 @@
 {
   "manifest_version": 3,
-  "name": "CachyAll",
-  "version": "1.3.7",
+  "name": "CatchyAll",
+  "version": "1.3.10",
   "description": "__MSG_description__",
   "default_locale": "en",
   "browser_specific_settings": {
     "gecko": {
-      "id": "cachyall@cachyall.org",
+      "id": "catchyall@catchyall.org",
       "strict_min_version": "128.0"
     }
   },
@@ -35,7 +35,7 @@
     ]
   },
   "action": {
-    "default_title": "CachyAll",
+    "default_title": "CatchyAll",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon-16.png",

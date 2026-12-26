@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0 — 2026-12-26
+
+- **CachyAll is now called CatchyAll**: it catches every kind of download, and has a name of its own. Settings, unfinished downloads, followed links and the Vault are moved to the new name by themselves at the first start, and Vault files made before keep opening.
+- The command is now `catchyall`; `cachyall` still works.
+- Browsers already connected are connected again by `catchyall install-desktop` or by opening the app. The extension, now 1.3.10, has to be updated together with it.
+- Videos keep their real name also when `yt-dlp` cannot read the title from the site: the one of the page, or of the link, is used.
+- Videos opened from the home page of YouTube, or of other sites that do not reload the page, were called like the site.
+
 ## 1.2.0 — 2026-12-26
 
 ### New

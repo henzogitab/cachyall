@@ -284,7 +284,7 @@ mod tests {
     }
 
     fn pieces(name: &str, chunks: Vec<ChunkState>) -> (std::path::PathBuf, Pieces) {
-        let path = std::env::temp_dir().join(format!("cachyall-{name}-{}.db", Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("catchyall-{name}-{}.db", Uuid::new_v4()));
         let db = Arc::new(Database::open(&path).unwrap());
         (path, Pieces::new(Uuid::new_v4(), db, chunks, true))
     }

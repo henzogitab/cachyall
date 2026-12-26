@@ -136,7 +136,7 @@ pub async fn test_connection(client: &Client, cfg: &DebridConfig) -> Result<Stri
         DebridProvider::AllDebrid => {
             let resp = client
                 .get("https://api.alldebrid.com/v4/user")
-                .query(&[("agent", "cachyall"), ("apikey", key)])
+                .query(&[("agent", "catchyall"), ("apikey", key)])
                 .send()
                 .await
                 .context(t(
@@ -386,7 +386,7 @@ async fn unrestrict_all_debrid(
     let resp = client
         .get("https://api.alldebrid.com/v4/link/unlock")
         .query(&[
-            ("agent", "cachyall"),
+            ("agent", "catchyall"),
             ("apikey", api_key),
             ("link", raw_url),
         ])

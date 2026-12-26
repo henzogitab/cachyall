@@ -1,7 +1,7 @@
 //! Downloads into a VeraCrypt volume that is closed half-way, and on Btrfs. A plain ext4 image
 //! stands for the volume: what matters is that the system shows it exactly as VeraCrypt does when
 //! it works without the kernel. Needs to be root; elsewhere the tests are skipped.
-use cachyall_core::*;
+use catchyall_core::*;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -38,7 +38,7 @@ struct Disk {
 impl Disk {
     fn new(image_dir: &str, fs: &str) -> Option<Self> {
         let id = uuid::Uuid::new_v4();
-        let base = std::env::temp_dir().join(format!("cachyall-disk-{id}"));
+        let base = std::env::temp_dir().join(format!("catchyall-disk-{id}"));
         let image_dir = std::env::temp_dir().join(format!("{image_dir}{id}"));
         let mount = base.join("volume");
         std::fs::create_dir_all(&mount).unwrap();
@@ -257,7 +257,7 @@ async fn volume_closed_by_force() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn plain_btrfs_disk() {
-    let Some(d) = Disk::new("cachyall-btrfs-", "btrfs") else {
+    let Some(d) = Disk::new("catchyall-btrfs-", "btrfs") else {
         return;
     };
     let e = d.engine();
@@ -283,7 +283,7 @@ async fn plain_btrfs_disk() {
 /// soon as the disk is back, without downloading anything again.
 #[tokio::test(flavor = "multi_thread")]
 async fn plain_disk_disconnected() {
-    let Some(d) = Disk::new("cachyall-usb-", "ext4") else {
+    let Some(d) = Disk::new("catchyall-usb-", "ext4") else {
         return;
     };
     let e = d.engine();

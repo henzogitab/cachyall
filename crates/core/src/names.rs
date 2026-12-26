@@ -26,6 +26,13 @@ fn is_readable(name: &str) -> bool {
     words.len() >= 2 || words.iter().any(|w| w.chars().count() >= 6)
 }
 
+/// yt-dlp writes `youtube video #dQw4w9WgXcQ` when a site does not tell the title.
+pub fn is_placeholder(title: &str) -> bool {
+    title
+        .split_once(" video #")
+        .is_some_and(|(site, id)| !site.contains(' ') && !id.is_empty() && !id.contains(' '))
+}
+
 /// `720p`, if written somewhere.
 fn quality(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
@@ -65,6 +72,14 @@ pub fn media_name(stem: &str, url: &str, label: Option<&str>, title: Option<&str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titles_made_up_by_ytdlp() {
+        assert!(is_placeholder("youtube video #dQw4w9WgXcQ"));
+        assert!(!is_placeholder("My best video #12"));
+        assert!(!is_placeholder("Lesson video #3 of 10"));
+        assert!(!is_placeholder("Geografia 01"));
+    }
 
     #[test]
     fn the_first_readable_name_wins() {

@@ -17,8 +17,8 @@ package() {
   (cd "${tmp}" && zip -q -r -FS "${DIST_DIR}/$2" .)
 }
 
-package manifest.json cachyall-ext-chromium.zip         # Chromium / Brave / Vivaldi
-package manifest.firefox.json cachyall-ext-firefox.zip  # Firefox / Zen
+package manifest.json catchyall-ext-chromium.zip         # Chromium / Brave / Vivaldi
+package manifest.firefox.json catchyall-ext-firefox.zip  # Firefox / Zen
 
 echo "Packaged extensions in ${DIST_DIR}:"
-ls -lh "${DIST_DIR}/cachyall-ext-chromium.zip" "${DIST_DIR}/cachyall-ext-firefox.zip"
+ls -lh "${DIST_DIR}/catchyall-ext-chromium.zip" "${DIST_DIR}/catchyall-ext-firefox.zip"

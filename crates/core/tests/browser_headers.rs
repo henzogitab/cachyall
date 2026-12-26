@@ -1,5 +1,5 @@
 //! What the browser sent for a video is repeated, except what each request sets by itself.
-use cachyall_core::BrowserInterceptPayload;
+use catchyall_core::BrowserInterceptPayload;
 
 #[test]
 fn only_useful_and_valid_headers_are_kept() {

@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, anyhow};
-use cachyall_core::config::validate_http_url;
-use cachyall_core::db::Database;
-use cachyall_core::i18n::{set_language, t};
-use cachyall_core::tr;
-use cachyall_core::{
+use catchyall_core::config::validate_http_url;
+use catchyall_core::db::Database;
+use catchyall_core::i18n::{set_language, t};
+use catchyall_core::tr;
+use catchyall_core::{
     AppPaths, BrowserInterceptPayload, GrabRequest, GuiAction, IpcRequest, IpcResponse,
 };
 use serde::{Deserialize, Serialize};
@@ -52,12 +52,14 @@ fn main() {
 fn run() -> Result<Option<String>> {
     let msg: NativeIncoming = read_native_message()?;
     let paths = AppPaths::discover();
-    set_language(Database::saved_language(&paths.db_path));
+    set_language(Database::saved_language(
+        &catchyall_core::renamed::readable_db(&paths),
+    ));
 
     match msg.action.as_str() {
         // The version tells the extension what it can ask for
         "ping" => Ok(Some(format!(
-            "cachyall-host ready {}",
+            "catchyall-host ready {}",
             env!("CARGO_PKG_VERSION")
         ))),
         "follow" => {
@@ -105,19 +107,19 @@ fn run() -> Result<Option<String>> {
     }
 }
 
-/// Sends a request, opening CachyAll (detached from the browser) if it is closed.
+/// Sends a request, opening CatchyAll (detached from the browser) if it is closed.
 fn send_to_daemon(paths: &AppPaths, req: &IpcRequest) -> Result<Option<String>> {
     let stream = match UnixStream::connect(&paths.socket_path) {
         Ok(s) => s,
         Err(_) => {
-            spawn_cachyall_detached()?;
-            wait_for_socket(&paths.socket_path, Duration::from_secs(6))?
+            spawn_catchyall_detached()?;
+            wait_for_socket(&paths.socket_path, Duration::from_secs(20))?
         }
     };
     match send_ipc_request(stream, req)? {
         // The daemon is running without an interface, for example to check the followed links
         IpcResponse::Ok { message } if message.as_deref() == Some("gui_closed") => {
-            spawn_cachyall_detached()?;
+            spawn_catchyall_detached()?;
             Ok(Some("sent".into()))
         }
         IpcResponse::Ok { message } => Ok(message),
@@ -167,7 +169,7 @@ fn send_ipc_request(mut stream: UnixStream, req: &IpcRequest) -> Result<IpcRespo
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let resp: IpcResponse =
-        serde_json::from_str(line.trim()).context("Invalid response from cachyalld")?;
+        serde_json::from_str(line.trim()).context("Invalid response from catchyalld")?;
     Ok(resp)
 }
 
@@ -183,10 +185,10 @@ fn find_sibling_binary(name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Spawns `cachyall` in a brand-new OS session (`setsid`) with stdio closed,
-/// so Brave can be closed completely while CachyAll keeps running in the KDE tray.
-fn spawn_cachyall_detached() -> Result<()> {
-    let gui_bin = find_sibling_binary("cachyall");
+/// Spawns `catchyall` in a brand-new OS session (`setsid`) with stdio closed,
+/// so Brave can be closed completely while CatchyAll keeps running in the KDE tray.
+fn spawn_catchyall_detached() -> Result<()> {
+    let gui_bin = find_sibling_binary("catchyall");
     let mut cmd = Command::new(&gui_bin);
     cmd.arg("--from-browser")
         .stdin(Stdio::null())
@@ -219,7 +221,7 @@ fn wait_for_socket(path: &PathBuf, timeout: Duration) -> Result<UnixStream> {
         std::thread::sleep(Duration::from_millis(80));
     }
     Err(anyhow!(
-        "Timed out waiting for cachyalld socket at {}",
+        "Timed out waiting for catchyalld socket at {}",
         path.display()
     ))
 }

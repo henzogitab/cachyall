@@ -1,4 +1,4 @@
-//! Vaults declared by Cryptomator and Plasma Vault, recognized even if CachyAll never saw them open.
+//! Vaults declared by Cryptomator and Plasma Vault, recognized even if CatchyAll never saw them open.
 use crate::mounts;
 use std::path::{Path, PathBuf};
 
@@ -62,7 +62,7 @@ mod tests {
 
     #[test]
     fn declared_vaults() {
-        let home = std::env::temp_dir().join(format!("cachyall-{}", uuid::Uuid::new_v4()));
+        let home = std::env::temp_dir().join(format!("catchyall-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(home.join(".config/Cryptomator")).unwrap();
         let home = home.canonicalize().unwrap();
         let at = |path: &str| find(&home, &home.join(path));

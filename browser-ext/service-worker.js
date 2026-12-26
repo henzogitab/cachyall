@@ -1,7 +1,7 @@
-const NATIVE_HOST = "org.cachyall.host";
+const NATIVE_HOST = "org.catchyall.host";
 const RECENT_WINDOW_MS = 15_000;
 const MIN_DIRECT_MEDIA_BYTES = 300 * 1024; // 300 KiB to ignore tiny media chunks/icons
-const MAX_GRABBED_LINKS = 1000; // Same limit as cachyall-host
+const MAX_GRABBED_LINKS = 1000; // Same limit as catchyall-host
 
 const t = (key, ...args) => chrome.i18n.getMessage(key, args.map(String)) || key;
 const isStream = (url) => /\.(m3u8|mpd)$/i.test((url || "").split(/[?#]/)[0]);
@@ -82,9 +82,9 @@ async function getCookieHeader(url, { cookieStoreId, incognito } = {}) {
   }
 }
 
-// ---- Talking to CachyAll ----
+// ---- Talking to CatchyAll ----
 
-/** Resolves only if CachyAll accepted the request. A failure stays visible on the icon. */
+/** Resolves only if CatchyAll accepted the request. A failure stays visible on the icon. */
 async function callHost(message) {
   try {
     const resp = await chrome.runtime.sendNativeMessage(NATIVE_HOST, message);
@@ -120,13 +120,24 @@ async function sendDownload(url, session, payload) {
   });
 }
 
-/** Runs in the page: its title, without the name of the site if the page also gives it alone. */
+/** Runs in the page: its title, without the name of the site. */
 function readTitle() {
-  const title = document.title.replace(/^\(\d+\+?\)\s*/, "").trim(); // "(3) Title": unread messages
-  const own = document.querySelector('meta[property="og:title"]')?.content?.trim();
-  // On sites that change page without reloading it may still be the one of the page before
-  if (own && (!title || title.toLowerCase().includes(own.toLowerCase()))) return own;
-  return title || document.querySelector("h1")?.innerText.trim() || null;
+  const meta = (name) => document.querySelector(`meta[property="${name}"]`)?.content?.trim() || "";
+  const plain = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  const site = [meta("og:site_name"), location.hostname, ...location.hostname.split(".")].map(plain);
+  const isSite = (text) => site.includes(plain(text)) || !plain(text);
+
+  let title = document.title.replace(/^\(\d+\+?\)\s*/, "").trim(); // "(3) Title": unread messages
+  // On sites that change page without reloading it may still be the one of the page before, or
+  // only "YouTube" if that was the home page
+  const own = meta("og:title");
+  if (own && !isSite(own) && (!title || title.toLowerCase().includes(own.toLowerCase()))) return own;
+
+  const parts = /^(.+)\s[-–—|·•]\s([^-–—|·•]+)$/.exec(title); // "Title - YouTube"
+  if (parts && isSite(parts[2])) title = parts[1].trim();
+  if (title && !isSite(title)) return title;
+  const headings = [...document.querySelectorAll("h1")].map((h) => h.innerText.trim());
+  return headings.find((h) => h && !isSite(h)) || title || null;
 }
 
 async function pageTitle(tab) {
@@ -181,7 +192,10 @@ function collectLinks(onlySelection) {
     .filter((a) => !onlySelection || selection.containsNode(a, true))
     .map((a) => {
       const text = [a.download, a.innerText, a.title, a.ariaLabel, a.querySelector("img")?.alt];
-      const label = text.map((s) => (s || "").replace(/\s+/g, " ").trim()).find(Boolean);
+      // The text of a preview is often only its length: "12:34"
+      const label = text
+        .map((s) => (s || "").replace(/\s+/g, " ").trim())
+        .find((s) => s && !/^\d+(:\d\d)+( |$)/.test(s));
       const url = String(a.href).split("#")[0];
       if (label) labels[url] ||= label.slice(0, 150);
       return url;
@@ -257,7 +271,11 @@ function plainVideoLink(url) {
 async function pageLinks(tabId, onlySelection = false, frameId = 0) {
   try {
     const { urls, labels } = await runInPage(tabId, collectLinks, [onlySelection], frameId);
-    return { urls: [...new Set(urls.map(plainVideoLink))], labels };
+    const plainLabels = {};
+    for (const [url, label] of Object.entries(labels)) {
+      if (isWeb(url)) plainLabels[plainVideoLink(url)] ||= label;
+    }
+    return { urls: [...new Set(urls.map(plainVideoLink))], labels: plainLabels };
   } catch {
     return { urls: [], labels: {} }; // Pages of the browser itself cannot be read
   }
@@ -662,7 +680,7 @@ function belongsToBrowser(item, url) {
 }
 
 
-/** Hands a browser download over to CachyAll. False if the browser has to keep it. */
+/** Hands a browser download over to CatchyAll. False if the browser has to keep it. */
 async function handOver(item) {
   const url = item.finalUrl || item.url || "";
   if (!isWeb(url) || belongsToBrowser(item, url)) return false;
@@ -685,12 +703,12 @@ async function handOver(item) {
     });
     return true;
   } catch (err) {
-    console.warn("CachyAll did not take the download, the browser keeps it:", err);
+    console.warn("CatchyAll did not take the download, the browser keeps it:", err);
     return false;
   }
 }
 
-/** Removes the browser's own copy, only after CachyAll has accepted the download. */
+/** Removes the browser's own copy, only after CatchyAll has accepted the download. */
 async function dropBrowserCopy(id) {
   try {
     await chrome.downloads.cancel(id);
@@ -715,7 +733,7 @@ if (chrome.downloads.onDeterminingFilename) {
     return true;
   });
 } else {
-  // Firefox: the download starts at once, so it is held while CachyAll replies
+  // Firefox: the download starts at once, so it is held while CatchyAll replies
   chrome.downloads.onCreated.addListener(async (item) => {
     if (item.state !== "in_progress" || !isRecent(item) || !isWeb(item.url)) return;
     const held = await chrome.downloads.pause(item.id).then(
@@ -757,13 +775,22 @@ chrome.runtime.onInstalled.addListener(() => {
   });
 });
 
+/** The title of a video, if its site does not tell it otherwise. */
+async function linkText(tab, { linkUrl, frameId }) {
+  const { labels } = await pageLinks(tab.id, false, frameId || 0);
+  return labels[plainVideoLink(linkUrl.split("#")[0])] || null;
+}
+
 async function onMenu(info, tab) {
   const referer = info.frameUrl || info.pageUrl || null;
   switch (info.menuItemId) {
     case "link":
       if (!isWeb(info.linkUrl)) return;
       if (isStream(info.linkUrl)) return sendMedia(tab, info.linkUrl);
-      return sendDownload(info.linkUrl, tab, { referer });
+      return sendDownload(info.linkUrl, tab, {
+        referer,
+        page_title: await linkText(tab, info).catch(() => null)
+      });
     case "follow-link":
       return isWeb(info.linkUrl) && follow(galleryUrl(info.linkUrl) || info.linkUrl);
     case "media":
@@ -788,7 +815,7 @@ async function onMenu(info, tab) {
 
 /** Failures without a panel to show them in: they stay on the icon. */
 function showFailure(err) {
-  console.warn("CachyAll:", err);
+  console.warn("CatchyAll:", err);
   chrome.storage.local.set({ lastError: err?.message || String(err) });
   chrome.action.setBadgeBackgroundColor({ color: "#c0392b" });
   chrome.action.setBadgeText({ text: "!" });

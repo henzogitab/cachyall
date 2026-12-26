@@ -7,11 +7,11 @@ mod setup;
 mod tray;
 
 use anyhow::{Result, anyhow};
-use app::CachyAllApp;
-use cachyall_core::db::Database;
-use cachyall_core::i18n::{set_language, t};
-use cachyall_core::tr;
-use cachyall_core::{
+use app::CatchyAllApp;
+use catchyall_core::db::Database;
+use catchyall_core::i18n::{set_language, t};
+use catchyall_core::tr;
+use catchyall_core::{
     AddDownloadParams, AppPaths, DownloadHeaders, DownloadKind, IpcRequest, IpcResponse,
     MediaOptions,
 };
@@ -21,12 +21,26 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "cachyall=info".into()),
+                .unwrap_or_else(|_| "catchyall=info".into()),
         )
         .init();
 
     let paths = AppPaths::discover();
-    set_language(Database::saved_language(&paths.db_path));
+    set_language(Database::saved_language(
+        &catchyall_core::renamed::readable_db(&paths),
+    ));
+    if std::env::args()
+        .next()
+        .is_some_and(|a| a.ends_with("/cachyall") || a == "cachyall")
+    {
+        eprintln!(
+            "{}",
+            t(
+                "CachyAll is now called CatchyAll: from now on use the command `catchyall`.",
+                "CachyAll ora si chiama CatchyAll: d'ora in poi usa il comando `catchyall`."
+            )
+        );
+    }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(cmd) = args.first().map(|s| s.as_str()) {
@@ -71,8 +85,8 @@ fn main() -> Result<()> {
                 println!(
                     "{}",
                     t(
-                        "CachyAll installed in ~/.local/bin and in the applications menu.",
-                        "CachyAll installato in ~/.local/bin e nel menu applicazioni di KDE Plasma."
+                        "CatchyAll installed in ~/.local/bin and in the applications menu.",
+                        "CatchyAll installato in ~/.local/bin e nel menu applicazioni di KDE Plasma."
                     )
                 );
                 return Ok(());
@@ -99,13 +113,16 @@ fn main() -> Result<()> {
                 if std::os::unix::net::UnixStream::connect(&paths.socket_path).is_err() {
                     println!(
                         "{}",
-                        t("CachyAll is not running.", "CachyAll non è in esecuzione.")
+                        t(
+                            "CatchyAll is not running.",
+                            "CatchyAll non è in esecuzione."
+                        )
                     );
                     return Ok(());
                 }
                 return run_cli_simple(
                     IpcRequest::Shutdown,
-                    t("cachyalld daemon stopped.", "Daemon cachyalld arrestato."),
+                    t("catchyalld daemon stopped.", "Daemon catchyalld arrestato."),
                 );
             }
             "mcp" => {
@@ -119,28 +136,33 @@ fn main() -> Result<()> {
         }
     }
 
+    setup::update_old_browser_links();
     ipc_client::ensure_daemon_running(&paths)?;
 
-    iced::daemon(CachyAllApp::title, CachyAllApp::update, CachyAllApp::view)
-        .subscription(CachyAllApp::subscription)
-        .theme(CachyAllApp::theme)
-        .run_with(move || CachyAllApp::new(paths))?;
+    iced::daemon(
+        CatchyAllApp::title,
+        CatchyAllApp::update,
+        CatchyAllApp::view,
+    )
+    .subscription(CatchyAllApp::subscription)
+    .theme(CatchyAllApp::theme)
+    .run_with(move || CatchyAllApp::new(paths))?;
 
     Ok(())
 }
 
 fn print_help() {
-    println!("CachyAll — Modern Rust Wayland Download Manager");
+    println!("CatchyAll — Modern Rust Wayland Download Manager");
     println!();
     println!("{}", t("Usage:", "Uso:"));
     println!(
         "{}",
         t(
-            "  cachyall                                    Starts the interface and the tray icon",
-            "  cachyall                                    Avvia la GUI Wayland + tray KDE"
+            "  catchyall                                    Starts the interface and the tray icon",
+            "  catchyall                                    Avvia la GUI Wayland + tray KDE"
         )
     );
-    println!("  cachyall add <URL> [--dir PATH] [--paused] [--checksum HASH]");
+    println!("  catchyall add <URL> [--dir PATH] [--paused] [--checksum HASH]");
     println!(
         "{}",
         t(
@@ -151,78 +173,78 @@ fn print_help() {
     println!(
         "{}",
         t(
-            "  cachyall status                             Shows active and partial downloads",
-            "  cachyall status                             Mostra i download attivi/parziali"
+            "  catchyall status                             Shows active and partial downloads",
+            "  catchyall status                             Mostra i download attivi/parziali"
         )
     );
     println!(
         "{}",
         t(
-            "  cachyall pause-all                          Pauses all downloads",
-            "  cachyall pause-all                          Mette in pausa tutti i download"
+            "  catchyall pause-all                          Pauses all downloads",
+            "  catchyall pause-all                          Mette in pausa tutti i download"
         )
     );
     println!(
         "{}",
         t(
-            "  cachyall resume-all                         Resumes all downloads",
-            "  cachyall resume-all                         Riprende tutti i download"
+            "  catchyall resume-all                         Resumes all downloads",
+            "  catchyall resume-all                         Riprende tutti i download"
         )
     );
     println!(
         "{}",
         t(
-            "  cachyall quit                               Stops the cachyalld daemon",
-            "  cachyall quit                               Arresta il daemon cachyalld"
+            "  catchyall quit                               Stops the catchyalld daemon",
+            "  catchyall quit                               Arresta il daemon catchyalld"
         )
     );
     println!(
         "{}",
         t(
-            "  cachyall mcp                                Starts the MCP server on stdio (for AI)",
-            "  cachyall mcp                                Avvia il server MCP via stdio (per AI)"
+            "  catchyall mcp                                Starts the MCP server on stdio (for AI)",
+            "  catchyall mcp                                Avvia il server MCP via stdio (per AI)"
         )
     );
     println!(
         "{}",
         t(
-            "  cachyall install-desktop                    Installs binaries, icon and menu entry",
-            "  cachyall install-desktop                    Installa binari, icona e voce KDE"
+            "  catchyall install-desktop                    Installs binaries, icon and menu entry",
+            "  catchyall install-desktop                    Installa binari, icona e voce KDE"
         )
     );
     println!(
         "{}",
         t(
-            "  cachyall setup-brave                        Connects the Brave extension",
-            "  cachyall setup-brave                        Collega l'estensione Brave"
+            "  catchyall setup-brave                        Connects the Brave extension",
+            "  catchyall setup-brave                        Collega l'estensione Brave"
         )
     );
     println!(
         "{}",
         t(
-            "  cachyall setup-chrome                       Connects the Chrome extension",
-            "  cachyall setup-chrome                       Collega l'estensione Chrome"
+            "  catchyall setup-chrome                       Connects the Chrome extension",
+            "  catchyall setup-chrome                       Collega l'estensione Chrome"
         )
     );
     println!(
         "{}",
         t(
-            "  cachyall setup-chromium                     Connects the Chromium extension",
-            "  cachyall setup-chromium                     Collega l'estensione Chromium"
+            "  catchyall setup-chromium                     Connects the Chromium extension",
+            "  catchyall setup-chromium                     Collega l'estensione Chromium"
         )
     );
     println!(
         "{}",
         t(
-            "  cachyall setup-vivaldi                      Connects the Vivaldi extension",
-            "  cachyall setup-vivaldi                      Collega l'estensione Vivaldi"
+            "  catchyall setup-vivaldi                      Connects the Vivaldi extension",
+            "  catchyall setup-vivaldi                      Collega l'estensione Vivaldi"
         )
     );
     println!(
         "{}",
         t(
-            "  cachyall setup-firefox                      Connects the Firefox / Zen extension",
-            "  cachyall setup-firefox                      Collega l'estensione Firefox / Zen"
+            "  catchyall setup-firefox                      Connects the Firefox / Zen extension",
+            "  catchyall setup-firefox                      Collega l'estensione Firefox / Zen"
         )
     );
 }
@@ -288,8 +310,8 @@ fn run_cli_status() -> Result<()> {
                 println!(
                     "{}",
                     t(
-                        "cachyalld is not running.",
-                        "cachyalld non è in esecuzione."
+                        "catchyalld is not running.",
+                        "catchyalld non è in esecuzione."
                     )
                 );
                 Ok(())
@@ -330,8 +352,8 @@ fn run_cli_add(args: &[String]) -> Result<()> {
 
     let url = url.ok_or_else(|| {
         anyhow!(t(
-            "Give a URL: cachyall add <URL>",
-            "Specifica un URL: cachyall add <URL>"
+            "Give a URL: catchyall add <URL>",
+            "Specifica un URL: catchyall add <URL>"
         ))
     })?;
     let paths = AppPaths::discover();
@@ -341,7 +363,7 @@ fn run_cli_add(args: &[String]) -> Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(async {
-        let is_media = cachyall_core::ytdlp::is_media_url(&url);
+        let is_media = catchyall_core::ytdlp::is_media_url(&url);
         let params = AddDownloadParams {
             url: url.clone(),
             filename: None,

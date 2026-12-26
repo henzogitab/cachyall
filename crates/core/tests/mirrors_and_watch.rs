@@ -1,5 +1,5 @@
 //! Downloads from several servers (Metalink), and playback of an unfinished file.
-use cachyall_core::*;
+use catchyall_core::*;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -89,7 +89,7 @@ async fn answer(
 }
 
 fn engine(name: &str) -> (PathBuf, Arc<DownloadEngine>) {
-    let base = std::env::temp_dir().join(format!("cachyall-{name}-{}", uuid::Uuid::new_v4()));
+    let base = std::env::temp_dir().join(format!("catchyall-{name}-{}", uuid::Uuid::new_v4()));
     let dl = base.join("dl");
     let paths = AppPaths {
         data_dir: base.clone(),

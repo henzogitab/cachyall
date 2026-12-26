@@ -1,4 +1,4 @@
-use cachyall_core::i18n::t;
+use catchyall_core::i18n::t;
 use ksni::menu::{MenuItem, StandardItem};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -11,7 +11,7 @@ pub enum TrayCommand {
     Quit,
 }
 
-pub struct CachyAllTray {
+pub struct CatchyAllTray {
     tx: UnboundedSender<TrayCommand>,
     pub clipboard_watch: bool,
     pub window_open: bool,
@@ -63,13 +63,13 @@ fn make_tray_pixmap() -> Vec<ksni::Icon> {
     }]
 }
 
-impl ksni::Tray for CachyAllTray {
+impl ksni::Tray for CatchyAllTray {
     fn id(&self) -> String {
-        "org.cachyall.CachyAll".into()
+        "org.catchyall.CatchyAll".into()
     }
 
     fn title(&self) -> String {
-        "CachyAll".into()
+        "CatchyAll".into()
     }
 
     fn icon_name(&self) -> String {
@@ -82,7 +82,7 @@ impl ksni::Tray for CachyAllTray {
 
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
-            title: "CachyAll".into(),
+            title: "CatchyAll".into(),
             description: self.tooltip_desc.clone(),
             icon_name: String::new(),
             icon_pixmap: Vec::new(),
@@ -152,13 +152,13 @@ impl ksni::Tray for CachyAllTray {
     }
 }
 
-pub fn spawn_kde_tray(tx: UnboundedSender<TrayCommand>) -> ksni::Handle<CachyAllTray> {
+pub fn spawn_kde_tray(tx: UnboundedSender<TrayCommand>) -> ksni::Handle<CatchyAllTray> {
     let idle = t(
         "Idle — no active downloads",
         "In attesa — nessun download attivo",
     )
     .to_string();
-    let service = ksni::TrayService::new(CachyAllTray {
+    let service = ksni::TrayService::new(CatchyAllTray {
         tx,
         clipboard_watch: false,
         window_open: true,

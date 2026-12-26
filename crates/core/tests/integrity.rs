@@ -1,5 +1,5 @@
 //! Automatic verification against the checksum published next to a file.
-use cachyall_core::*;
+use catchyall_core::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -10,7 +10,7 @@ const GOOD: &[u8] = b"the right content";
 const BAD: &[u8] = b"corrupted content";
 
 fn sha256(data: &[u8]) -> String {
-    cachyall_core::vault::hex_encode(ring::digest::digest(&ring::digest::SHA256, data).as_ref())
+    catchyall_core::vault::hex_encode(ring::digest::digest(&ring::digest::SHA256, data).as_ref())
 }
 
 type Files = Arc<Mutex<HashMap<&'static str, Vec<u8>>>>;
@@ -63,7 +63,7 @@ struct Env {
 }
 
 fn env() -> Env {
-    let base = std::env::temp_dir().join(format!("cachyall-integrity-{}", uuid::Uuid::new_v4()));
+    let base = std::env::temp_dir().join(format!("catchyall-integrity-{}", uuid::Uuid::new_v4()));
     let dl = base.join("dl");
     let engine = DownloadEngine::new(&AppPaths {
         data_dir: base.clone(),

@@ -1,9 +1,9 @@
 use crate::ipc_client::{run_event_stream, send_request};
-use crate::tray::{CachyAllTray, TrayCommand, spawn_kde_tray};
-use cachyall_core::gallery;
-use cachyall_core::i18n::{set_language, t};
-use cachyall_core::tr;
-use cachyall_core::{
+use crate::tray::{CatchyAllTray, TrayCommand, spawn_kde_tray};
+use catchyall_core::gallery;
+use catchyall_core::i18n::{set_language, t};
+use catchyall_core::tr;
+use catchyall_core::{
     AddDownloadParams, AppPaths, ConflictPolicy, DaemonEvent, DebridConfig, DebridProvider,
     DownloadHeaders, DownloadKind, DownloadSnapshot, DownloadStatus, FolderState, Follow,
     FollowKind, GrabRequest, GrabbedLink, GuiAction, IpcRequest, IpcResponse, Language, MediaMode,
@@ -766,8 +766,8 @@ impl ConfirmDraft {
     /// The site seen by the user: the one of the page, more than the one of the file.
     fn site(&self) -> Option<String> {
         let page = self.headers.referer.as_deref();
-        page.and_then(cachyall_core::privacy::site_of)
-            .or_else(|| cachyall_core::privacy::site_of(&self.url))
+        page.and_then(catchyall_core::privacy::site_of)
+            .or_else(|| catchyall_core::privacy::site_of(&self.url))
     }
 
     /// Is it among those shown with this filter?
@@ -783,7 +783,7 @@ impl ConfirmDraft {
     fn set_media_mode(&mut self, mode: MediaModeChoice, settings: &Settings) {
         self.media_mode = mode;
         self.format = if mode.is_video() { "mp4" } else { "mp3" }.into();
-        self.dest_dir = cachyall_core::config::suggest_dest_dir(
+        self.dest_dir = catchyall_core::config::suggest_dest_dir(
             &self.filename,
             true,
             Some(mode.to_core()),
@@ -796,7 +796,7 @@ impl ConfirmDraft {
     /// Extension of a video that is a plain file, if nothing has to be changed in it: then it is
     /// downloaded like any other file, with more connections, and can be watched meanwhile.
     fn plain_file(&self) -> Option<&'static str> {
-        let ext = cachyall_core::watch::file_extension(self.probe.as_ref()?)?;
+        let ext = catchyall_core::watch::file_extension(self.probe.as_ref()?)?;
         let is_unchanged = self.is_media
             && self.media_mode == MediaModeChoice::VideoAudio
             && self.quality.max_height.is_none()
@@ -875,7 +875,7 @@ impl From<PendingConfirmation> for ConfirmDraft {
             .probe
             .as_ref()
             .filter(|_| conf.is_media)
-            .and_then(cachyall_core::watch::file_extension);
+            .and_then(catchyall_core::watch::file_extension);
         Self {
             format: file_ext
                 .filter(|ext| VIDEO_FORMATS.contains(ext))
@@ -1190,7 +1190,7 @@ pub enum Message {
     PrivacyActionDone(Result<Option<String>, String>),
 }
 
-pub struct CachyAllApp {
+pub struct CatchyAllApp {
     paths: AppPaths,
     /// The only view shown in the central area.
     screen: Screen,
@@ -1302,11 +1302,11 @@ pub struct CachyAllApp {
     // Channels & tray handle
     daemon_rx: Arc<tokio::sync::Mutex<Option<UnboundedReceiver<DaemonEvent>>>>,
     tray_rx: Arc<tokio::sync::Mutex<Option<UnboundedReceiver<TrayCommand>>>>,
-    tray_handle: ksni::Handle<CachyAllTray>,
+    tray_handle: ksni::Handle<CatchyAllTray>,
     last_tray_tooltip: String,
 }
 
-impl CachyAllApp {
+impl CatchyAllApp {
     pub fn new(paths: AppPaths) -> (Self, Task<Message>) {
         let (daemon_tx, daemon_rx) = tokio::sync::mpsc::unbounded_channel();
         let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1377,8 +1377,8 @@ impl CachyAllApp {
                     )),
                     Ok(IpcResponse::Error { message }) => Err(message),
                     Ok(_) => Err(t(
-                        "Unexpected response from cachyalld",
-                        "Risposta inattesa da cachyalld",
+                        "Unexpected response from catchyalld",
+                        "Risposta inattesa da catchyalld",
                     )
                     .into()),
                     Err(e) => Err(e.to_string()),
@@ -1395,8 +1395,8 @@ impl CachyAllApp {
         let (open_id, open_task) = window::open(main_window_settings());
         let open_task = open_task.map(Message::WindowOpened);
 
-        let ytdlp_ver = cachyall_core::ytdlp::ytdlp_version();
-        let ffmpeg_ver = cachyall_core::ytdlp::ffmpeg_version();
+        let ytdlp_ver = catchyall_core::ytdlp::ytdlp_version();
+        let ffmpeg_ver = catchyall_core::ytdlp::ffmpeg_version();
 
         let app = Self {
             paths,
@@ -1511,9 +1511,9 @@ impl CachyAllApp {
 
     pub fn title(&self, _id: window::Id) -> String {
         if self.total_speed_bps > 0 {
-            format!("CachyAll — {}/s", format_bytes(self.total_speed_bps))
+            format!("CatchyAll — {}/s", format_bytes(self.total_speed_bps))
         } else {
-            "CachyAll".into()
+            "CatchyAll".into()
         }
     }
 
@@ -1742,11 +1742,11 @@ impl CachyAllApp {
                     };
                     let _ = notify_rust::Notification::new()
                         .summary(t(
-                            "CachyAll — Download completed",
-                            "CachyAll — Download completato",
+                            "CatchyAll — Download completed",
+                            "CatchyAll — Download completato",
                         ))
                         .body(&notif_body)
-                        .icon("org.cachyall.CachyAll")
+                        .icon("org.catchyall.CatchyAll")
                         .show();
                     Task::none()
                 }
@@ -1867,7 +1867,7 @@ impl CachyAllApp {
                 self.probing = self.probing.saturating_sub(1);
                 match res {
                     Ok(ManualProbeOutcome::Http(p)) => {
-                        let dest_dir = cachyall_core::config::suggest_dest_dir(
+                        let dest_dir = catchyall_core::config::suggest_dest_dir(
                             &p.filename,
                             false,
                             None,
@@ -1881,8 +1881,8 @@ impl CachyAllApp {
                         });
                     }
                     Ok(ManualProbeOutcome::Media(m)) => {
-                        let name = cachyall_core::engine::sanitize_filename(&m.title);
-                        let dest_dir = cachyall_core::config::suggest_dest_dir(
+                        let name = catchyall_core::engine::sanitize_filename(&m.title);
+                        let dest_dir = catchyall_core::config::suggest_dest_dir(
                             &name,
                             true,
                             Some(MediaMode::VideoAudio),
@@ -1900,9 +1900,9 @@ impl CachyAllApp {
                     }
                     Err(e) => {
                         self.status_banner = Some(tr!("Analysis: {e}", "Analisi: {e}"));
-                        let is_media = cachyall_core::ytdlp::is_media_url(&raw_url);
-                        let name = cachyall_core::engine::filename_from_url(&raw_url);
-                        let dest_dir = cachyall_core::config::suggest_dest_dir(
+                        let is_media = catchyall_core::ytdlp::is_media_url(&raw_url);
+                        let name = catchyall_core::engine::filename_from_url(&raw_url);
+                        let dest_dir = catchyall_core::config::suggest_dest_dir(
                             &name,
                             is_media,
                             if is_media {
@@ -2086,14 +2086,14 @@ impl CachyAllApp {
                 };
                 let dismiss = self.dismiss_draft(&draft);
                 if let Some(playlist) = draft.media_probe {
-                    let folder = cachyall_core::engine::sanitize_filename(&playlist.title);
+                    let folder = catchyall_core::engine::sanitize_filename(&playlist.title);
                     let items = playlist
                         .entries
                         .into_iter()
                         .map(|entry| GrabbedLink {
                             id: Uuid::new_v4(),
                             url: entry.url,
-                            filename: cachyall_core::engine::sanitize_filename(&entry.title),
+                            filename: catchyall_core::engine::sanitize_filename(&entry.title),
                             is_media: true,
                             total_size: None,
                             duration_secs: entry.duration_secs,
@@ -2871,7 +2871,7 @@ impl CachyAllApp {
                 |(t, p)| Message::PrivacyKeyfilePicked(t, p),
             ),
             Message::PrivacyKeyfilePicked(target, Some(path)) => {
-                match cachyall_core::vault::passphrase_from_keyfile(&path) {
+                match catchyall_core::vault::passphrase_from_keyfile(&path) {
                     Ok(val) => {
                         match target {
                             KeyfileTarget::MainPassphrase => {
@@ -3059,7 +3059,7 @@ impl CachyAllApp {
                 Task::none()
             }
             Message::PrivacySiteAdd => {
-                match cachyall_core::privacy::site_of(&self.privacy_site_input) {
+                match catchyall_core::privacy::site_of(&self.privacy_site_input) {
                     Some(site) => self.set_privacy_rule(site, self.privacy_site_mode.0),
                     None => {
                         self.status_banner = Some(
@@ -3274,7 +3274,7 @@ impl CachyAllApp {
         // Bottom status bar with live free disk space
         let post_choice = PostQueueChoice::from_core(self.post_queue_action);
         let free_label =
-            cachyall_core::config::free_space_bytes(&self.settings.default_download_dir)
+            catchyall_core::config::free_space_bytes(&self.settings.default_download_dir)
                 .map(|b| format!("{}: {}", t("Free", "Liberi"), format_bytes(b)))
                 .unwrap_or_default();
         let status_bar = row![
@@ -5290,7 +5290,7 @@ impl CachyAllApp {
                         .align_y(Alignment::Center),
                     )
                     .push(
-                        text(t("Privacy: CachyAll stores zero history for completed or cancelled downloads (partials and queued only).", "Privacy: CachyAll non salva la cronologia dei download completati o annullati (solo parziali e in coda)."))
+                        text(t("Privacy: CatchyAll stores zero history for completed or cancelled downloads (partials and queued only).", "Privacy: CatchyAll non salva la cronologia dei download completati o annullati (solo parziali e in coda)."))
                         .size(12)
                         .color(Color::from_rgb(0.6, 0.65, 0.72)),
                     )
@@ -5303,7 +5303,7 @@ impl CachyAllApp {
                         text(tr!("Diagnostics: yt-dlp ({})  •  ffmpeg ({})  •  {}", "Diagnostica: yt-dlp ({})  •  ffmpeg ({})  •  {}",
                             self.ytdlp_version_label,
                             self.ffmpeg_version_label,
-                            if cachyall_core::sandbox::is_available() {
+                            if catchyall_core::sandbox::is_available() {
                                 t("sandbox active", "isolamento attivo")
                             } else {
                                 t("no sandbox support in this kernel", "isolamento non disponibile in questo kernel")
@@ -5515,7 +5515,7 @@ impl CachyAllApp {
                 dl.status,
                 DownloadStatus::Downloading | DownloadStatus::Paused
             )
-            && cachyall_core::watch::is_playable(&dl.filename)
+            && catchyall_core::watch::is_playable(&dl.filename)
         {
             actions = actions.push(
                 button(text(t("Watch", "Guarda")).size(12))
@@ -5646,7 +5646,7 @@ impl CachyAllApp {
         self.settings.privacy_rules.retain(|r| r.site != site);
         self.settings
             .privacy_rules
-            .push(cachyall_core::privacy::PrivacyRule { site, mode });
+            .push(catchyall_core::privacy::PrivacyRule { site, mode });
         self.privacy_site_input.clear();
         self.save_current_settings().map(move |saved| match saved {
             Message::IpcActionDone(result) => {
@@ -5771,13 +5771,13 @@ impl CachyAllApp {
             let auto = self.vpn_auto_label();
             let chosen = self.settings.vpn_interface.clone();
             let mut choices = vec![auto.clone()];
-            choices.extend(cachyall_core::network::interface_names());
+            choices.extend(catchyall_core::network::interface_names());
             if let Some(name) = &chosen
                 && !choices.contains(name)
             {
                 choices.push(name.clone());
             }
-            let (status, color) = match cachyall_core::network::active_vpn(chosen.as_deref()) {
+            let (status, color) = match catchyall_core::network::active_vpn(chosen.as_deref()) {
                 Some(tunnel) => (
                     format!("{} {}", t("VPN active:", "VPN attiva:"), tunnel.interface),
                     Color::from_rgb(0.45, 0.9, 0.7),
@@ -5816,7 +5816,7 @@ impl CachyAllApp {
         self.has_gallery_dl = gallery::version().is_some();
         let url = gallery::gallery_url(&url).unwrap_or(url);
         let filename = gallery::gallery_name(&url);
-        let dest_dir = cachyall_core::config::suggest_dest_dir(
+        let dest_dir = catchyall_core::config::suggest_dest_dir(
             &filename,
             true,
             Some(MediaMode::Gallery),
@@ -5833,7 +5833,7 @@ impl CachyAllApp {
         if gallery::gallery_url(&url).is_some() {
             self.follow_media_mode = MediaModeChoice::Gallery;
         } else if self.follow_media_mode == MediaModeChoice::Gallery
-            && cachyall_core::ytdlp::is_media_url(&url)
+            && catchyall_core::ytdlp::is_media_url(&url)
         {
             self.follow_media_mode = MediaModeChoice::VideoAudio;
             self.follow_format = "mp4".into();
@@ -5859,7 +5859,7 @@ impl CachyAllApp {
             if is_known {
                 continue;
             }
-            let mut dest_dir = cachyall_core::config::suggest_dest_dir(
+            let mut dest_dir = catchyall_core::config::suggest_dest_dir(
                 &item.filename,
                 item.is_media,
                 None,
@@ -5898,23 +5898,36 @@ impl CachyAllApp {
         let Some((orders, page)) = self.page_of_origin(order) else {
             return;
         };
-        let is_stream = cachyall_core::ytdlp::is_stream_url(&item.url);
+        let is_stream = catchyall_core::ytdlp::is_stream_url(&item.url);
         let (stem, ext) = match item.filename.rsplit_once('.') {
-            Some((stem, ext)) if cachyall_core::watch::is_playable(&item.filename) => {
+            Some((stem, ext)) if catchyall_core::watch::is_playable(&item.filename) => {
                 (stem.to_string(), format!(".{ext}"))
             }
             _ if is_stream => (String::new(), String::new()),
-            _ => return,
+            _ => {
+                // A video of a known site whose title could not be read: the text of its link
+                let address = catchyall_core::engine::filename_from_url(&item.url);
+                let asked = page.urls.get(order - orders.start);
+                let label = asked.and_then(|u| page.labels.get(u));
+                if item.is_media
+                    && (item.filename == address
+                        || catchyall_core::names::is_placeholder(&item.filename))
+                    && let Some(label) = label.filter(|l| !l.trim().is_empty())
+                {
+                    item.filename = catchyall_core::engine::filename_from_title(label);
+                }
+                return;
+            }
         };
         let title = page.page_title.as_deref();
         let base = if page.titled && title.is_some_and(|t| !t.trim().is_empty()) {
-            cachyall_core::engine::filename_from_title(title.unwrap_or_default())
+            catchyall_core::engine::filename_from_title(title.unwrap_or_default())
         } else {
             // The address may have changed after a redirect
             let asked = page.urls.get(order - orders.start);
             let label = asked.and_then(|u| page.labels.get(u)).map(String::as_str);
             let url = asked.map_or(item.url.as_str(), String::as_str);
-            cachyall_core::names::media_name(&stem, url, label, title)
+            catchyall_core::names::media_name(&stem, url, label, title)
         };
         if base.is_empty() {
             return;
@@ -6340,9 +6353,9 @@ fn mcp_config_snippet() -> String {
     let exe_path = std::env::current_exe()
         .ok()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "cachyall".to_string());
+        .unwrap_or_else(|| "catchyall".to_string());
     format!(
-        "{{\n  \"mcpServers\": {{\n    \"cachyall\": {{\n      \"command\": \"{exe_path}\",\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}"
+        "{{\n  \"mcpServers\": {{\n    \"catchyall\": {{\n      \"command\": \"{exe_path}\",\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}"
     )
 }
 
@@ -6352,7 +6365,7 @@ fn main_window_settings() -> window::Settings {
         min_size: Some(Size::new(680.0, 420.0)),
         exit_on_close_request: false,
         platform_specific: window::settings::PlatformSpecific {
-            application_id: "org.cachyall.CachyAll".to_string(),
+            application_id: "org.catchyall.CatchyAll".to_string(),
             ..Default::default()
         },
         ..Default::default()

@@ -1,8 +1,8 @@
-pkgbase = cachyall
+pkgbase = catchyall
 	pkgdesc = Fast, lightweight native Wayland download & media manager written in Rust
-	pkgver = 1.2.0
+	pkgver = 1.3.0
 	pkgrel = 1
-	url = https://github.com/henzogitab/cachyall
+	url = https://github.com/henzogitab/catchyall
 	arch = x86_64
 	arch = aarch64
 	license = GPL-3.0-or-later
@@ -16,8 +16,11 @@ pkgbase = cachyall
 	optdepends = ffmpeg: video/audio merging, audio extraction and subtitle burn-in
 	optdepends = gallery-dl: whole blogs and galleries
 	optdepends = python-curl_cffi: videos of sites that only accept real browsers
+	provides = cachyall
+	conflicts = cachyall
+	replaces = cachyall
 	options = !lto
-	source = cachyall-1.2.0.tar.gz::https://github.com/henzogitab/cachyall/archive/refs/tags/v1.2.0.tar.gz
-	sha256sums = 71fee3c92454f2e2fbc14559c6d8beceaae4f8cf617864508bd9bf87f228cd95
+	source = catchyall-1.3.0.tar.gz::https://github.com/henzogitab/catchyall/archive/refs/tags/v1.3.0.tar.gz
+	sha256sums = SKIP
 
-pkgname = cachyall
+pkgname = catchyall

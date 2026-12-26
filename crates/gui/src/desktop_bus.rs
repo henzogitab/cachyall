@@ -7,8 +7,8 @@ use dbus::message::{MatchRule, Message};
 use std::sync::mpsc;
 use std::time::Duration;
 
-const LAUNCHER_URL: &str = "application://org.cachyall.CachyAll.desktop";
-const LAUNCHER_PATH: &str = "/com/canonical/unity/launcherentry/cachyall";
+const LAUNCHER_URL: &str = "application://org.catchyall.CatchyAll.desktop";
+const LAUNCHER_PATH: &str = "/com/canonical/unity/launcherentry/catchyall";
 
 fn progress_signal(percent: Option<i32>) -> Message {
     let progress = f64::from(percent.unwrap_or(0).clamp(0, 100)) / 100.0;

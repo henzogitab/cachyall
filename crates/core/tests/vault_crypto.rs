@@ -1,4 +1,4 @@
-use cachyall_core::vault::{
+use catchyall_core::vault::{
     VaultMetadata, decrypt_file_streaming, decrypt_metadata, derive_key, encrypt_file_streaming,
     encrypt_metadata, init_master_passphrase, random_bytes, verify_master_passphrase,
 };
@@ -28,7 +28,7 @@ fn master_passphrase_and_metadata_roundtrip() {
 
 #[test]
 fn streaming_file_encryption_multichunk_and_tamper_detection() {
-    let dir = std::env::temp_dir().join(format!("cachyall-vault-test-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("catchyall-vault-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
 
     // 210 KiB payload -> spans 4 chunks (3 x 64 KiB + 18 KiB)
@@ -80,7 +80,7 @@ fn streaming_file_encryption_multichunk_and_tamper_detection() {
 
 #[test]
 fn streaming_file_encryption_empty_file() {
-    let dir = std::env::temp_dir().join(format!("cachyall-vault-empty-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("catchyall-vault-empty-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
 
     let plain_path = dir.join("empty.txt");

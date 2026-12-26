@@ -1,5 +1,5 @@
 //! Followed links. A stub `yt-dlp` is put in PATH, so this file must contain a single test.
-use cachyall_core::*;
+use catchyall_core::*;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -67,7 +67,7 @@ async fn files(dir: &Path, expected: usize) -> Vec<String> {
 
 #[test]
 fn only_news_is_downloaded() {
-    let base = std::env::temp_dir().join(format!("cachyall-follow-{}", uuid::Uuid::new_v4()));
+    let base = std::env::temp_dir().join(format!("catchyall-follow-{}", uuid::Uuid::new_v4()));
     // The stub is confined too: this is a folder it can read
     let (bin, cache) = (base.join("bin"), base.join("media-cache"));
     let list = cache.join("feed.json");

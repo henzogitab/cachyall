@@ -1,15 +1,15 @@
-# CachyAll
+# CatchyAll
 
 A fast, lightweight, native Wayland download & media manager written in **Rust** for **CachyOS / Arch Linux (KDE Plasma)** — built as a modern, zero-JVM alternative to JDownloader 2 + Video DownloadHelper.
 
-> CachyAll is an independent project, not affiliated with or endorsed by CachyOS.
+> CatchyAll is an independent project, not affiliated with or endorsed by CachyOS.
 
 ## Key Features
 
 ### Download Engine & Queue
 - **Multi-connection HTTP/HTTPS** with dynamic **work-stealing** across chunks and crash-safe **resume** (`Accept-Ranges`, `ETag`/`If-Range`, SQLite WAL).
 - **Auto-retry with exponential backoff** (`1s → 3s → 6s`) on transient network/5xx errors, plus expired-link URL refresh without losing downloaded bytes.
-- **Separate partials directory**: `.part` files live in `~/.local/share/cachyall/partials/` and are moved atomically (or copied cross-device) to your destination folder only at 100% completion.
+- **Separate partials directory**: `.part` files live in `~/.local/share/catchyall/partials/` and are moved atomically (or copied cross-device) to your destination folder only at 100% completion.
 - **Lex specialis folder routing**: set a generic **Catch-All** folder (`~/Downloads`) plus optional per-type overrides (**Video**, **Audio**, **ISO**, **Archives**, **Documents**) — leave any category empty to use Catch-All.
 - **Zero history on disk**: completed and cancelled downloads are immediately deleted from SQLite; only partial and queued downloads persist across reboots.
 - **Checksum verification (SHA256 / MD5)**: optional hash check before finalizing downloads.
@@ -32,14 +32,14 @@ A fast, lightweight, native Wayland download & media manager written in **Rust**
 
 ### Browser Integration & Native Wayland Desktop
 - **Manifest V3 extension** for **Brave, Chrome, Chromium, Vivaldi** and **Firefox / Zen**:
-  - Intercepts downloads with cookies, referrer & User-Agent via Native Messaging (`cachyall-host`).
+  - Intercepts downloads with cookies, referrer & User-Agent via Native Messaging (`catchyall-host`).
   - **Leave to the browser** what you want: by type (images, documents, media, archives), by extension, or files up to a given size.
   - **Per-site exclusion** (1-click bypass for panels with one-time download tokens).
   - **Video DownloadHelper-style media sniffer** (read-only `webRequest`): detects HLS (`.m3u8`, auto-inspecting `#EXT-X-STREAM-INF` masters, resolution & duration), DASH (`.mpd`), and direct `.mp4`/`.webm` streams.
-- **Runs independently of the browser**: close Brave and CachyAll keeps downloading in the **KDE Plasma system tray** (`iced::daemon` + `ksni`, true close-to-tray on Wayland).
+- **Runs independently of the browser**: close Brave and CatchyAll keeps downloading in the **KDE Plasma system tray** (`iced::daemon` + `ksni`, true close-to-tray on Wayland).
 - **On-demand lifecycle**: zero autostart at boot; launches manually or automatically when the browser sends a download.
 - **English or Italian** interface, chosen in Settings → Appearance (English by default).
-- **Dark / Light theme** selector and **full CLI** (`cachyall add`, `status`, `pause-all`, `resume-all`, `quit`).
+- **Dark / Light theme** selector and **full CLI** (`catchyall add`, `status`, `pause-all`, `resume-all`, `quit`).
 
 ## Install (CachyOS / Arch Linux)
 
@@ -52,53 +52,53 @@ sudo pacman -S python-curl_cffi   # optional: videos of sites that only accept r
 
 ### Option A — Install as an Arch/CachyOS package (`makepkg -si`)
 ```bash
-git clone https://github.com/henzogitab/cachyall.git
-cd cachyall/packaging
+git clone https://github.com/henzogitab/catchyall.git
+cd catchyall/packaging
 makepkg -si
 ```
 
 ### Option B — Build & install locally to `~/.local/bin`
 ```bash
 cargo build --release --workspace
-./target/release/cachyall install-desktop
+./target/release/catchyall install-desktop
 ```
 
 ### Connect Browser Extension
 
 **Brave / Chrome / Chromium / Vivaldi:**
-1. Open `brave://extensions` (or `chrome://extensions`), enable **Developer mode**, click **Load unpacked**, and select `browser-ext/`. With the Arch package the folder is `/usr/share/cachyall/browser-ext`; it is also attached to each [release](https://github.com/henzogitab/cachyall/releases) as `cachyall-ext-chromium.zip`, to be extracted first.
+1. Open `brave://extensions` (or `chrome://extensions`), enable **Developer mode**, click **Load unpacked**, and select `browser-ext/`. With the Arch package the folder is `/usr/share/catchyall/browser-ext`; it is also attached to each [release](https://github.com/henzogitab/catchyall/releases) as `catchyall-ext-chromium.zip`, to be extracted first.
 2. Run:
    ```bash
-   cachyall setup-brave
+   catchyall setup-brave
    # or: setup-chrome / setup-chromium / setup-vivaldi
    ```
 
 **Firefox / Zen Browser:**
 1. Run:
    ```bash
-   cachyall setup-firefox
+   catchyall setup-firefox
    ```
-2. Download `cachyall-ext-firefox.zip` from the latest [release](https://github.com/henzogitab/cachyall/releases), or build it with `./packaging/package-extensions.sh`, and load it as a temporary add-on in `about:debugging`.
+2. Download `catchyall-ext-firefox.zip` from the latest [release](https://github.com/henzogitab/catchyall/releases), or build it with `./packaging/package-extensions.sh`, and load it as a temporary add-on in `about:debugging`.
 
 ## CLI & Native MCP Server (AI Integration)
 
 ```bash
-cachyall                                          # Launch Wayland GUI + KDE tray
-cachyall add <URL> [--dir PATH] [--paused] [--checksum HASH]
-cachyall status                                   # List active/partial downloads
-cachyall pause-all
-cachyall resume-all
-cachyall quit                                     # Cleanly stop cachyalld daemon
-cachyall mcp                                      # Run stdio MCP server (JSON-RPC 2.0)
+catchyall                                          # Launch Wayland GUI + KDE tray
+catchyall add <URL> [--dir PATH] [--paused] [--checksum HASH]
+catchyall status                                   # List active/partial downloads
+catchyall pause-all
+catchyall resume-all
+catchyall quit                                     # Cleanly stop catchyalld daemon
+catchyall mcp                                      # Run stdio MCP server (JSON-RPC 2.0)
 ```
 
-Connect CachyAll to any MCP-compatible AI client (Antigravity, Claude Desktop, Cursor, Gemini CLI, Claude Code) with zero background overhead:
+Connect CatchyAll to any MCP-compatible AI client (Antigravity, Claude Desktop, Cursor, Gemini CLI, Claude Code) with zero background overhead:
 
 ```json
 {
   "mcpServers": {
-    "cachyall": {
-      "command": "cachyall",
+    "catchyall": {
+      "command": "catchyall",
       "args": ["mcp"]
     }
   }

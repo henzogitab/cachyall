@@ -501,75 +501,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
-name = "cachyall"
-version = "1.2.0"
-dependencies = [
- "anyhow",
- "cachyall-core",
- "dbus",
- "directories",
- "futures-util",
- "iced",
- "ksni",
- "libc",
- "notify-rust",
- "rfd",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "cachyall-core"
-version = "1.2.0"
-dependencies = [
- "anyhow",
- "directories",
- "futures-util",
- "libc",
- "reqwest",
- "ring",
- "roxmltree",
- "rusqlite",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "cachyall-host"
-version = "1.2.0"
-dependencies = [
- "anyhow",
- "cachyall-core",
- "libc",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "cachyalld"
-version = "1.2.0"
-dependencies = [
- "anyhow",
- "cachyall-core",
- "dbus",
- "libc",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "calloop"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -617,6 +548,75 @@ dependencies = [
  "rustix 1.1.6",
  "wayland-backend",
  "wayland-client",
+]
+
+[[package]]
+name = "catchyall"
+version = "1.3.0"
+dependencies = [
+ "anyhow",
+ "catchyall-core",
+ "dbus",
+ "directories",
+ "futures-util",
+ "iced",
+ "ksni",
+ "libc",
+ "notify-rust",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "catchyall-core"
+version = "1.3.0"
+dependencies = [
+ "anyhow",
+ "directories",
+ "futures-util",
+ "libc",
+ "reqwest",
+ "ring",
+ "roxmltree",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "catchyall-host"
+version = "1.3.0"
+dependencies = [
+ "anyhow",
+ "catchyall-core",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "catchyalld"
+version = "1.3.0"
+dependencies = [
+ "anyhow",
+ "catchyall-core",
+ "dbus",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

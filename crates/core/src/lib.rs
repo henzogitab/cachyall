@@ -15,6 +15,7 @@ pub mod names;
 pub mod network;
 pub mod pieces;
 pub mod privacy;
+pub mod renamed;
 pub mod sandbox;
 pub mod throttle;
 pub mod vault;

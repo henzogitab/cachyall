@@ -1,6 +1,6 @@
 //! Files of some sites go to the Vault, the others stay in clear.
-use cachyall_core::privacy::PrivacyRule;
-use cachyall_core::*;
+use catchyall_core::privacy::PrivacyRule;
+use catchyall_core::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,7 +62,7 @@ async fn wait(what: &str, check: impl AsyncFn() -> bool) {
 }
 
 fn setup() -> (PathBuf, PathBuf, AppPaths, Arc<DownloadEngine>) {
-    let base = std::env::temp_dir().join(format!("cachyall-rules-{}", uuid::Uuid::new_v4()));
+    let base = std::env::temp_dir().join(format!("catchyall-rules-{}", uuid::Uuid::new_v4()));
     let dl = base.join("dl");
     std::fs::create_dir_all(&dl).unwrap();
     let paths = AppPaths {

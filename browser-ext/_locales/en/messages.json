@@ -1,6 +1,6 @@
 {
   "description": {
-    "message": "Hands downloads, videos and channels to follow over to CachyAll."
+    "message": "Hands downloads, videos and channels to follow over to CatchyAll."
   },
   "commandSendPage": {
     "message": "Download the video on this page"
@@ -21,13 +21,13 @@
     "message": "Follow this channel or playlist"
   },
   "menuGrabSelection": {
-    "message": "Send selected links to CachyAll"
+    "message": "Send selected links to CatchyAll"
   },
   "connected": {
-    "message": "Connected to CachyAll"
+    "message": "Connected to CatchyAll"
   },
   "notConnected": {
-    "message": "Not connected to CachyAll"
+    "message": "Not connected to CatchyAll"
   },
   "checking": {
     "message": "Checking the connection…"
@@ -36,7 +36,7 @@
     "message": "Open a terminal and run this command, then open this panel again:"
   },
   "interceptOn": {
-    "message": "Downloads go to CachyAll"
+    "message": "Downloads go to CatchyAll"
   },
   "interceptOff": {
     "message": "Downloads stay in the browser"
@@ -105,7 +105,7 @@
     "message": "Resume now"
   },
   "excludeSite": {
-    "message": "Do not use CachyAll on $P1$",
+    "message": "Do not use CatchyAll on $P1$",
     "placeholders": {
       "p1": {
         "content": "$1"
@@ -113,7 +113,7 @@
     }
   },
   "includeSite": {
-    "message": "Use CachyAll on $P1$",
+    "message": "Use CatchyAll on $P1$",
     "placeholders": {
       "p1": {
         "content": "$1"
@@ -124,13 +124,13 @@
     "message": "Sending…"
   },
   "sentMedia": {
-    "message": "Sent: pick the quality in the CachyAll window."
+    "message": "Sent: pick the quality in the CatchyAll window."
   },
   "sentFollow": {
-    "message": "Sent: pick how often to check in the CachyAll window."
+    "message": "Sent: pick how often to check in the CatchyAll window."
   },
   "sentLinks": {
-    "message": "$P1$ links sent: choose what to download in the CachyAll window.",
+    "message": "$P1$ links sent: choose what to download in the CatchyAll window.",
     "placeholders": {
       "p1": {
         "content": "$1"
@@ -163,7 +163,7 @@
     "message": "No links found."
   },
   "updateApp": {
-    "message": "This version of CachyAll is old: update it."
+    "message": "This version of CatchyAll is old: update it."
   },
   "unknownError": {
     "message": "Unknown error"
@@ -194,7 +194,7 @@
     "message": "Follow: download new posts"
   },
   "sentGallery": {
-    "message": "Sent: pick the folder in the CachyAll window."
+    "message": "Sent: pick the folder in the CatchyAll window."
   },
   "noGallery": {
     "message": "There is no blog or gallery here: open the page of the blog."
@@ -221,6 +221,6 @@
     "message": "Other extensions"
   },
   "leaveNote": {
-    "message": "A file that matches any of these is downloaded by the browser. The buttons above and the right-click menu always use CachyAll."
+    "message": "A file that matches any of these is downloaded by the browser. The buttons above and the right-click menu always use CatchyAll."
   }
 }

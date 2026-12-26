@@ -14,7 +14,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 /// Folder holding unfinished downloads inside an encrypted mount.
-pub const PARTIALS_DIR_NAME: &str = ".cachyall-partials";
+pub const PARTIALS_DIR_NAME: &str = ".catchyall-partials";
+/// The one of the downloads started up to 1.2.0.
+pub const OLD_PARTIALS_DIR_NAME: &str = ".cachyall-partials";
 
 const MOUNTINFO: &str = "/proc/self/mountinfo";
 
@@ -328,7 +330,7 @@ mod tests {
 
     #[test]
     fn recognises_encrypted_disks() {
-        let sys = std::env::temp_dir().join(format!("cachyall-sys-{}", uuid::Uuid::new_v4()));
+        let sys = std::env::temp_dir().join(format!("catchyall-sys-{}", uuid::Uuid::new_v4()));
         for (device, file, text, expected) in [
             ("dm-90", "dm/uuid", "CRYPT-LUKS2-0a1b-luks-0a1b\n", true),
             ("dm-91", "dm/uuid", "CRYPT-TCRYPT-volume\n", true),
@@ -358,7 +360,7 @@ mod tests {
 
     #[test]
     fn resolves_dangling_links_and_parents() {
-        let base = std::env::temp_dir().join(format!("cachyall-res-{}", uuid::Uuid::new_v4()));
+        let base = std::env::temp_dir().join(format!("catchyall-res-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         let base = base.canonicalize().unwrap();
         std::os::unix::fs::symlink(base.join("mnt/V"), base.join("link")).unwrap();

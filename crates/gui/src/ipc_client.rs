@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
-use cachyall_core::i18n::t;
-use cachyall_core::tr;
-use cachyall_core::{AppPaths, DaemonEvent, IpcRequest, IpcResponse};
+use catchyall_core::i18n::t;
+use catchyall_core::tr;
+use catchyall_core::{AppPaths, DaemonEvent, IpcRequest, IpcResponse};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,8 +12,8 @@ use tokio::net::UnixStream;
 pub async fn send_request(socket_path: &Path, req: &IpcRequest) -> Result<IpcResponse> {
     let mut stream = UnixStream::connect(socket_path).await.with_context(|| {
         tr!(
-            "Cannot connect to cachyalld at {}",
-            "Impossibile collegarsi a cachyalld in {}",
+            "Cannot connect to catchyalld at {}",
+            "Impossibile collegarsi a catchyalld in {}",
             socket_path.display()
         )
     })?;
@@ -37,7 +37,8 @@ pub fn ensure_daemon_running(paths: &AppPaths) -> Result<()> {
         return Ok(());
     }
 
-    let daemon_bin = find_sibling_binary("cachyalld");
+    catchyall_core::renamed::move_old_data(paths)?;
+    let daemon_bin = find_sibling_binary("catchyalld");
     let mut cmd = Command::new(&daemon_bin);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -66,8 +67,8 @@ pub fn ensure_daemon_running(paths: &AppPaths) -> Result<()> {
     }
 
     anyhow::bail!(t(
-        "Timed out waiting for cachyalld to start",
-        "cachyalld non si è avviato in tempo"
+        "Timed out waiting for catchyalld to start",
+        "catchyalld non si è avviato in tempo"
     ))
 }
 
@@ -83,7 +84,7 @@ fn find_sibling_binary(name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Opens a long-lived subscription stream to `cachyalld` and forwards `DaemonEvent`s into a channel.
+/// Opens a long-lived subscription stream to `catchyalld` and forwards `DaemonEvent`s into a channel.
 pub async fn run_event_stream(
     socket_path: PathBuf,
     tx: tokio::sync::mpsc::UnboundedSender<DaemonEvent>,

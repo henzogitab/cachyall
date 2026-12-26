@@ -1,5 +1,5 @@
 //! "Only with a VPN" and "not on metered connections". The loopback interface plays the VPN.
-use cachyall_core::*;
+use catchyall_core::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -35,7 +35,7 @@ async fn settle() {
 
 #[tokio::test]
 async fn nothing_leaves_until_the_rules_allow_it() {
-    let base = std::env::temp_dir().join(format!("cachyall-net-{}", uuid::Uuid::new_v4()));
+    let base = std::env::temp_dir().join(format!("catchyall-net-{}", uuid::Uuid::new_v4()));
     let dl = base.join("dl");
     let engine = DownloadEngine::new(&AppPaths {
         data_dir: base.clone(),
@@ -74,7 +74,7 @@ async fn nothing_leaves_until_the_rules_allow_it() {
     // VPN required but down: no connection at all, not even to look at the link
     let mut s = engine.get_settings().await;
     s.vpn_only = true;
-    s.vpn_interface = Some("cachyall-test0".into());
+    s.vpn_interface = Some("catchyall-test0".into());
     engine.update_settings(s.clone()).await.unwrap();
     add().await.unwrap();
     settle().await;

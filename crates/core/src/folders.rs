@@ -28,8 +28,8 @@ impl FolderState {
         match self {
             Self::Ready | Self::ToCreate | Self::VaultClosed => None,
             Self::NotWritable => Some(tr!(
-                "CachyAll cannot write in {}",
-                "CachyAll non può scrivere in {}",
+                "CatchyAll cannot write in {}",
+                "CatchyAll non può scrivere in {}",
                 dir.display()
             )),
             Self::NotAbsolute => Some(
@@ -150,7 +150,7 @@ mod tests {
 
     #[test]
     fn missing_and_forbidden_folders() {
-        let base = std::env::temp_dir().join(format!("cachyall-{}", uuid::Uuid::new_v4()));
+        let base = std::env::temp_dir().join(format!("catchyall-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         let base = base.canonicalize().unwrap();
         assert_eq!(check(&base), FolderState::Ready);

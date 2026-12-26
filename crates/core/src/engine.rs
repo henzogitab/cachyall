@@ -233,7 +233,7 @@ fn build_client_for(proxy_url: Option<&str>, state: &NetworkState) -> Result<Cli
     match state {
         NetworkState::Free => build_http_client(proxy_url, None),
         NetworkState::Vpn(t) => build_http_client(proxy_url, Some(&t.interface)),
-        NetworkState::Blocked(_) => build_http_client(None, Some("cachyall-none")),
+        NetworkState::Blocked(_) => build_http_client(None, Some("catchyall-none")),
     }
 }
 
@@ -2493,7 +2493,7 @@ impl DownloadEngine {
                 if let Ok(child) = tokio::process::Command::new("systemd-inhibit")
                     .args([
                         "--what=sleep:idle",
-                        "--who=CachyAll",
+                        "--who=CatchyAll",
                         "--why=Downloads in progress",
                         "sleep",
                         "infinity",
@@ -4282,10 +4282,9 @@ async fn remove_partial(part_path: &Path) {
     } else {
         let _ = tokio::fs::remove_file(part_path).await;
     }
-    if let Some(dir) = part_path
-        .parent()
-        .filter(|d| d.ends_with(mounts::PARTIALS_DIR_NAME))
-    {
+    if let Some(dir) = part_path.parent().filter(|d| {
+        d.ends_with(mounts::PARTIALS_DIR_NAME) || d.ends_with(mounts::OLD_PARTIALS_DIR_NAME)
+    }) {
         let _ = tokio::fs::remove_dir(dir).await;
     }
 }
@@ -4534,7 +4533,7 @@ mod tests {
     use super::*;
 
     async fn unlocked_engine() -> (PathBuf, Arc<DownloadEngine>) {
-        let base = std::env::temp_dir().join(format!("cachyall-autolock-{}", Uuid::new_v4()));
+        let base = std::env::temp_dir().join(format!("catchyall-autolock-{}", Uuid::new_v4()));
         let paths = AppPaths {
             data_dir: base.clone(),
             default_partials_dir: base.join("partials"),
