@@ -22,14 +22,16 @@ A fast, lightweight, native Wayland download & media manager written in **Rust**
 - **Several servers at once (Metalink)**: a `.meta4` / `.metalink` link, or the list published next to a large file, spreads the connections over all the mirrors; the result is always verified with the declared checksum.
 - **Watch while downloading**: opens an unfinished video or audio file in mpv, Haruna, VLC... downloading first what is being played.
 - **Sandboxed `yt-dlp` and `ffmpeg`**: thanks to Landlock and seccomp they only reach the folder of the download, not your files.
+- **Privacy by site**: in clear, hidden while downloading, or in the Vault (hidden name, or encrypted with AES-256-GCM). One choice for all the files, a different one for some sites or for a single download.
 - **Encrypted storage**: Cryptomator, gocryptfs, Plasma Vaults, VeraCrypt volumes and external LUKS disks. Unfinished files stay inside them; if they are closed the download waits, and resumes when they are opened again.
 - **Whole blogs and galleries**: Tumblr, DeviantArt, ArtStation, Flickr... through the optional `gallery-dl` (`sudo pacman -S gallery-dl`), resumable and sandboxed.
 - **Follow a link**: periodic checks of a channel, playlist or file, downloading only what is new, even with the app closed (systemd user timer, nothing stays in memory). Only a hash of each item seen is stored.
-- **LinkGrabber tab**: analyze multiple URLs, `.txt` lists, or full playlists/channels at once with live **search filter**, **All/None** toggle, **automatic playlist subfolder**, and optional **Clipboard Watcher**.
+- **One place for links**: paste one or many, load a `.txt` list or a whole playlist, or send them from the browser. They all wait in the same list, with a **search filter**, the same quality or folder for all, and an optional **Clipboard Watcher**.
 
 ### Browser Integration & Native Wayland Desktop
 - **Manifest V3 extension** for **Brave, Chrome, Chromium, Vivaldi** and **Firefox / Zen**:
   - Intercepts downloads with cookies, referrer & User-Agent via Native Messaging (`cachyall-host`).
+  - **Leave to the browser** what you want: by type (images, documents, media, archives), by extension, or files up to a given size.
   - **Per-site exclusion** (1-click bypass for panels with one-time download tokens).
   - **Video DownloadHelper-style media sniffer** (read-only `webRequest`): detects HLS (`.m3u8`, auto-inspecting `#EXT-X-STREAM-INF` masters, resolution & duration), DASH (`.mpd`), and direct `.mp4`/`.webm` streams.
 - **Runs independently of the browser**: close Brave and CachyAll keeps downloading in the **KDE Plasma system tray** (`iced::daemon` + `ksni`, true close-to-tray on Wayland).
@@ -43,6 +45,7 @@ Optional media dependencies:
 ```bash
 sudo pacman -S yt-dlp ffmpeg
 sudo pacman -S gallery-dl   # optional: whole blogs and galleries
+sudo pacman -S python-curl_cffi   # optional: videos of sites that only accept real browsers
 ```
 
 ### Option A — Install as an Arch/CachyOS package (`makepkg -si`)

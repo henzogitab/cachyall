@@ -123,69 +123,99 @@ pub fn is_ytdlp_available() -> bool {
     ytdlp_version().is_some()
 }
 
-/// RAII guard for a private 0600 Netscape cookie file passed to yt-dlp via `--cookies`,
-/// avoiding cookie exposure in `/proc/<pid>/cmdline`.
-struct TempCookieFile {
+/// A private 0600 file for cookies and headers: on the command line any user could read them.
+struct TempFile {
     path: PathBuf,
 }
 
-impl Drop for TempCookieFile {
+impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
-fn write_temp_cookie_file(url: &str, cookie_header: &str) -> Option<TempCookieFile> {
+impl TempFile {
+    fn new(kind: &str, content: &str) -> std::io::Result<Self> {
+        let uid = unsafe { libc::geteuid() };
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
+        let dir = if dir.exists() {
+            dir
+        } else {
+            std::env::temp_dir()
+        };
+        let path = dir.join(format!("cachyall-{kind}-{}.txt", Uuid::new_v4()));
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)?;
+        let temp = Self { path };
+        file.write_all(content.as_bytes())?;
+        Ok(temp)
+    }
+}
+
+/// Files read by yt-dlp, removed when it ends.
+#[derive(Default)]
+struct RequestFiles {
+    cookies: Option<TempFile>,
+    headers: Option<TempFile>,
+}
+
+impl RequestFiles {
+    fn readable(&self) -> Vec<PathBuf> {
+        self.headers.iter().map(|f| f.path.clone()).collect()
+    }
+
+    fn cookies(&self) -> Option<&Path> {
+        self.cookies.as_ref().map(|f| f.path.as_path())
+    }
+}
+
+fn cookie_file(url: &str, cookie_header: &str) -> Option<TempFile> {
     let parsed = validate_http_url(url).ok()?;
-    let host = parsed.host_str()?.to_string();
+    let host = parsed.host_str()?;
     let secure = if parsed.scheme() == "https" {
         "TRUE"
     } else {
         "FALSE"
     };
-
-    let uid = unsafe { libc::geteuid() };
-    let base_dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
-    let dir = if base_dir.exists() {
-        base_dir
-    } else {
-        std::env::temp_dir()
-    };
-    let path = dir.join(format!("cachyall-cookies-{}.txt", Uuid::new_v4()));
-
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .ok()?;
-
-    let _ = writeln!(file, "# Netscape HTTP Cookie File");
+    let mut content = String::from("# Netscape HTTP Cookie File\n");
     for pair in cookie_header.split(';') {
-        let trimmed = pair.trim();
-        if let Some((name, value)) = trimmed.split_once('=') {
-            let name = name.trim();
-            let value = value.trim();
+        if let Some((name, value)) = pair.trim().split_once('=') {
+            let (name, value) = (name.trim(), value.trim());
             if !name.is_empty()
                 && !name.contains(['\t', '\n', '\r'])
                 && !value.contains(['\t', '\n', '\r'])
             {
-                let _ = writeln!(file, ".{host}\tTRUE\t/\t{secure}\t0\t{name}\t{value}");
+                content += &format!(".{host}\tTRUE\t/\t{secure}\t0\t{name}\t{value}\n");
             }
         }
     }
-    let _ = file.flush();
-    Some(TempCookieFile { path })
+    TempFile::new("cookies", &content).ok()
 }
 
-fn apply_ytdlp_headers(
-    cmd: &mut Command,
-    url: &str,
-    headers: &DownloadHeaders,
-) -> Option<TempCookieFile> {
+/// Options for yt-dlp, quoted as in a shell.
+fn header_file(headers: &DownloadHeaders) -> Option<TempFile> {
+    if headers.extra.is_empty() {
+        return None;
+    }
+    let content: String = headers
+        .extra
+        .iter()
+        .map(|(name, value)| {
+            let value = value.replace('\'', r#"'"'"'"#);
+            format!("--add-headers '{name}:{value}'\n")
+        })
+        .collect();
+    TempFile::new("headers", &content).ok()
+}
+
+fn apply_ytdlp_headers(cmd: &mut Command, url: &str, headers: &DownloadHeaders) -> RequestFiles {
+    let mut files = RequestFiles::default();
     if let Some(ua) = headers
         .user_agent
         .as_deref()
@@ -196,13 +226,56 @@ fn apply_ytdlp_headers(
     if let Some(referer) = headers.referer.as_deref().filter(|s| !s.trim().is_empty()) {
         cmd.arg("--referer").arg(referer);
     }
-    if let Some(cookie) = headers.cookie.as_deref().filter(|s| !s.trim().is_empty())
-        && let Some(tf) = write_temp_cookie_file(url, cookie)
-    {
-        cmd.arg("--cookies").arg(&tf.path);
-        return Some(tf);
+    if let Some(cookie) = headers.cookie.as_deref().filter(|s| !s.trim().is_empty()) {
+        files.cookies = cookie_file(url, cookie);
     }
-    None
+    if let Some(cookies) = &files.cookies {
+        cmd.arg("--cookies").arg(&cookies.path);
+    }
+    files.headers = header_file(headers);
+    if let Some(file) = &files.headers {
+        cmd.arg("--config-locations").arg(&file.path);
+    }
+    files
+}
+
+/// Did the site answer "forbidden"? Of a stream only the pieces may be refused.
+fn is_refused(error: &str) -> bool {
+    error.contains("403")
+        || error.contains("fragment 1 not found")
+        || error.contains("downloaded file is empty")
+}
+
+/// Can yt-dlp open connections like a real browser? Some sites refuse all the others.
+async fn can_impersonate() -> bool {
+    let mut cmd = Command::new("yt-dlp");
+    cmd.arg("--list-impersonate-targets")
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.output().await.is_ok_and(|out| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.starts_with("Chrome") && !l.contains("unavailable"))
+    })
+}
+
+fn refused_message(error: &str, can_impersonate: bool) -> anyhow::Error {
+    let hint = if can_impersonate {
+        t(
+            "Reload the page, start the video and send it again: its address may have expired",
+            "Ricarica la pagina, avvia il video e invialo di nuovo: il suo indirizzo potrebbe essere scaduto",
+        )
+    } else {
+        t(
+            "Reload the page, start the video and send it again. If it is not enough: sudo pacman -S python-curl_cffi",
+            "Ricarica la pagina, avvia il video e invialo di nuovo. Se non basta: sudo pacman -S python-curl_cffi",
+        )
+    };
+    anyhow!(tr!(
+        "The site refused the download. {hint} ({error})",
+        "Il sito ha rifiutato il download. {hint} ({error})"
+    ))
 }
 
 /// How yt-dlp reaches the network, and where it can keep its own files.
@@ -238,13 +311,13 @@ impl MediaContext {
         &self,
         cmd: &mut Command,
         work_dir: Option<&Path>,
-        file: Option<&Path>,
+        files: &RequestFiles,
     ) -> Result<()> {
         Sandbox {
             cache_dir: &self.cache_dir,
             work_dir,
-            file,
-            readable: &[],
+            file: files.cookies(),
+            readable: &files.readable(),
             writable: &[],
             cookies_browser: self.cookies_browser(),
         }
@@ -258,6 +331,24 @@ async fn dump_json(
     headers: &DownloadHeaders,
     context: &MediaContext,
     max_entries: Option<usize>,
+) -> Result<Value> {
+    match dump_json_once(url, headers, context, max_entries, false).await {
+        Err(e) if is_refused(&e.to_string()) => {
+            if !can_impersonate().await {
+                return Err(refused_message(&e.to_string(), false));
+            }
+            dump_json_once(url, headers, context, max_entries, true).await
+        }
+        result => result,
+    }
+}
+
+async fn dump_json_once(
+    url: &str,
+    headers: &DownloadHeaders,
+    context: &MediaContext,
+    max_entries: Option<usize>,
+    impersonate: bool,
 ) -> Result<Value> {
     validate_http_url(url)?;
     if !is_ytdlp_available() {
@@ -275,13 +366,12 @@ async fn dump_json(
     if let Some(max) = max_entries {
         cmd.arg("--playlist-end").arg(max.to_string());
     }
-    let cookie_file = apply_ytdlp_headers(&mut cmd, url, headers);
+    let files = apply_ytdlp_headers(&mut cmd, url, headers);
+    if impersonate {
+        cmd.arg("--impersonate").arg("chrome");
+    }
     context.apply(&mut cmd);
-    context.confine(
-        &mut cmd,
-        None,
-        cookie_file.as_ref().map(|f| f.path.as_path()),
-    )?;
+    context.confine(&mut cmd, None, &files)?;
     cmd.arg("--")
         .arg(url)
         .kill_on_drop(true)
@@ -489,7 +579,46 @@ pub async fn download_media_to_partial_dir(
     options: &MediaOptions,
     speed_limit_bps: Option<u64>,
     context: &MediaContext,
-    progress: MediaDownloadProgress<'_>,
+    mut progress: MediaDownloadProgress<'_>,
+) -> Result<Option<MediaDownloadOutput>> {
+    let mut download = async |impersonate| {
+        download_media_once(
+            url,
+            desired_base_name,
+            work_dir,
+            headers,
+            options,
+            speed_limit_bps,
+            context,
+            &mut progress,
+            impersonate,
+        )
+        .await
+    };
+    let error = match download(false).await {
+        Err(e) if is_refused(&e.to_string()) => e.to_string(),
+        result => return result,
+    };
+    if !can_impersonate().await {
+        return Err(refused_message(&error, false));
+    }
+    match download(true).await {
+        Err(e) if is_refused(&e.to_string()) => Err(refused_message(&e.to_string(), true)),
+        result => result,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_media_once(
+    url: &str,
+    desired_base_name: &str,
+    work_dir: &Path,
+    headers: &DownloadHeaders,
+    options: &MediaOptions,
+    speed_limit_bps: Option<u64>,
+    context: &MediaContext,
+    progress: &mut MediaDownloadProgress<'_>,
+    impersonate: bool,
 ) -> Result<Option<MediaDownloadOutput>> {
     validate_http_url(url)?;
     if !is_ytdlp_available() {
@@ -524,13 +653,12 @@ pub async fn download_media_to_partial_dir(
         .arg("-o")
         .arg(&output_template);
 
-    let cookie_file = apply_ytdlp_headers(&mut cmd, url, headers);
+    let files = apply_ytdlp_headers(&mut cmd, url, headers);
+    if impersonate {
+        cmd.arg("--impersonate").arg("chrome");
+    }
     context.apply(&mut cmd);
-    context.confine(
-        &mut cmd,
-        Some(work_dir),
-        cookie_file.as_ref().map(|f| f.path.as_path()),
-    )?;
+    context.confine(&mut cmd, Some(work_dir), &files)?;
 
     if let Some(limit) = speed_limit_bps.filter(|&v| v > 0) {
         cmd.arg("--limit-rate").arg(limit.to_string());
@@ -889,7 +1017,7 @@ async fn burn_subtitles_ffmpeg(
             .arg("copy");
     }
 
-    context.confine(&mut cmd, Some(work_dir), None)?;
+    context.confine(&mut cmd, Some(work_dir), &RequestFiles::default())?;
     cmd.arg(&temp_out_name)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

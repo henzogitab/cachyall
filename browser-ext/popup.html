@@ -41,10 +41,24 @@
 
   <details>
     <summary data-i18n="options"></summary>
-    <label class="line">
-      <span data-i18n="minSize"></span>
-      <input type="number" id="minSizeMb" min="0" step="1">
-    </label>
+    <fieldset>
+      <legend data-i18n="leaveToBrowser"></legend>
+      <div class="types">
+        <label><input type="checkbox" name="browserType" value="images"><span data-i18n="typeImages"></span></label>
+        <label><input type="checkbox" name="browserType" value="documents"><span data-i18n="typeDocuments"></span></label>
+        <label><input type="checkbox" name="browserType" value="media"><span data-i18n="typeMedia"></span></label>
+        <label><input type="checkbox" name="browserType" value="archives"><span data-i18n="typeArchives"></span></label>
+      </div>
+      <label class="line">
+        <span data-i18n="otherTypes"></span>
+        <input type="text" id="browserExtensions" placeholder="jpg png" spellcheck="false">
+      </label>
+      <label class="line">
+        <span data-i18n="minSize"></span>
+        <input type="number" id="minSizeMb" min="0" step="1">
+      </label>
+      <p class="detail" data-i18n="leaveNote"></p>
+    </fieldset>
     <button id="pause"></button>
     <button id="site" hidden></button>
     <p id="connection" class="detail"></p>

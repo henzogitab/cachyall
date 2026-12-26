@@ -6,8 +6,7 @@ use cachyall_core::config::validate_http_url;
 use cachyall_core::i18n::t;
 use cachyall_core::tr;
 use cachyall_core::{
-    AppPaths, DaemonEvent, DownloadEngine, DownloadHeaders, GuiAction, IpcRequest, IpcResponse,
-    PendingConfirmation, PrivacyMode,
+    AppPaths, DaemonEvent, DownloadEngine, GuiAction, IpcRequest, IpcResponse, PendingConfirmation,
 };
 use std::collections::VecDeque;
 use std::os::unix::fs::PermissionsExt;
@@ -184,8 +183,8 @@ async fn follow_events(engine: Arc<DownloadEngine>) {
                 source,
                 titles,
                 started,
+                private,
             }) => {
-                let private = engine.get_settings().await.privacy.mode != PrivacyMode::Off;
                 let (summary, body) = news_text(&source, &titles, started, private);
                 std::thread::spawn(move || notify(&summary, &body));
             }
@@ -407,11 +406,23 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
             break;
         }
 
-        let resp = process_request(req, &state).await;
+        // Following a link starts with a check that can be long: it stops if nobody waits for it
+        let can_give_up = matches!(req, IpcRequest::AddFollow { .. });
+        let resp = tokio::select! {
+            resp = process_request(req, &state) => resp,
+            () = disconnected(&mut reader), if can_give_up => break,
+        };
         write_json_line(&mut write_half, &resp).await?;
     }
 
     Ok(())
+}
+
+/// Waits until the client closes the connection.
+async fn disconnected(reader: &mut (impl AsyncBufReadExt + Unpin)) {
+    if reader.fill_buf().await.is_ok_and(|data| !data.is_empty()) {
+        std::future::pending::<()>().await;
+    }
 }
 
 async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcResponse {
@@ -527,23 +538,36 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                     message: t("The confirmation queue is full (50 items at most). Confirm or cancel the waiting downloads.", "Coda conferme piena (max 50 elementi). Conferma o annulla i download in attesa.").into(),
                 };
             }
-            let headers = DownloadHeaders {
-                cookie: payload.cookie,
-                referer: payload.referer,
-                user_agent: payload.user_agent,
-            };
+            let mut payload = payload;
+            let mut headers = payload.download_headers();
 
             let settings = state.engine.get_settings().await;
             let is_media = payload.is_media || cachyall_core::ytdlp::is_media_url(&payload.url);
 
             if is_media {
-                let media_probe = tokio::time::timeout(
-                    Duration::from_secs(15),
-                    state.engine.probe_media(&payload.url, &headers),
-                )
-                .await
-                .ok()
-                .and_then(|r| r.ok());
+                let (probe, media_probe) = loop {
+                    let probe = state.engine.probe_media_file(&payload.url, &headers).await;
+                    if probe.is_some() {
+                        break (probe, None);
+                    }
+                    let media_probe = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        state.engine.probe_media(&payload.url, &headers),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok());
+                    match payload.fallback.take() {
+                        // Nothing in the page: what it plays, seen by the browser
+                        Some(played)
+                            if media_probe.is_none() && validate_http_url(&played.url).is_ok() =>
+                        {
+                            payload = *played;
+                            headers = payload.download_headers();
+                        }
+                        _ => break (None, media_probe),
+                    }
+                };
 
                 let probe_title = media_probe
                     .as_ref()
@@ -585,7 +609,7 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                     suggested_filename: clean_name,
                     dest_dir,
                     headers,
-                    probe: None,
+                    probe,
                     is_media: true,
                     media_probe,
                 };
@@ -882,7 +906,15 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
         }
         IpcRequest::LockPrivacySession => {
             state.engine.lock_privacy_session().await;
-            IpcResponse::Ok { message: None }
+            IpcResponse::Ok {
+                message: Some(
+                    t(
+                        "Vault closed: its files need the passphrase again",
+                        "Vault chiuso: per aprire i suoi file serve di nuovo la passphrase",
+                    )
+                    .into(),
+                ),
+            }
         }
         IpcRequest::CheckFolders { dirs } => IpcResponse::Folders {
             states: state.engine.check_folders(dirs).await,
@@ -958,6 +990,19 @@ async fn process_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespon
                 message: e.to_string(),
             },
         },
+        IpcRequest::LocateVaultItem { id, file } => {
+            match state.engine.locate_vault_item(id, &file).await {
+                Ok(1) => IpcResponse::Ok {
+                    message: Some(t("Vault file found", "File del Vault trovato").into()),
+                },
+                Ok(n) => IpcResponse::Ok {
+                    message: Some(tr!("{n} Vault files found", "{n} file del Vault trovati")),
+                },
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
         IpcRequest::DeleteVaultItem { id } => match state.engine.delete_vault_item(id).await {
             Ok(()) => IpcResponse::Ok { message: None },
             Err(e) => IpcResponse::Error {

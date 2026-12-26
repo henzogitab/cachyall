@@ -47,6 +47,24 @@ fn content_type(filename: &str) -> Option<&'static str> {
     TYPES.iter().find(|(e, _)| *e == ext).map(|(_, t)| *t)
 }
 
+/// Extension of a video or audio that is a plain file, from its name or else from its type.
+/// `None` for the streams made of pieces, and for everything else.
+pub fn file_extension(probe: &crate::models::ProbeResult) -> Option<&'static str> {
+    let mime = probe.content_type.as_deref().unwrap_or_default();
+    let mime = mime.split(';').next().unwrap_or_default().trim();
+    let is_media = mime.starts_with("video/") || mime.starts_with("audio/");
+    let is_unknown = mime.is_empty() || mime.ends_with("/octet-stream");
+    if !(is_media || is_unknown) || mime.contains("mpegurl") {
+        return None;
+    }
+    let name = probe.filename.to_ascii_lowercase();
+    TYPES
+        .iter()
+        .find(|(ext, _)| name.rsplit_once('.').is_some_and(|(_, e)| e == *ext))
+        .or_else(|| TYPES.iter().find(|(_, t)| is_media && *t == mime))
+        .map(|(ext, _)| *ext)
+}
+
 pub fn is_playable(filename: &str) -> bool {
     content_type(filename).is_some()
 }

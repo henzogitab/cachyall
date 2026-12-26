@@ -330,13 +330,16 @@ impl DownloadEngine {
                 media_options: follow.media_options.clone(),
                 expected_checksum: None,
                 file_password: None,
+                privacy: None,
             })
             .await?;
             self.db
                 .add_follow_seen(follow.id, &[item_hash(follow.id, &item.key)])?;
             titles.push(item.title);
         }
+        let settings = self.get_settings().await;
         self.emit_event(DaemonEvent::FollowNews {
+            private: settings.privacy_for([follow.url.as_str()]) != crate::PrivacyMode::Off,
             source: follow.title.clone(),
             titles,
             started: start,

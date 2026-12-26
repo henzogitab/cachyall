@@ -357,6 +357,7 @@ async fn execute_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Stri
                 media_options,
                 expected_checksum: checksum,
                 file_password: None,
+                privacy: None,
             };
 
             match send_request(&paths.socket_path, &IpcRequest::AddDownload { params }).await? {

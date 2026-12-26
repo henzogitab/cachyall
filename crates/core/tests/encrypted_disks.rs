@@ -171,6 +171,7 @@ async fn add(e: &Arc<DownloadEngine>, url: &str, dest: &Path) -> uuid::Uuid {
         media_options: None,
         expected_checksum: None,
         file_password: None,
+        privacy: None,
     })
     .await
     .unwrap()
@@ -275,5 +276,48 @@ async fn plain_btrfs_disk() {
     e.resume(id).await.unwrap();
     wait_done(&e).await;
     assert!(std::fs::read(d.mount.join("film").join(NAME)).unwrap() == content());
+    e.shutdown().await;
+}
+
+/// An external disk pulled out during a download: it goes on, waits at the end, and is saved as
+/// soon as the disk is back, without downloading anything again.
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_disk_disconnected() {
+    let Some(d) = Disk::new("cachyall-usb-", "ext4") else {
+        return;
+    };
+    let e = d.engine();
+    let (url, sent, _) = server().await;
+    let dest = d.mount.join("film");
+    add(&e, &url, &dest).await;
+    secs(1.0).await;
+    assert!(run("umount", &["-l", d.mount.to_str().unwrap()]).is_some());
+    secs(1.0).await;
+    let s = &e.snapshots().await[0];
+    assert_eq!(s.status, DownloadStatus::Downloading);
+    let note = s.error_message.as_deref().unwrap_or_default();
+    assert!(note.contains("the download goes on"), "{note}");
+
+    for _ in 0..60 {
+        if e.snapshots().await[0].status != DownloadStatus::Downloading {
+            break;
+        }
+        secs(0.25).await;
+    }
+    secs(1.0).await;
+    assert_eq!(e.snapshots().await[0].status, DownloadStatus::WaitingDisk);
+    let left = std::fs::read_dir(&d.mount).unwrap().count();
+    assert_eq!(left, 0, "written on the disk below");
+    let before = sent.load(Ordering::SeqCst);
+
+    assert!(d.open());
+    wait_done(&e).await;
+    assert!(std::fs::read(dest.join(NAME)).unwrap() == content());
+    assert_eq!(sent.load(Ordering::SeqCst), before, "downloaded again");
+
+    // Not connected from the beginning
+    add(&e, &url, Path::new("/run/media/nobody/missing/film")).await;
+    secs(1.5).await;
+    assert_eq!(e.snapshots().await[0].status, DownloadStatus::WaitingDisk);
     e.shutdown().await;
 }

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -53,6 +53,9 @@ pub struct VaultSnapshot {
     pub created_at: i64,
     #[serde(default)]
     pub decrypted_name: Option<String>,
+    /// Not where it was left: moved by the user, or on a disk that is not connected.
+    #[serde(default)]
+    pub is_missing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -380,6 +383,7 @@ impl GrabRequest {
             cookie: origin.ok().and_then(|o| self.cookies.get(&o).cloned()),
             referer: self.referer.clone(),
             user_agent: self.user_agent.clone(),
+            ..Default::default()
         }
     }
 }
@@ -421,6 +425,8 @@ pub enum DownloadStatus {
     LinkExpired,
     /// The encrypted folder it belongs to is locked: resumes by itself when it is opened again.
     WaitingVault,
+    /// The disk or remote folder it goes to is not connected: resumes by itself.
+    WaitingDisk,
     /// Not allowed on the current network: resumes by itself.
     WaitingNetwork,
 }
@@ -437,6 +443,7 @@ impl DownloadStatus {
             Self::Error => "error",
             Self::LinkExpired => "link_expired",
             Self::WaitingVault => "waiting_vault",
+            Self::WaitingDisk => "waiting_disk",
             Self::WaitingNetwork => "waiting_network",
         }
     }
@@ -452,6 +459,7 @@ impl DownloadStatus {
             "completed" => Self::Completed,
             "link_expired" => Self::LinkExpired,
             "waiting_vault" => Self::WaitingVault,
+            "waiting_disk" => Self::WaitingDisk,
             "waiting_network" => Self::WaitingNetwork,
             _ => Self::Error,
         }
@@ -463,6 +471,46 @@ pub struct DownloadHeaders {
     pub cookie: Option<String>,
     pub referer: Option<String>,
     pub user_agent: Option<String>,
+    /// What else the browser sent: `Origin`, or what the player of the site adds.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
+}
+
+impl DownloadHeaders {
+    /// Keeps the valid headers, without those that each request sets by itself.
+    pub fn set_extra(&mut self, headers: BTreeMap<String, String>) {
+        const OWN: &[&str] = &[
+            "accept-encoding",
+            "connection",
+            "cookie",
+            "expect",
+            "host",
+            "keep-alive",
+            "priority",
+            "range",
+            "referer",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "upgrade",
+            "upgrade-insecure-requests",
+            "user-agent",
+            "x-client-data",
+        ];
+        const OWN_GROUPS: &[&str] = &["content-", "if-", "proxy-"];
+        self.extra = headers
+            .into_iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value))
+            .filter(|(name, value)| {
+                let is_own = OWN.contains(&name.as_str())
+                    || OWN_GROUPS.iter().any(|group| name.starts_with(group));
+                !is_own
+                    && reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
+                    && value.bytes().all(|b| (b' '..=b'~').contains(&b))
+            })
+            .take(40)
+            .collect();
+    }
 }
 
 impl std::fmt::Debug for DownloadHeaders {
@@ -471,6 +519,7 @@ impl std::fmt::Debug for DownloadHeaders {
             .field("cookie", &self.cookie.as_ref().map(|_| "[REDACTED]"))
             .field("referer", &self.referer)
             .field("user_agent", &self.user_agent)
+            .field("extra", &self.extra.keys())
             .finish()
     }
 }
@@ -538,6 +587,9 @@ pub struct DownloadRecord {
     /// Other servers with the same file. Used only if there is a checksum to verify the result.
     #[serde(default)]
     pub mirrors: Vec<String>,
+    /// `None`: the one of all the files, whatever it is when it ends.
+    #[serde(default)]
+    pub privacy: Option<PrivacyMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -572,6 +624,8 @@ pub struct DownloadSnapshot {
     /// Files so far, for a gallery.
     #[serde(default)]
     pub files: Option<u32>,
+    #[serde(default)]
+    pub privacy: PrivacyMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -608,6 +662,25 @@ pub struct BrowserInterceptPayload {
     pub referer: Option<String>,
     pub user_agent: Option<String>,
     pub cookie: Option<String>,
+    /// Other headers the browser sent for this address.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// What the page plays, used if nothing can be downloaded from the page itself.
+    #[serde(default)]
+    pub fallback: Option<Box<BrowserInterceptPayload>>,
+}
+
+impl BrowserInterceptPayload {
+    pub fn download_headers(&self) -> DownloadHeaders {
+        let mut headers = DownloadHeaders {
+            cookie: self.cookie.clone(),
+            referer: self.referer.clone(),
+            user_agent: self.user_agent.clone(),
+            ..Default::default()
+        };
+        headers.set_extra(self.headers.clone());
+        headers
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -668,6 +741,9 @@ pub struct Settings {
     /// Lock the Vault session after this many minutes without using it (0 = never).
     #[serde(default)]
     pub vault_auto_lock_minutes: u32,
+    /// Sites with a privacy mode of their own.
+    #[serde(default)]
+    pub privacy_rules: Vec<crate::privacy::PrivacyRule>,
     /// Lock the Vault session when the desktop session is locked.
     #[serde(default)]
     pub vault_lock_with_screen: bool,
@@ -702,6 +778,9 @@ pub struct AddDownloadParams {
     pub expected_checksum: Option<String>,
     #[serde(default)]
     pub file_password: Option<String>,
+    /// `None`: the one of the site, or of all the files.
+    #[serde(default)]
+    pub privacy: Option<PrivacyMode>,
 }
 
 impl std::fmt::Debug for AddDownloadParams {
@@ -847,6 +926,11 @@ pub enum IpcRequest {
     DeleteVaultItem {
         id: Uuid,
     },
+    /// Tells where a file of the Vault has been moved.
+    LocateVaultItem {
+        id: Uuid,
+        file: PathBuf,
+    },
     Shutdown,
 }
 
@@ -931,6 +1015,7 @@ impl std::fmt::Debug for IpcRequest {
             Self::ListVault => write!(f, "ListVault"),
             Self::UnlockAllVault => write!(f, "UnlockAllVault"),
             Self::DeleteVaultItem { id } => write!(f, "DeleteVaultItem({id})"),
+            Self::LocateVaultItem { id, .. } => write!(f, "LocateVaultItem({id})"),
             Self::Shutdown => write!(f, "Shutdown"),
         }
     }
@@ -998,6 +1083,9 @@ pub enum DaemonEvent {
         total_bytes: u64,
         #[serde(default)]
         checksum_verified: Option<bool>,
+        /// Its name must not be shown.
+        #[serde(default)]
+        private: bool,
     },
     SettingsUpdated {
         settings: Settings,
@@ -1017,6 +1105,8 @@ pub enum DaemonEvent {
         source: String,
         titles: Vec<String>,
         started: bool,
+        #[serde(default)]
+        private: bool,
     },
     GuiActionRequested {
         action: GuiAction,

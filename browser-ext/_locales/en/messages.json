@@ -21,7 +21,7 @@
     "message": "Follow this channel or playlist"
   },
   "menuGrabSelection": {
-    "message": "Send selected links to the LinkGrabber"
+    "message": "Send selected links to CachyAll"
   },
   "connected": {
     "message": "Connected to CachyAll"
@@ -96,7 +96,7 @@
     "message": "Options"
   },
   "minSize": {
-    "message": "Ignore files under (MB)"
+    "message": "Files up to (MB, 0 = none)"
   },
   "pause": {
     "message": "Pause for 5 minutes"
@@ -130,7 +130,7 @@
     "message": "Sent: pick how often to check in the CachyAll window."
   },
   "sentLinks": {
-    "message": "$P1$ links sent to the LinkGrabber.",
+    "message": "$P1$ links sent: choose what to download in the CachyAll window.",
     "placeholders": {
       "p1": {
         "content": "$1"
@@ -201,5 +201,26 @@
   },
   "reloadExtension": {
     "message": "The extension was updated: reload it from the extensions page of the browser."
+  },
+  "leaveToBrowser": {
+    "message": "Leave to the browser"
+  },
+  "typeImages": {
+    "message": "Images"
+  },
+  "typeDocuments": {
+    "message": "Documents"
+  },
+  "typeMedia": {
+    "message": "Video and audio"
+  },
+  "typeArchives": {
+    "message": "Archives"
+  },
+  "otherTypes": {
+    "message": "Other extensions"
+  },
+  "leaveNote": {
+    "message": "A file that matches any of these is downloaded by the browser. The buttons above and the right-click menu always use CachyAll."
   }
 }

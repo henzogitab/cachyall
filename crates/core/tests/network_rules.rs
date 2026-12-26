@@ -62,6 +62,7 @@ async fn nothing_leaves_until_the_rules_allow_it() {
             media_options: None,
             expected_checksum: None,
             file_password: None,
+            privacy: None,
         })
     };
     let waiting = |s: Vec<DownloadSnapshot>| {

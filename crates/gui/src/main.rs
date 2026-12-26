@@ -355,6 +355,7 @@ fn run_cli_add(args: &[String]) -> Result<()> {
             },
             expected_checksum: checksum,
             file_password: None,
+            privacy: None,
         };
         match ipc_client::send_request(&paths.socket_path, &IpcRequest::AddDownload { params })
             .await?

@@ -81,6 +81,7 @@ fn galleries_stop_resume_and_are_followed() {
             media_options: Some(options.clone()),
             expected_checksum: None,
             file_password: None,
+            privacy: None,
         };
 
         // Three files, then the site asks to wait: the user is told, and can stop

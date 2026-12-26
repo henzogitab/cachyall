@@ -83,6 +83,7 @@ fn media_download_survives_a_forced_lock() {
             media_options: None,
             expected_checksum: None,
             file_password: None,
+            privacy: None,
         })
         .await
         .unwrap();

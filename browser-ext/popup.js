@@ -201,6 +201,17 @@ $("enabled").addEventListener("change", () => save({ enabled: $("enabled").check
 $("minSizeMb").addEventListener("change", () =>
   save({ minSizeMb: Math.max(0, Number($("minSizeMb").value) || 0) })
 );
+const typeBoxes = [...document.querySelectorAll("[name=browserType]")];
+for (const box of typeBoxes) {
+  box.addEventListener("change", () =>
+    save({ browserTypes: typeBoxes.filter((b) => b.checked).map((b) => b.value) })
+  );
+}
+$("browserExtensions").addEventListener("change", () => {
+  const found = $("browserExtensions").value.toLowerCase().match(/[a-z0-9]+/g) || [];
+  save({ browserExtensions: [...new Set(found)] });
+  $("browserExtensions").value = config.browserExtensions.join(" ");
+});
 $("pause").addEventListener("click", () =>
   save({ pausedUntil: config.pausedUntil > Date.now() ? 0 : Date.now() + PAUSE_MS })
 );
@@ -219,10 +230,14 @@ async function init() {
     enabled: true,
     pausedUntil: 0,
     minSizeMb: 0,
+    browserTypes: [],
+    browserExtensions: [],
     excludedDomains: [],
     lastError: ""
   });
   $("minSizeMb").value = config.minSizeMb;
+  $("browserExtensions").value = config.browserExtensions.join(" ");
+  for (const box of typeBoxes) box.checked = config.browserTypes.includes(box.value);
   const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (active && /^https?:/.test(active.url || "")) {
     const { id, url, title, incognito, cookieStoreId } = active;

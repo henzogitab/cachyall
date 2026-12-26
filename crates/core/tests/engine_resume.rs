@@ -156,6 +156,7 @@ async fn test_multiconn_pause_resume_separate_partials_and_zero_history() {
             media_options: None,
             expected_checksum: None,
             file_password: None,
+            privacy: None,
         })
         .await
         .unwrap();

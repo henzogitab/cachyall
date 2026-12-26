@@ -238,6 +238,34 @@ fn error_text(line: &str) -> Option<&str> {
     line.split_once("][error] ").map(|(_, text)| text.trim())
 }
 
+/// Adds what to do to the errors of the contents reserved to signed-in users.
+fn explain(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("tumblr dashboard") || lower.contains("permission to view this blog") {
+        return tr!(
+            "This blog can only be seen by signed-in users. Run “gallery-dl oauth:tumblr” in a terminal to link your account, then press Resume",
+            "Questo blog è visibile solo a chi ha fatto l'accesso. Lancia «gallery-dl oauth:tumblr» in un terminale per collegare il tuo account, poi premi Riprendi"
+        );
+    }
+    let is_refused = [
+        "401",
+        "403",
+        "authrequired",
+        "authorization",
+        "authentication",
+        "login",
+    ]
+    .iter()
+    .any(|word| lower.contains(word));
+    if is_refused {
+        return tr!(
+            "The site refuses the request ({error}). If it needs an account, sign in with your browser and choose it for the cookies in Settings → Download & Network",
+            "Il sito rifiuta la richiesta ({error}). Se serve un account, accedi dal browser e sceglilo per i cookie in Impostazioni → Download & Rete"
+        );
+    }
+    error.to_string()
+}
+
 /// `[tumblr][info] Waiting for 5 minutes until 17:30:00 (rate limit)` → the time
 fn waiting_until(line: &str) -> Option<&str> {
     line.split_once("Waiting for ")?
@@ -310,7 +338,7 @@ pub async fn download(
             line = messages.next_line(), if errors_open => match line {
                 Ok(Some(line)) => {
                     if let Some(e) = error_text(&line) {
-                        last_error = Some(e.to_string());
+                        last_error = Some(explain(e));
                     } else if let Some(time) = waiting_until(&line) {
                         *progress.note.lock().unwrap() = Some(tr!("The site is limiting requests: it resumes by itself at {time}", "Il sito ha messo un limite alle richieste: riprende da solo alle {time}"
                         ));
@@ -346,7 +374,7 @@ pub async fn download(
         match messages.next_line().await {
             Ok(Some(line)) => {
                 if let Some(e) = error_text(&line) {
-                    last_error = Some(e.to_string());
+                    last_error = Some(explain(e));
                 }
             }
             _ => errors_open = false,
@@ -409,5 +437,17 @@ mod tests {
         assert_eq!(waiting_until(wait), Some("17:30:05"));
         assert_eq!(error_text("[tumblr][error] Not found"), Some("Not found"));
         assert_eq!(error_text(wait), None);
+    }
+
+    #[test]
+    fn explains_refusals() {
+        let dashboard =
+            "AuthorizationError: This Tumblr is only viewable within the Tumblr dashboard";
+        assert!(explain(dashboard).contains("oauth:tumblr"));
+        assert!(explain("HttpError: '403 Forbidden' for 'https://x/'").contains("cookies"));
+        assert_eq!(
+            explain("NotFoundError: user or post"),
+            "NotFoundError: user or post"
+        );
     }
 }

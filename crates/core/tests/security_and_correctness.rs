@@ -140,6 +140,7 @@ async fn multi_chunk_rejects_http_200_on_range_request() {
             media_options: None,
             expected_checksum: None,
             file_password: None,
+            privacy: None,
         })
         .await
         .unwrap();
@@ -237,6 +238,7 @@ async fn single_stream_rejects_truncated_eof() {
             media_options: None,
             expected_checksum: None,
             file_password: None,
+            privacy: None,
         })
         .await
         .unwrap();

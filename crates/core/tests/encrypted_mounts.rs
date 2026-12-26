@@ -182,6 +182,7 @@ async fn add(e: &Arc<DownloadEngine>, url: &str, dest: &Path) -> uuid::Uuid {
         media_options: None,
         expected_checksum: Some(md5()),
         file_password: None,
+        privacy: None,
     })
     .await
     .unwrap()

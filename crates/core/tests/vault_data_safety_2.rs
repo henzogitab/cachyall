@@ -212,6 +212,7 @@ async fn dedicated_password_after_restart() {
             media_options: None,
             expected_checksum: None,
             file_password: Some("dedicated".into()),
+            privacy: None,
         })
         .await
         .unwrap();
@@ -307,6 +308,7 @@ async fn download_finishing_during_rotation() {
         media_options: None,
         expected_checksum: None,
         file_password: None,
+        privacy: None,
     })
     .await
     .unwrap();
@@ -439,6 +441,7 @@ async fn retry_after_locked_session() {
             media_options: None,
             expected_checksum: None,
             file_password: None,
+            privacy: None,
         })
         .await
         .unwrap();
@@ -453,4 +456,46 @@ async fn retry_after_locked_session() {
         eng.snapshots().await
     );
     assert_eq!(eng.list_vault().await.unwrap().len(), 1);
+}
+
+/// Files moved by the user are found again, all together, and restored where they are.
+#[tokio::test]
+async fn moved_vault_files_are_located() {
+    let e = env();
+    let (eng, first, first_path) = setup(&e, "first.bin", true).await;
+    let key = key_of(&eng.get_settings().await, "old");
+    let db = Database::open(&e.paths.db_path).unwrap();
+    let (second, second_path) = add_item(&db, &e.disk, &key, "second.bin", 70_000, true);
+    let (plain, plain_path) = add_item(&db, &e.disk, &key, "plain.bin", 300, false);
+
+    let away = e.base.join("away");
+    std::fs::create_dir_all(&away).unwrap();
+    let away = away.canonicalize().unwrap();
+    let renamed = away.join("renamed.cachyvault");
+    std::fs::rename(&first_path, &renamed).unwrap();
+    for p in [&second_path, &plain_path] {
+        std::fs::rename(p, away.join(p.file_name().unwrap())).unwrap();
+    }
+    assert!(eng.list_vault().await.unwrap().iter().all(|i| i.is_missing));
+    let error = eng.unlock_vault_item(first, None).await.unwrap_err();
+    assert!(error.to_string().contains("Locate file"), "{error}");
+
+    // Other files are refused, even if they are in the Vault format
+    std::fs::write(away.join("other"), "x").unwrap();
+    let second_moved = away.join(second_path.file_name().unwrap());
+    for wrong in [away.join("other"), second_moved] {
+        assert!(eng.locate_vault_item(first, &wrong).await.is_err());
+    }
+    assert_eq!(eng.locate_vault_item(first, &renamed).await.unwrap(), 3);
+    assert!(!eng.list_vault().await.unwrap().iter().any(|i| i.is_missing));
+
+    for (id, name, size) in [
+        (first, "first.bin", 200_000),
+        (second, "second.bin", 70_000),
+        (plain, "plain.bin", 300),
+    ] {
+        let path = eng.unlock_vault_item(id, None).await.unwrap();
+        assert_eq!(path, away.join(name));
+        assert_eq!(std::fs::read(&path).unwrap(), vec![5u8; size]);
+    }
 }

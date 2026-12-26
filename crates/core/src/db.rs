@@ -189,6 +189,13 @@ impl Database {
             )?;
             conn.pragma_update(None, "user_version", 7i64)?;
         }
+        if current_version < 8 {
+            let existing_cols = table_columns(&conn, "downloads")?;
+            if !existing_cols.iter().any(|c| c == "privacy_json") {
+                conn.execute("ALTER TABLE downloads ADD COLUMN privacy_json TEXT", [])?;
+            }
+            conn.pragma_update(None, "user_version", 8i64)?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -258,6 +265,7 @@ impl Database {
             debrid: crate::models::DebridConfig::default(),
             privacy: crate::models::PrivacyConfig::default(),
             vault_auto_lock_minutes: 0,
+            privacy_rules: Vec::new(),
             vault_lock_with_screen: false,
             auto_verify_checksum: true,
             vpn_only: false,
@@ -302,8 +310,8 @@ impl Database {
                 total_size, downloaded_bytes, etag, last_modified,
                 supports_ranges, status, error_message, created_at,
                 kind, media_options_json, priority, expected_checksum, requires_file_password,
-                dest_mount, vault_mount, checksum_url, mirrors_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                dest_mount, vault_mount, checksum_url, mirrors_json, privacy_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
             ON CONFLICT(id) DO UPDATE SET
                 url = excluded.url,
                 filename = excluded.filename,
@@ -325,7 +333,8 @@ impl Database {
                 dest_mount = excluded.dest_mount,
                 vault_mount = excluded.vault_mount,
                 checksum_url = excluded.checksum_url,
-                mirrors_json = excluded.mirrors_json",
+                mirrors_json = excluded.mirrors_json,
+                privacy_json = excluded.privacy_json",
             params![
                 rec.id.to_string(),
                 rec.url,
@@ -350,6 +359,7 @@ impl Database {
                 rec.vault_mount.as_ref().map(|p| p.to_string_lossy()),
                 rec.checksum_url,
                 serde_json::to_string(&rec.mirrors)?,
+                rec.privacy.map(|p| serde_json::to_string(&p)).transpose()?,
             ],
         )?;
         Ok(())
@@ -393,7 +403,8 @@ impl Database {
                     total_size, downloaded_bytes, etag, last_modified,
                     supports_ranges, status, error_message, created_at,
                     kind, media_options_json, priority, expected_checksum,
-                    requires_file_password, dest_mount, vault_mount, checksum_url, mirrors_json
+                    requires_file_password, dest_mount, vault_mount, checksum_url, mirrors_json,
+                    privacy_json
              FROM downloads
              ORDER BY priority DESC, created_at ASC",
         )?;
@@ -439,6 +450,9 @@ impl Database {
                     .get::<_, Option<String>>(22)?
                     .and_then(|m| serde_json::from_str(&m).ok())
                     .unwrap_or_default(),
+                privacy: row
+                    .get::<_, Option<String>>(23)?
+                    .and_then(|p| serde_json::from_str(&p).ok()),
             })
         })?;
 

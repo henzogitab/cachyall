@@ -61,6 +61,7 @@ fn separate_subtitles_are_stored_in_vault() {
             }),
             expected_checksum: None,
             file_password: Some("dedicated".into()),
+            privacy: None,
         })
         .await
         .unwrap();

@@ -145,6 +145,8 @@ pub struct DownloadEngine {
     checksum_failed: Mutex<HashSet<Uuid>>,
     /// Complete files the user accepted anyway.
     checksum_waived: Mutex<HashSet<Uuid>>,
+    /// Finished, but the Vault was closed: saved as soon as it is opened.
+    needs_master: Mutex<HashSet<Uuid>>,
     pub(crate) stopped: AtomicBool,
     /// Wakes the loop that checks the followed links.
     pub(crate) follow_notify: tokio::sync::Notify,
@@ -305,6 +307,23 @@ fn vault_message(mount: &Path) -> String {
     )
 }
 
+fn disk_message(mount: &Path) -> String {
+    tr!(
+        "Waiting: connect {} to finish",
+        "In attesa: collega {} per finire",
+        mount.display()
+    )
+}
+
+/// Shown while the download goes on, since its partial file is elsewhere.
+fn disk_note(mount: &Path) -> String {
+    tr!(
+        "{} was disconnected: the download goes on, and the file is saved there when you connect it again",
+        "{} è stato scollegato: il download continua, e il file viene salvato lì quando lo ricolleghi",
+        mount.display()
+    )
+}
+
 impl DownloadEngine {
     pub fn new(paths: &AppPaths) -> Result<Arc<Self>> {
         Self::open(paths, false)
@@ -392,6 +411,7 @@ impl DownloadEngine {
             metered: AtomicBool::new(false),
             checksum_failed: Mutex::new(HashSet::new()),
             checksum_waived: Mutex::new(HashSet::new()),
+            needs_master: Mutex::new(HashSet::new()),
             stopped: AtomicBool::new(false),
             follow_notify: tokio::sync::Notify::new(),
             follow_checking: AtomicBool::new(false),
@@ -474,6 +494,10 @@ impl DownloadEngine {
         let _settings_guard = self.settings_write_lock.lock().await;
         // Privacy config can only be mutated via set_privacy_mode (requires Master Passphrase)
         new_settings.privacy = self.settings.read().await.privacy.clone();
+        crate::privacy::clean_rules(&mut new_settings.privacy_rules);
+        if new_settings.privacy.master_salt.is_none() {
+            new_settings.privacy_rules.retain(|r| !r.mode.uses_vault());
+        }
         self.db.save_settings(&new_settings)?;
         set_language(new_settings.language);
         self.limiter.set_limit(new_settings.speed_limit_bps);
@@ -517,7 +541,8 @@ impl DownloadEngine {
                         ))
                     })?;
             *self.master_key.write().await = Some(key);
-        } else if mode != PrivacyMode::Off {
+        } else if mode != PrivacyMode::Off || !passphrase.is_empty() {
+            // With no mode too: some sites, or single downloads, may have theirs
             let (salt_hex, verifier_hex, key) = vault::init_master_passphrase(&passphrase)?;
             settings.privacy.master_salt = Some(salt_hex);
             settings.privacy.master_verifier = Some(verifier_hex);
@@ -533,8 +558,32 @@ impl DownloadEngine {
             let _ = self.unlock_all_vault_locked().await;
         }
 
+        self.save_waiting_for_master().await;
         self.emit_vault_updated().await;
         Ok(())
+    }
+
+    /// The Vault has been opened: goes on with what was waiting for it.
+    async fn save_waiting_for_master(&self) {
+        if !self.is_privacy_unlocked().await {
+            return;
+        }
+        let waiting = std::mem::take(&mut *self.needs_master.lock().await);
+        for id in waiting {
+            let _ = self.requeue(id).await;
+        }
+    }
+
+    /// The key of the Vault, to save a finished download in it.
+    async fn master_key_for(&self, id: Uuid) -> Result<[u8; 32]> {
+        if let Some(key) = *self.master_key.read().await {
+            return Ok(key);
+        }
+        self.needs_master.lock().await.insert(id);
+        Err(anyhow!(t(
+            "the Vault is closed. Open it, and the file is saved by itself",
+            "il Vault è chiuso. Aprilo, e il file viene salvato da solo"
+        )))
     }
 
     /// Persists only the privacy section, on top of the latest settings.
@@ -542,6 +591,9 @@ impl DownloadEngine {
         let _settings_guard = self.settings_write_lock.lock().await;
         let mut settings = self.settings.read().await.clone();
         settings.privacy = privacy;
+        if settings.privacy.master_salt.is_none() {
+            settings.privacy_rules.retain(|r| !r.mode.uses_vault());
+        }
         self.db.save_settings(&settings)?;
         *self.settings.write().await = settings.clone();
         self.emit_event(DaemonEvent::SettingsUpdated { settings });
@@ -783,6 +835,15 @@ impl DownloadEngine {
         settings.privacy.master_verifier = None;
         settings.privacy.pbkdf2_iterations = None;
         self.save_privacy_config(settings.privacy).await?;
+        // Without a Master the downloads meant for the Vault cannot enter it
+        for e in self.entries.lock().await.values_mut() {
+            if e.record.privacy.is_some_and(PrivacyMode::uses_vault)
+                && !e.record.requires_file_password
+            {
+                e.record.privacy = None;
+                self.db.upsert_download(&e.record)?;
+            }
+        }
         self.emit_vault_updated().await;
         Ok(unlocked)
     }
@@ -820,6 +881,7 @@ impl DownloadEngine {
             *self.master_key.write().await = Some(key);
             self.touch_vault();
         }
+        self.save_waiting_for_master().await;
         self.emit_vault_updated().await;
         Ok(())
     }
@@ -1076,8 +1138,36 @@ impl DownloadEngine {
         Ok(())
     }
 
+    /// Reacts to the disks of the destinations being disconnected or connected again.
+    async fn handle_disk_changes(&self) {
+        let mut back = Vec::new();
+        for e in self.entries.lock().await.values() {
+            let Some(mount) = &e.record.dest_mount else {
+                continue;
+            };
+            if e.record.vault_mount.is_some() {
+                continue;
+            }
+            let is_mounted = mounts::is_mounted(mount);
+            let note = disk_note(mount);
+            let mut shown = e.metrics.note.lock().unwrap();
+            if is_mounted && shown.as_ref() == Some(&note) {
+                *shown = None;
+            }
+            match e.record.status {
+                DownloadStatus::WaitingDisk if is_mounted => back.push(e.record.id),
+                DownloadStatus::Downloading if !is_mounted => *shown = Some(note),
+                _ => {}
+            }
+        }
+        for id in back {
+            let _ = self.requeue(id).await;
+        }
+    }
+
     /// Reacts to vaults being locked or opened.
     async fn handle_mount_changes(&self) {
+        self.handle_disk_changes().await;
         let by_mount: HashMap<PathBuf, Vec<(Uuid, DownloadStatus)>> = {
             let entries = self.entries.lock().await;
             let mut map: HashMap<PathBuf, Vec<_>> = HashMap::new();
@@ -1199,6 +1289,7 @@ impl DownloadEngine {
                 None
             };
             out.push(VaultSnapshot {
+                is_missing: !r.vault_path.exists(),
                 id: r.id,
                 vault_filename,
                 dest_dir: r.dest_dir,
@@ -1294,11 +1385,11 @@ impl DownloadEngine {
                 self.master_key
                     .read()
                     .await
-                    .ok_or_else(|| anyhow!(t("Session locked", "Sessione bloccata")))?
+                    .ok_or_else(|| anyhow!(t("The Vault is closed", "Il Vault è chiuso")))?
             } else {
                 return Err(anyhow!(t(
-                    "Privacy session locked: enter the Master Passphrase",
-                    "Sessione Privacy bloccata: inserisci la Master Passphrase"
+                    "The Vault is closed: enter the Master Passphrase",
+                    "Il Vault è chiuso: inserisci la Master Passphrase"
                 )));
             };
             let m = vault::decrypt_metadata(&k, &item.nonce_hex, &item.meta_cipher_hex).map_err(
@@ -1321,8 +1412,8 @@ impl DownloadEngine {
         };
         if !item.vault_path.exists() {
             return Err(anyhow!(tr!(
-                "Vault file not reachable: {} (connect the disk or open the vault)",
-                "File Vault non raggiungibile: {} (collega il disco o apri il vault)",
+                "Vault file not found: {}. Connect the disk, or press “Locate file” if you moved it",
+                "File del Vault non trovato: {}. Collega il disco, o premi «Trova il file» se l'hai spostato",
                 item.vault_path.display()
             )));
         }
@@ -1370,6 +1461,80 @@ impl DownloadEngine {
             }
         }
         Ok(count)
+    }
+
+    /// Takes note of where a file of the Vault has been moved, and of the others moved with it.
+    /// Returns how many were found.
+    pub async fn locate_vault_item(&self, id: Uuid, file: &Path) -> Result<usize> {
+        let _vault_guard = self.vault_op_lock.lock().await;
+        let pending = complete_pending_vault_renames(&self.db)?;
+        let items = self.db.list_vault_items()?;
+        let item = items
+            .iter()
+            .find(|i| i.id == id)
+            .ok_or_else(|| anyhow!(t("Vault item not found", "Elemento Vault non trovato")))?;
+        if pending.contains(&item.vault_path) {
+            return Err(anyhow!(tr!(
+                "The Master Passphrase change is not finished for this file: put it back in {} first",
+                "Il cambio della Master Passphrase non è finito per questo file: prima rimettilo in {}",
+                item.dest_dir.display()
+            )));
+        }
+        let file = std::fs::canonicalize(file)?;
+        let is_taken = items
+            .iter()
+            .any(|i| i.id != id && i.vault_path == file && i.vault_path.exists());
+        let same_name = file.file_name() == item.vault_path.file_name();
+        // The name is enough; if it was changed, the size has to be right
+        let is_right = file.is_file()
+            && !is_taken
+            && if item.content_encrypted {
+                vault::encrypted_size_matches(&file, item.size_bytes)
+                    .is_some_and(|same_size| same_name || same_size)
+            } else {
+                same_name || file.metadata()?.len() == item.size_bytes
+            };
+        if !is_right {
+            return Err(anyhow!(tr!(
+                "This is not the file {}",
+                "Questo non è il file {}",
+                item.vault_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            )));
+        }
+        let folder = file.parent().unwrap_or(Path::new("/")).to_path_buf();
+        let mut found = 0;
+        for item in &items {
+            let moved_to = if item.id == id {
+                file.clone()
+            } else {
+                let Some(name) = item.vault_path.file_name() else {
+                    continue;
+                };
+                let path = folder.join(name);
+                let is_moved = !item.vault_path.exists()
+                    && !pending.contains(&item.vault_path)
+                    && path.is_file()
+                    && (!item.content_encrypted
+                        || vault::encrypted_size_matches(&path, item.size_bytes).is_some());
+                if !is_moved {
+                    continue;
+                }
+                path
+            };
+            let mut moved = item.clone();
+            moved.vault_path = moved_to;
+            // Restored where it is now, not in the folder it was taken from
+            moved.dest_dir.clone_from(&folder);
+            self.db.insert_vault_item(&moved)?;
+            found += 1;
+        }
+        // Remembers the encrypted folder it may have been moved into
+        let _ = self.vault_containing(&folder);
+        self.emit_vault_updated().await;
+        Ok(found)
     }
 
     pub async fn delete_vault_item(&self, id: Uuid) -> Result<()> {
@@ -1442,7 +1607,7 @@ impl DownloadEngine {
         );
         let dest_dir = mapped_dest.as_path();
         let real = |p: &Path| vault_root.map_or_else(|| p.to_path_buf(), |root| root.unmap(p));
-        let privacy_mode = self.settings.read().await.privacy.mode;
+        let privacy_mode = self.privacy_of(record).await;
         // Kept in RAM until the download is really over, so that a retry can still use it.
         let file_pw = self.file_passwords.lock().await.get(&download_id).cloned();
         if privacy_mode == PrivacyMode::VaultEncrypted
@@ -1459,12 +1624,7 @@ impl DownloadEngine {
                 Ok((real(&p), false))
             }
             PrivacyMode::VaultNames => {
-                let key = self.master_key.read().await.ok_or_else(|| {
-                    anyhow!(t(
-                        "Privacy session locked: unlock it to save to the Vault",
-                        "Sessione Privacy bloccata: sblocca per salvare nel Vault"
-                    ))
-                })?;
+                let key = self.master_key_for(download_id).await?;
                 let vault_id = Uuid::new_v4();
                 let short = &vault_id.to_string()[..8];
                 let anon_name = format!("ca_{short}.dat");
@@ -1504,12 +1664,7 @@ impl DownloadEngine {
                     let k = vault::derive_key(&pw, &s);
                     (k, true, s, Some(vault::hex_encode(&s)))
                 } else {
-                    let k = self.master_key.read().await.ok_or_else(|| {
-                        anyhow!(t(
-                            "Privacy session locked: unlock it to encrypt to the Vault",
-                            "Sessione Privacy bloccata: sblocca per cifrare nel Vault"
-                        ))
-                    })?;
+                    let k = self.master_key_for(download_id).await?;
                     (k, false, [0u8; 16], None)
                 };
 
@@ -1566,13 +1721,17 @@ impl DownloadEngine {
         }
     }
 
+    async fn privacy_of(&self, record: &DownloadRecord) -> PrivacyMode {
+        let general = self.settings.read().await.privacy.mode;
+        record.privacy.unwrap_or(general)
+    }
+
     async fn http_client(&self) -> Client {
         self.client.read().await.clone()
     }
 
     pub async fn snapshots(&self) -> Vec<DownloadSnapshot> {
-        let vault_encrypted =
-            self.settings.read().await.privacy.mode == PrivacyMode::VaultEncrypted;
+        let general_privacy = self.settings.read().await.privacy.mode;
         let with_password: HashSet<Uuid> =
             self.file_passwords.lock().await.keys().copied().collect();
         let checksum_failed = self.checksum_failed.lock().await.clone();
@@ -1599,7 +1758,9 @@ impl DownloadEngine {
                     }
                     _ => None,
                 };
+                let privacy = e.record.privacy.unwrap_or(general_privacy);
                 DownloadSnapshot {
+                    privacy,
                     id: e.record.id,
                     kind: e.record.kind,
                     url: e.record.url.clone(),
@@ -1618,7 +1779,7 @@ impl DownloadEngine {
                         .clone()
                         .or_else(|| e.metrics.note.lock().unwrap().clone()),
                     priority: e.record.priority,
-                    file_password_missing: vault_encrypted
+                    file_password_missing: privacy == PrivacyMode::VaultEncrypted
                         && e.record.requires_file_password
                         && !with_password.contains(&e.record.id),
                     vault_mount: e.record.vault_mount.clone(),
@@ -1640,6 +1801,20 @@ impl DownloadEngine {
     pub async fn probe_url(&self, url: &str, headers: &DownloadHeaders) -> Result<ProbeResult> {
         let mut found = self.probe_files(url, headers).await?;
         Ok(found.swap_remove(0))
+    }
+
+    /// A video or audio of a page that is a plain file: it needs neither yt-dlp nor ffmpeg.
+    pub async fn probe_media_file(
+        &self,
+        url: &str,
+        headers: &DownloadHeaders,
+    ) -> Option<ProbeResult> {
+        if crate::ytdlp::is_media_url(url) {
+            return None;
+        }
+        let probe = tokio::time::timeout(Duration::from_secs(15), self.probe_url(url, headers));
+        let probe = probe.await.ok()?.ok()?;
+        crate::watch::file_extension(&probe).map(|_| probe)
     }
 
     /// Like `probe_url`, with all the files of a Metalink. Never empty.
@@ -1892,19 +2067,29 @@ impl DownloadEngine {
             .media_options
             .as_ref()
             .is_some_and(|o| o.mode == MediaMode::Gallery);
-        if is_gallery
-            && matches!(
-                self.settings.read().await.privacy.mode,
-                PrivacyMode::VaultNames | PrivacyMode::VaultEncrypted
-            )
-        {
+        let settings = self.settings.read().await.clone();
+        let privacy = params.privacy.or_else(|| {
+            let addresses = std::iter::once(&params.url)
+                .chain(&params.headers.referer)
+                .chain(params.probe.iter().flat_map(|p| [&p.url, &p.final_url]));
+            settings.privacy_rule(addresses.map(String::as_str))
+        });
+        if is_gallery && privacy.unwrap_or(settings.privacy.mode).uses_vault() {
             return Err(anyhow!(t(
                 "Galleries cannot be saved to the Vault: use a Cryptomator folder, a VeraCrypt volume or another privacy mode",
                 "Le gallerie non si possono salvare nel Vault: usa una cartella Cryptomator, un volume VeraCrypt o un'altra modalità di privacy"
             )));
         }
         validate_http_url(&params.url)?;
-        let settings = self.settings.read().await.clone();
+        if privacy.is_some_and(PrivacyMode::uses_vault)
+            && settings.privacy.master_salt.is_none()
+            && params.file_password.as_ref().is_none_or(String::is_empty)
+        {
+            return Err(anyhow!(t(
+                "Set a Master Passphrase first, in Settings → Privacy",
+                "Prima imposta una Master Passphrase in Impostazioni → Privacy"
+            )));
+        }
 
         let id = Uuid::new_v4();
         let mut dest_dir = params
@@ -1984,6 +2169,7 @@ impl DownloadEngine {
             DownloadHeaders {
                 cookie: None,
                 referer: None,
+                extra: Default::default(),
                 ..params.headers
             }
         } else {
@@ -2025,6 +2211,7 @@ impl DownloadEngine {
             vault_mount,
             checksum_url,
             mirrors,
+            privacy,
         };
 
         self.db.upsert_download(&record)?;
@@ -2078,6 +2265,7 @@ impl DownloadEngine {
                         | DownloadStatus::Error
                         | DownloadStatus::LinkExpired
                         | DownloadStatus::WaitingVault
+                        | DownloadStatus::WaitingDisk
                         | DownloadStatus::WaitingNetwork
                 )
             {
@@ -2160,6 +2348,7 @@ impl DownloadEngine {
                         DownloadStatus::Paused
                             | DownloadStatus::Error
                             | DownloadStatus::WaitingVault
+                            | DownloadStatus::WaitingDisk
                             | DownloadStatus::WaitingNetwork
                     )
                 })
@@ -2529,6 +2718,7 @@ impl DownloadEngine {
                     } else {
                         DownloadHeaders {
                             cookie: None,
+                            extra: Default::default(),
                             ..headers.clone()
                         }
                     },
@@ -2578,7 +2768,7 @@ impl DownloadEngine {
         if matches!(status, DownloadStatus::Paused | DownloadStatus::Error) {
             self.resume(id).await?;
         }
-        let is_private = self.settings.read().await.privacy.mode != PrivacyMode::Off;
+        let general_privacy = self.settings.read().await.privacy.mode;
         // The size and the partial file are known once it has started
         for _ in 0..150 {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2601,7 +2791,11 @@ impl DownloadEngine {
             };
             // Players remember what they open
             let filename = match e.record.filename.rsplit_once('.') {
-                Some((_, ext)) if is_private => format!("video.{ext}"),
+                Some((_, ext))
+                    if e.record.privacy.unwrap_or(general_privacy) != PrivacyMode::Off =>
+                {
+                    format!("video.{ext}")
+                }
                 _ => e.record.filename.clone(),
             };
             let session = Session::new(
@@ -2636,7 +2830,7 @@ impl DownloadEngine {
 
         // Ask for a lost dedicated password before downloading, not at the very end.
         if record.requires_file_password
-            && self.settings.read().await.privacy.mode == PrivacyMode::VaultEncrypted
+            && self.privacy_of(&record).await == PrivacyMode::VaultEncrypted
             && !self.file_passwords.lock().await.contains_key(&id)
         {
             self.mark_error(id, DownloadStatus::Error, file_password_missing().into())
@@ -2833,10 +3027,8 @@ impl DownloadEngine {
                     None
                 };
 
-                let (conflict_policy, privacy_mode) = {
-                    let s = self.settings.read().await;
-                    (s.conflict_policy, s.privacy.mode)
-                };
+                let conflict_policy = self.settings.read().await.conflict_policy;
+                let privacy_mode = self.privacy_of(&record).await;
                 match self
                     .finalize_with_privacy(
                         &work.part_path,
@@ -2868,6 +3060,7 @@ impl DownloadEngine {
                             t("Protected file", "File protetto").into()
                         };
                         self.emit_event(DaemonEvent::DownloadCompleted {
+                            private: privacy_mode != PrivacyMode::Off,
                             id,
                             filename: notif_name,
                             dest_path: final_path,
@@ -2948,6 +3141,7 @@ impl DownloadEngine {
                 self.entries.lock().await.remove(&id);
                 let files = metrics.files.load(Ordering::Relaxed);
                 self.emit_event(DaemonEvent::DownloadCompleted {
+                    private: self.privacy_of(&record).await != PrivacyMode::Off,
                     id,
                     filename: tr!("{} ({files} files)", "{} ({files} file)", record.filename),
                     dest_path: record.dest_dir.join(first),
@@ -3053,7 +3247,7 @@ impl DownloadEngine {
                     .and_then(|n| n.to_str())
                     .unwrap_or(&record.filename)
                     .to_string();
-                let privacy_mode = self.settings.read().await.privacy.mode;
+                let privacy_mode = self.privacy_of(&record).await;
                 match self
                     .finalize_with_privacy(
                         &output.main_file,
@@ -3111,6 +3305,7 @@ impl DownloadEngine {
                             t("Protected file", "File protetto").into()
                         };
                         self.emit_event(DaemonEvent::DownloadCompleted {
+                            private: privacy_mode != PrivacyMode::Off,
                             id,
                             filename: notif_name,
                             dest_path: final_path,
@@ -3185,6 +3380,7 @@ impl DownloadEngine {
         if let Some(e) = entries.get(&id) {
             let status = match e.record.status {
                 s @ (DownloadStatus::WaitingVault
+                | DownloadStatus::WaitingDisk
                 | DownloadStatus::WaitingNetwork
                 | DownloadStatus::Queued) => s,
                 _ => DownloadStatus::Paused,
@@ -3210,6 +3406,25 @@ impl DownloadEngine {
             && !mounts::is_open(&mount)
         {
             self.wait_for_vault(id, &mount).await;
+            return;
+        }
+        // Same for a disk
+        let dest_mount = self
+            .entries
+            .lock()
+            .await
+            .get(&id)
+            .and_then(|e| e.record.dest_mount.clone());
+        if status == DownloadStatus::Error
+            && let Some(mount) = dest_mount
+            && !mounts::is_mounted(&mount)
+        {
+            if let Some(e) = self.entries.lock().await.get(&id) {
+                *e.metrics.note.lock().unwrap() = None;
+            }
+            self.set_waiting(id, DownloadStatus::WaitingDisk, &disk_message(&mount))
+                .await;
+            self.mounts_recheck.store(true, Ordering::Relaxed);
             return;
         }
         // Same for a failure caused by the VPN going down before the rules noticed
@@ -3670,6 +3885,9 @@ impl DownloadEngine {
         if let Some(referer) = headers.referer.as_deref().filter(|s| !s.trim().is_empty()) {
             req = req.header(REFERER, referer);
         }
+        for (name, value) in &headers.extra {
+            req = req.header(name, value);
+        }
         req
     }
 }
@@ -3795,6 +4013,9 @@ impl ChunkJob {
             .filter(|s| !is_mirror && !s.trim().is_empty())
         {
             req = req.header(REFERER, referer);
+        }
+        for (name, value) in record.headers.extra.iter().filter(|_| !is_mirror) {
+            req = req.header(name, value);
         }
 
         req = req.header(RANGE, format!("bytes={cur_start}-{cur_end}"));
@@ -4400,6 +4621,7 @@ mod tests {
                 media_options: None,
                 expected_checksum: None,
                 file_password: None,
+                privacy: None,
             })
             .await
             .unwrap();

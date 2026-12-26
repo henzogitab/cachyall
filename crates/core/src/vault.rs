@@ -328,6 +328,20 @@ pub fn encrypt_file_streaming(
     Ok(total_plain)
 }
 
+/// Does this file have the format of the Vault, and the size that `plain_bytes` give?
+/// The first answer is `None` if it is not a Vault file at all.
+pub fn encrypted_size_matches(path: &Path, plain_bytes: u64) -> Option<bool> {
+    let mut magic = [0u8; VAULT_MAGIC.len()];
+    let mut file = File::open(path).ok()?;
+    file.read_exact(&mut magic).ok()?;
+    if &magic != VAULT_MAGIC {
+        return None;
+    }
+    let chunks = plain_bytes.div_ceil(CHUNK_SIZE as u64).max(1);
+    let expected = 37 + plain_bytes + chunks * (4 + TAG_LEN as u64);
+    Some(file.metadata().ok()?.len() == expected)
+}
+
 /// Stream-decrypt a `.cachyvault` file to `dst` safely via a temporary file + atomic rename.
 /// Existing files at `dst` are never truncated or deleted if decryption fails.
 pub fn decrypt_file_streaming(src: &Path, dst: &Path, key: &[u8; 32]) -> Result<u64> {

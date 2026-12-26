@@ -93,7 +93,7 @@ li button { width: auto; margin: 0; padding: 5px 10px; flex-shrink: 0; }
 details { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
 summary { cursor: pointer; color: var(--dim); }
 .line { display: flex; align-items: center; justify-content: space-between; margin: 10px 0; }
-input[type="number"] {
+input[type="number"], input[type="text"] {
   width: 72px;
   padding: 5px 7px;
   border: 1px solid var(--line);
@@ -102,3 +102,10 @@ input[type="number"] {
   color: var(--text);
   font: inherit;
 }
+input[type="text"] { width: 120px; }
+fieldset { margin: 10px 0; padding: 4px 10px 8px; border: 1px solid var(--line); border-radius: 7px; }
+legend { padding: 0 4px; font-weight: 600; }
+.types { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.types label { display: flex; align-items: center; gap: 6px; }
+.types input { margin: 0; accent-color: var(--accent); }
+fieldset .detail { margin: 0; }

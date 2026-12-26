@@ -7,17 +7,52 @@ const t = (key, ...args) => chrome.i18n.getMessage(key, args.map(String)) || key
 const isStream = (url) => /\.(m3u8|mpd)$/i.test((url || "").split(/[?#]/)[0]);
 const isWeb = (url) => /^https?:\/\//i.test(url || "");
 
+/** What can be left to the browser, by type. */
+const FILE_TYPES = {
+  images: /^(jpe?g|jfif|png|gif|webp|avif|heic|bmp|tiff?|svg|ico)$/,
+  documents: /^(pdf|epub|docx?|xlsx?|pptx?|od[tsp]|rtf|txt|csv|md)$/,
+  media: /^(mp4|m4v|mkv|webm|avi|mov|mpe?g|mp3|flac|m4a|aac|ogg|opus|wav)$/,
+  archives: /^(zip|7z|rar|tar|t?gz|t?bz2|t?xz|zst)$/
+};
+const MIME_TYPES = {
+  images: /^image\//,
+  documents: /^(application\/(pdf|epub|msword|rtf|vnd\.(ms-|oasis|openxml))|text\/(plain|csv))/,
+  media: /^(video|audio)\//,
+  archives: /^application\/(zip|gzip|zstd|vnd\.rar|x-(7z|rar|tar|gzip|bzip|xz|zip))/
+};
+
+const extensionOf = (name) => /\.([a-z0-9]{1,10})$/i.exec(name || "")?.[1].toLowerCase() || "";
+
+/** Did the user ask to leave files of this type or size to the browser? */
+function isLeftToBrowser(item, url, cfg) {
+  const ext = extensionOf(item.filename) || extensionOf(new URL(url).pathname);
+  // Only an index of what has to be downloaded: the browser would save a useless file
+  if (isStream(url) || /^(m3u8|mpd|metalink|meta4)$/.test(ext)) return false;
+  if (cfg.minSizeBytes > 0 && item.totalBytes > 0 && item.totalBytes <= cfg.minSizeBytes) {
+    return true;
+  }
+  if (cfg.browserExtensions.includes(ext)) return true;
+  const known = Object.keys(FILE_TYPES).some((type) => FILE_TYPES[type].test(ext));
+  return cfg.browserTypes.some((type) =>
+    known ? FILE_TYPES[type]?.test(ext) : MIME_TYPES[type]?.test(item.mime || "")
+  );
+}
+
 async function getConfig() {
   const data = await chrome.storage.local.get({
     enabled: true,
     pausedUntil: 0,
     minSizeMb: 0,
+    browserTypes: [],
+    browserExtensions: [],
     excludedDomains: []
   });
   const tempPaused = Number(data.pausedUntil) > Date.now();
   return {
     enabled: Boolean(data.enabled) && !tempPaused,
     minSizeBytes: Math.max(0, Number(data.minSizeMb) || 0) * 1024 * 1024,
+    browserTypes: data.browserTypes,
+    browserExtensions: data.browserExtensions,
     excludedDomains: Array.isArray(data.excludedDomains) ? data.excludedDomains : []
   };
 }
@@ -99,14 +134,43 @@ async function pageTitle(tab) {
   return title || tab.title || null;
 }
 
-/** Sends a video or audio of a page; without `url`, the page itself. */
-async function sendMedia(tab, url = tab.url, size = null) {
-  return sendDownload(url, tab, {
+/** What a browser would send: to another site, only the site of the page. */
+function refererFor(page, url) {
+  if (!isWeb(page)) return null;
+  const { origin } = new URL(page);
+  return origin === new URL(url).origin ? page : `${origin}/`;
+}
+
+async function detectedMedia(tabId) {
+  const key = tabMediaKey(tabId);
+  const data = await chrome.storage.session.get({ [key]: [] });
+  return data[key];
+}
+
+/**
+ * Sends a video or audio; without `url`, the page itself. The player is often a page of another
+ * site inside this one: what the browser sent for it is repeated as it was.
+ */
+async function sendMedia(tab, url = tab.url, size = null, page = tab.url) {
+  const detected = await detectedMedia(tab.id);
+  const title = await pageTitle(tab);
+  const describe = async (address, request) => ({
     is_media: true,
-    page_title: await pageTitle(tab),
-    referer: tab.url,
-    total_bytes: size
+    page_title: title,
+    referer: refererFor(page, address),
+    ...request,
+    cookie: request?.cookie || (await getCookieHeader(address, tab))
   });
+  const payload = await describe(url, detected.find((m) => m.url === url)?.request);
+  const played = url === tab.url && detected[0];
+  if (played) {
+    payload.fallback = {
+      url: played.url,
+      user_agent: navigator.userAgent || null,
+      ...(await describe(played.url, played.request))
+    };
+  }
+  return sendDownload(url, tab, { ...payload, total_bytes: size });
 }
 
 /** Runs in the page: links in it, or only the selected ones, each with its text. */
@@ -461,10 +525,48 @@ async function addDetectedMedia(tabId, entry) {
   }
 }
 
+// Set by each request on its own, or useless outside the browser. Same rules in models.rs
+const OWN_HEADERS =
+  /^(accept-encoding|connection|expect|host|keep-alive|priority|range|te|trailer|transfer-encoding|upgrade.*|x-client-data|content-.*|if-.*|proxy-.*)$/;
+const MAX_PENDING_REQUESTS = 300;
+
+/** Headers of the requests waiting for an answer, by id. */
+const requestHeaders = new Map();
+
+function describeRequest(headers) {
+  const request = { referer: null, headers: {} };
+  for (const { name, value } of headers || []) {
+    const key = name.toLowerCase();
+    if (key === "referer") request.referer = value;
+    else if (key === "cookie") request.cookie = value;
+    else if (key === "user-agent") request.user_agent = value;
+    else if (value && !OWN_HEADERS.test(key)) request.headers[key] = value;
+  }
+  return request;
+}
+
+chrome.webRequest.onBeforeSendHeaders.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    requestHeaders.delete(details.requestId);
+    requestHeaders.set(details.requestId, details.requestHeaders);
+    if (requestHeaders.size > MAX_PENDING_REQUESTS) {
+      requestHeaders.delete(requestHeaders.keys().next().value);
+    }
+  },
+  { urls: ["http://*/*", "https://*/*"], types: ["xmlhttprequest", "media", "object", "other"] },
+  // Chromium shows Referer, Origin and Cookie only if asked; Firefox always
+  ["requestHeaders", chrome.webRequest.OnBeforeSendHeadersOptions?.EXTRA_HEADERS].filter(Boolean)
+);
+
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
+    const sentHeaders = requestHeaders.get(details.requestId);
+    requestHeaders.delete(details.requestId);
     if (details.method !== "GET" && /_frame$/.test(details.type)) noteAnswer(details.url);
     if (details.tabId < 0 || !details.url) return;
+    // Before a request to another site the browser may ask for permission (OPTIONS)
+    if (details.method !== "GET") return;
     if (details.statusCode < 200 || details.statusCode >= 300) return;
 
     const match = classifyMediaResponse(details.url, details.responseHeaders);
@@ -512,6 +614,7 @@ chrome.webRequest.onHeadersReceived.addListener(
         durationSecs,
         size: match.size,
         label,
+        request: sentHeaders && describeRequest(sentHeaders),
         detectedAt: Date.now()
       });
     })();
@@ -567,9 +670,7 @@ async function handOver(item) {
   if (!cfg.enabled || isDomainExcluded(url, cfg.excludedDomains)) return false;
   // The file may be hosted elsewhere: what counts is also the site it was asked from
   if (item.referrer && isDomainExcluded(item.referrer, cfg.excludedDomains)) return false;
-  if (cfg.minSizeBytes > 0 && item.totalBytes > 0 && item.totalBytes < cfg.minSizeBytes) {
-    return false;
-  }
+  if (isLeftToBrowser(item, url, cfg)) return false;
   try {
     // The browser does not say which tab it comes from: most likely the one in front
     const [tab] = isStream(url)
@@ -669,7 +770,7 @@ async function onMenu(info, tab) {
       // Players often use addresses that only exist inside the page: use the page itself
       if (!isWeb(info.srcUrl)) return sendMedia(tab);
       if (info.mediaType === "image") return sendDownload(info.srcUrl, tab, { referer });
-      return sendMedia(tab, info.srcUrl);
+      return sendMedia(tab, info.srcUrl, null, referer);
     case "grab-selection": {
       const { urls, labels } = await pageLinks(tab.id, true, info.frameId || 0);
       return grab(urls, tab, { labels });
@@ -711,13 +812,12 @@ const POPUP_ACTIONS = {
     if (!resp?.ok) throw new Error(resp?.message || t("unknownError"));
   },
   async tab_info({ tab }) {
-    const key = tabMediaKey(tab.id);
-    const data = await chrome.storage.session.get({ [key]: [] });
+    const media = await detectedMedia(tab.id);
     const pictures = await runInPage(tab.id, collectMedia).catch(() => []);
     const { urls, labels } = await pageLinks(tab.id);
     return {
       title: await pageTitle(tab),
-      media: data[key],
+      media,
       links: urls,
       labels,
       pictures: pictures || [],
