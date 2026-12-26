@@ -6,12 +6,16 @@ pkgdesc="Fast, lightweight native Wayland download & media manager written in Ru
 arch=('x86_64' 'aarch64')
 url="https://github.com/henzogitab/cachyall"
 license=('GPL-3.0-or-later')
-depends=('wayland' 'libxkbcommon' 'dbus' 'sqlite')
+depends=('dbus' 'gcc-libs' 'glibc' 'libxkbcommon' 'wayland')
 optdepends=(
     'yt-dlp: video, audio, subtitle and playlist downloading'
     'ffmpeg: video/audio merging, audio extraction and subtitle burn-in'
+    'gallery-dl: whole blogs and galleries'
+    'python-curl_cffi: videos of sites that only accept real browsers'
 )
-makedepends=('cargo' 'git')
+makedepends=('cargo')
+# The LTO flags of makepkg break the C parts of `ring`; the release profile has its own LTO
+options=('!lto')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('4b77a8739cca31ee466af570f1690a53e23b12e14b7eeb19da84a95cc49a8d29')
 

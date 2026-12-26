@@ -22,7 +22,6 @@ use crate::vault_config;
 use crate::watch::{Session, WatchServer};
 use crate::ytdlp;
 use anyhow::{Context, Result, anyhow};
-use chrono::{Local, Timelike, Utc};
 use futures_util::{FutureExt, StreamExt};
 use reqwest::header::{
     ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, ETAG,
@@ -418,11 +417,7 @@ impl DownloadEngine {
             grab_media_slots: tokio::sync::Semaphore::new(GRAB_MEDIA_PARALLEL),
             watch_server: tokio::sync::OnceCell::new(),
             media_cache_dir: paths.data_dir.join("media-cache"),
-            queue_from: AtomicI64::new(if only_new {
-                Utc::now().timestamp_millis()
-            } else {
-                0
-            }),
+            queue_from: AtomicI64::new(if only_new { crate::clock::now_ms() } else { 0 }),
             file_passwords: Mutex::new(HashMap::new()),
             entries: Mutex::new(map),
             events_tx,
@@ -1651,7 +1646,7 @@ impl DownloadEngine {
                     salt_hex: None,
                     nonce_hex,
                     meta_cipher_hex,
-                    created_at: Utc::now().timestamp_millis(),
+                    created_at: crate::clock::now_ms(),
                 };
                 self.db.insert_vault_item(&rec)?;
                 self.touch_vault();
@@ -1706,7 +1701,7 @@ impl DownloadEngine {
                     salt_hex,
                     nonce_hex,
                     meta_cipher_hex,
-                    created_at: Utc::now().timestamp_millis(),
+                    created_at: crate::clock::now_ms(),
                 };
                 if let Err(e) = self.db.insert_vault_item(&rec) {
                     let _ = tokio::fs::remove_file(&vault_path).await;
@@ -2200,7 +2195,7 @@ impl DownloadEngine {
             supports_ranges: supports_ranges || params.kind == DownloadKind::Media,
             status,
             error_message: None,
-            created_at: Utc::now().timestamp_millis(),
+            created_at: crate::clock::now_ms(),
             priority: 0,
             expected_checksum: params
                 .expected_checksum
@@ -4264,7 +4259,7 @@ async fn verify_file_checksum(path: &Path, expected_raw: &str) -> Result<()> {
 }
 
 fn is_within_schedule(cfg: &ScheduleConfig) -> bool {
-    let hour = Local::now().hour() as u8;
+    let hour = crate::clock::local_hour();
     let start = cfg.start_hour % 24;
     let end = cfg.end_hour % 24;
     if start == end {

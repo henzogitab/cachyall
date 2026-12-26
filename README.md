@@ -2,6 +2,8 @@
 
 A fast, lightweight, native Wayland download & media manager written in **Rust** for **CachyOS / Arch Linux (KDE Plasma)** — built as a modern, zero-JVM alternative to JDownloader 2 + Video DownloadHelper.
 
+> CachyAll is an independent project, not affiliated with or endorsed by CachyOS.
+
 ## Key Features
 
 ### Download Engine & Queue
@@ -64,7 +66,7 @@ cargo build --release --workspace
 ### Connect Browser Extension
 
 **Brave / Chrome / Chromium / Vivaldi:**
-1. Open `brave://extensions` (or `chrome://extensions`), enable **Developer mode**, click **Load unpacked**, and select `browser-ext/`.
+1. Open `brave://extensions` (or `chrome://extensions`), enable **Developer mode**, click **Load unpacked**, and select `browser-ext/`. With the Arch package the folder is `/usr/share/cachyall/browser-ext`; it is also attached to each [release](https://github.com/henzogitab/cachyall/releases) as `cachyall-ext-chromium.zip`, to be extracted first.
 2. Run:
    ```bash
    cachyall setup-brave
@@ -76,7 +78,7 @@ cargo build --release --workspace
    ```bash
    cachyall setup-firefox
    ```
-2. Run `./packaging/package-extensions.sh`, then load `dist/cachyall-ext-firefox.zip` as a temporary add-on in `about:debugging`.
+2. Download `cachyall-ext-firefox.zip` from the latest [release](https://github.com/henzogitab/cachyall/releases), or build it with `./packaging/package-extensions.sh`, and load it as a temporary add-on in `about:debugging`.
 
 ## CLI & Native MCP Server (AI Integration)
 
@@ -110,6 +112,7 @@ Exposed MCP tools: `list_downloads`, `add_download` (HTTP + video/audio/subtitle
 - Arch/CachyOS AUR `PKGBUILD`: [`packaging/PKGBUILD`](packaging/PKGBUILD)
 - What changed in each version: [`CHANGELOG.md`](CHANGELOG.md)
 - Package browser extensions for GitHub Releases: `./packaging/package-extensions.sh`
+- Publish the version written in `Cargo.toml` (tag, checksum of the Arch package, GitHub release): `bash packaging/release.sh`
 
 ## License
 

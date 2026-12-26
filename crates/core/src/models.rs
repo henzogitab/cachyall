@@ -309,7 +309,7 @@ impl Follow {
 
     pub fn minutes_since_check(&self) -> Option<i64> {
         let last = self.last_check?;
-        Some((chrono::Utc::now().timestamp_millis() - last).max(0) / 60_000)
+        Some((crate::clock::now_ms() - last).max(0) / 60_000)
     }
 
     /// Milliseconds until the next check (0 = now), `None` if on hold.

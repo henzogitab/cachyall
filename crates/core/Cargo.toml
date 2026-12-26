@@ -17,6 +17,5 @@ directories.workspace = true
 futures-util.workspace = true
 roxmltree.workspace = true
 url.workspace = true
-chrono.workspace = true
 libc.workspace = true
 ring.workspace = true

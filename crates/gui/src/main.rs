@@ -96,6 +96,13 @@ fn main() -> Result<()> {
                 );
             }
             "quit" | "stop" => {
+                if std::os::unix::net::UnixStream::connect(&paths.socket_path).is_err() {
+                    println!(
+                        "{}",
+                        t("CachyAll is not running.", "CachyAll non è in esecuzione.")
+                    );
+                    return Ok(());
+                }
                 return run_cli_simple(
                     IpcRequest::Shutdown,
                     t("cachyalld daemon stopped.", "Daemon cachyalld arrestato."),

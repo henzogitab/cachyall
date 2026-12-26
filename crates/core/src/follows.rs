@@ -1,5 +1,6 @@
 //! "Follow this link": periodic checks of channels, playlists and files, downloading only what is
 //! new. To recognise it, a salted hash of each item already seen is kept, and nothing else.
+use crate::clock::now_ms;
 use crate::config::validate_http_url;
 use crate::engine::DownloadEngine;
 use crate::i18n::t;
@@ -9,7 +10,6 @@ use crate::models::{
 };
 use crate::{gallery, vault, ytdlp};
 use anyhow::{Result, anyhow};
-use chrono::Utc;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -163,9 +163,9 @@ impl DownloadEngine {
             media_options: new.media_options,
             auto_download: new.auto_download,
             paused: false,
-            last_check: Some(Utc::now().timestamp_millis()),
+            last_check: Some(now_ms()),
             last_error: None,
-            created_at: Utc::now().timestamp_millis(),
+            created_at: now_ms(),
         };
         let found = self.look_for_news(&follow, &HashSet::new()).await?;
         follow.title = found.title;
@@ -228,10 +228,10 @@ impl DownloadEngine {
     pub fn follows_busy(&self) -> bool {
         self.follow_checking.load(Ordering::SeqCst)
             || (self.network_block().is_none()
-                && self.db.list_follows().is_ok_and(|f| {
-                    f.iter()
-                        .any(|f| f.due_in(Utc::now().timestamp_millis()) == Some(0))
-                }))
+                && self
+                    .db
+                    .list_follows()
+                    .is_ok_and(|f| f.iter().any(|f| f.due_in(now_ms()) == Some(0))))
     }
 
     pub(crate) async fn follow_loop(self: Arc<Self>) {
@@ -239,7 +239,7 @@ impl DownloadEngine {
             if self.stopped.load(Ordering::SeqCst) {
                 return;
             }
-            let now = Utc::now().timestamp_millis();
+            let now = now_ms();
             let mut wait: Option<Duration> = None;
             let follows = self.db.list_follows().unwrap_or_default();
             for follow in follows {
@@ -277,7 +277,7 @@ impl DownloadEngine {
             return;
         };
         // Saved first: whatever goes wrong, the next attempt is one interval away
-        follow.last_check = Some(Utc::now().timestamp_millis());
+        follow.last_check = Some(now_ms());
         let _ = self.db.upsert_follow(&follow);
         let result = self.download_news(&follow).await;
 

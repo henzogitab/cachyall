@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 — 2026-12-26
 
 ### New
 - **English interface**, with Italian available in Settings → Appearance. Messages, notifications and terminal commands follow the choice.
@@ -36,6 +36,8 @@
 - Changing the number of connections during a download could damage the file.
 - The browser extension could interfere with the login on some sites.
 - Quitting could leave the background service running.
+- `cachyall quit` showed an error when the app was already closed.
+- The Arch package could fail to build with the default `makepkg` options.
 
 ## 1.1.0 — 2026-12-21
 
