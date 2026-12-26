@@ -1,6 +1,6 @@
 # Maintainer: henzogitab <henzogitab@users.noreply.github.com>
 pkgname=cachyall
-pkgver=1.1.0
+pkgver=1.2.0
 pkgrel=1
 pkgdesc="Fast, lightweight native Wayland download & media manager written in Rust"
 arch=('x86_64' 'aarch64')
@@ -17,7 +17,7 @@ makedepends=('cargo')
 # The LTO flags of makepkg break the C parts of `ring`; the release profile has its own LTO
 options=('!lto')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('4b77a8739cca31ee466af570f1690a53e23b12e14b7eeb19da84a95cc49a8d29')
+sha256sums=('71fee3c92454f2e2fbc14559c6d8beceaae4f8cf617864508bd9bf87f228cd95')
 
 prepare() {
     cd "${pkgname}-${pkgver}"
